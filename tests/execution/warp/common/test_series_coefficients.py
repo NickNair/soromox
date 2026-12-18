@@ -3,8 +3,8 @@
 
 Warp types float literals as ``wp.float32``, so ``wp.float64(1.0 / 6.0)``
 divides in single precision. The series constants are therefore written as
-double-precision literals. These tests evaluate every series branch and
-compare it with the JAX float64 coefficients.
+double-precision literals. These tests compare every series branch, and the
+left-tangent x-derivatives on both sides of their cutoff, with JAX float64.
 """
 
 import os
@@ -123,3 +123,43 @@ def test_series_coefficients_are_double_precision():
     np.testing.assert_allclose(
         out.numpy(), np.asarray(expected, dtype=np.float64), rtol=1e-14, atol=1e-17
     )
+
+
+@wp.kernel
+def _left_x_derivative_kernel(angle: wp.array[wp.float64], out: wp.array2d[wp.float64]):
+    """Evaluate the left-tangent x-derivatives at one angle per thread.
+
+    Args:
+        angle: Rotation angles, shape ``(N,)``.
+        out: Derivatives, shape ``(N, 4)``.
+
+    Returns:
+        None. Writes into out.
+    """
+    i = wp.tid()
+    derivatives = se3._left_coefficient_x_derivatives(angle[i] * angle[i])
+    for k in range(4):
+        out[i, k] = derivatives[k]
+
+
+def test_left_coefficient_x_derivatives_match_jax():
+    """Both branches of the x-derivatives agree with JAX to round-off.
+
+    Returns:
+        None. All derivatives agree to a relative 1e-14.
+    """
+    angles = np.array([1e-4, 0.07, 0.077, 0.1, 0.3, 1.0, 1.999, 2.001, 2.5, 3.1])
+    out = wp.empty((angles.size, 4), dtype=wp.float64, device=DEVICE)
+    wp.launch(
+        _left_x_derivative_kernel,
+        dim=angles.size,
+        inputs=[wp.array(angles, dtype=wp.float64, device=DEVICE), out],
+        device=DEVICE,
+    )
+    expected = [
+        jax_se3._left_jacobian_coefficients_with_x_derivatives(
+            jnp.asarray(angle**2), 0.0
+        )[1]
+        for angle in angles
+    ]
+    np.testing.assert_allclose(out.numpy(), np.asarray(expected), rtol=1e-14)

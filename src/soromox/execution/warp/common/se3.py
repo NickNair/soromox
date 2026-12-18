@@ -11,10 +11,22 @@ from __future__ import annotations
 import warp as wp
 
 from soromox.execution.warp.common.so3 import _rotation_entry
+from soromox.utils.lie_algebra.se3 import (
+    _LEFT_JACOBIAN_DERIVATIVE_SERIES,
+    _LEFT_JACOBIAN_DERIVATIVE_SERIES_ANGLE,
+)
 
 
 Vec6d = wp.types.vector(length=6, dtype=wp.float64)
 SPATIAL_DIM = 6
+
+_SERIES_LENGTH = len(_LEFT_JACOBIAN_DERIVATIVE_SERIES[0])
+_SeriesVector = wp.types.vector(length=_SERIES_LENGTH, dtype=wp.float64)
+_DERIVATIVE_SERIES_ANGLE_SQ = wp.constant(
+    wp.float64(_LEFT_JACOBIAN_DERIVATIVE_SERIES_ANGLE**2)
+)
+_DC3_SERIES = wp.constant(_SeriesVector(*_LEFT_JACOBIAN_DERIVATIVE_SERIES[0]))
+_DC4_SERIES = wp.constant(_SeriesVector(*_LEFT_JACOBIAN_DERIVATIVE_SERIES[1]))
 
 wp.set_module_options({"enable_backward": False})
 
@@ -124,6 +136,23 @@ def _left_coefficients(angle_sq: wp.float64) -> wp.vec4d:
 
 
 @wp.func
+def _polynomial(x: wp.float64, coefficients: _SeriesVector) -> wp.float64:
+    """Evaluate ``sum_k coefficients[k] * x**k`` by Horner's rule.
+
+    Args:
+        x: Polynomial argument.
+        coefficients: Coefficients in increasing powers of ``x``.
+
+    Returns:
+        Polynomial value.
+    """
+    value = wp.float64(0.0)
+    for i in range(_SERIES_LENGTH):
+        value = value * x + coefficients[_SERIES_LENGTH - 1 - i]
+    return value
+
+
+@wp.func
 def _left_coefficient_x_derivatives(angle_sq: wp.float64) -> wp.vec4d:
     """Differentiate left-tangent coefficients with respect to angle squared.
 
@@ -137,40 +166,11 @@ def _left_coefficient_x_derivatives(angle_sq: wp.float64) -> wp.vec4d:
     d2 = wp.float64(0.0)
     d3 = wp.float64(0.0)
     d4 = wp.float64(0.0)
-    if angle_sq <= wp.float64(0.00580466633864119):
-        x = angle_sq
-        d1 = x * (
-            -wp.float64(0.002777777777777778)
-            + x
-            * (
-                wp.float64(0.00014880952380952382)
-                - x * wp.float64(3.306878306878307e-06)
-            )
-        )
-        d2 = x * (
-            -wp.float64(0.0003968253968253968)
-            + x
-            * (
-                wp.float64(1.6534391534391536e-05)
-                - x * wp.float64(3.0062530062530064e-07)
-            )
-        )
-        d3 = -wp.float64(0.002777777777777778) + x * (
-            wp.float64(0.00014880952380952382)
-            + x
-            * (
-                -wp.float64(3.306878306878307e-06)
-                + x * wp.float64(4.17535139757362e-08)
-            )
-        )
-        d4 = -wp.float64(0.0003968253968253968) + x * (
-            wp.float64(1.6534391534391536e-05)
-            + x
-            * (
-                -wp.float64(3.0062530062530064e-07)
-                + x * wp.float64(3.211808767364323e-09)
-            )
-        )
+    if angle_sq <= _DERIVATIVE_SERIES_ANGLE_SQ:
+        d3 = _polynomial(angle_sq, _DC3_SERIES)
+        d4 = _polynomial(angle_sq, _DC4_SERIES)
+        d1 = angle_sq * d3
+        d2 = angle_sq * d4
     else:
         theta = wp.sqrt(angle_sq)
         sine = wp.sin(theta)

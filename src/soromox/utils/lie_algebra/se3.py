@@ -44,6 +44,85 @@ def _left_jacobian_series_threshold(dtype: jnp.dtype) -> Array:
     return jnp.asarray(jnp.finfo(dtype).eps ** (1.0 / 14.0), dtype=dtype)
 
 
+# The closed-form x-derivatives of the left-Jacobian coefficients divide
+# cancelling sine and cosine terms by up to theta**9 and reach double precision
+# only near theta = 2. Below that angle they use Taylor series in x, whose
+# eleven terms are accurate to double precision on the whole interval. The
+# rows are the series of dc3/dx, dc4/dx, d2c3/dx2 and d2c4/dx2. The remaining
+# derivatives follow exactly from dc1/dx = x dc3/dx and dc2/dx = x dc4/dx.
+_LEFT_JACOBIAN_DERIVATIVE_SERIES_ANGLE = 2.0
+_LEFT_JACOBIAN_DERIVATIVE_SERIES = (
+    (
+        -1 / 360,
+        1 / 6720,
+        -1 / 302400,
+        1 / 23950080,
+        -1 / 2905943040,
+        1 / 498161664000,
+        -1 / 114328101888000,
+        1 / 33790305669120000,
+        -1 / 12488896975306752000,
+        1 / 5640440015756722176000,
+        -1 / 3055238341868224512000000,
+    ),
+    (
+        -1 / 2520,
+        1 / 60480,
+        -1 / 3326400,
+        1 / 311351040,
+        -1 / 43589145600,
+        1 / 8468748288000,
+        -1 / 2172233935872000,
+        1 / 709596419051520000,
+        -1 / 287244630432055296000,
+        1 / 141011000393918054400000,
+        -1 / 82491435230442061824000000,
+    ),
+    (
+        1 / 6720,
+        -1 / 151200,
+        1 / 7983360,
+        -1 / 726485760,
+        1 / 99632332800,
+        -1 / 19054683648000,
+        1 / 4827186524160000,
+        -1 / 1561112121913344000,
+        1 / 626715557306302464000,
+        -1 / 305523834186822451200000,
+        1 / 177673860496336748544000000,
+    ),
+    (
+        1 / 60480,
+        -1 / 1663200,
+        1 / 103783680,
+        -1 / 10897286400,
+        1 / 1693749657600,
+        -1 / 362038989312000,
+        1 / 101370917007360000,
+        -1 / 35905578804006912000,
+        1 / 15667888932657561600000,
+        -1 / 8249143523044206182400000,
+        1 / 5152541954393765707776000000,
+    ),
+)
+
+
+def _polynomial(x: Array, coefficients: tuple[float, ...]) -> Array:
+    """Evaluate ``sum_k coefficients[k] * x**k`` by Horner's rule.
+
+    Args:
+        x: Polynomial argument.
+        coefficients: Coefficients in increasing powers of ``x``.
+
+    Returns:
+        Polynomial value with the shape and dtype of ``x``.
+    """
+    value = jnp.zeros_like(x)
+    for coefficient in reversed(coefficients):
+        value = value * x + coefficient
+    return value
+
+
 def _left_jacobian_series_arguments(
     angle_sq: Array, eps: float | Array
 ) -> tuple[Array, Array, Array]:
@@ -73,7 +152,10 @@ def _left_jacobian_coefficients_with_x_derivatives(
 
     For ``A = ad_xi`` and ``x = dot(omega, omega)``, the Jacobian is
     ``I + c1 A + c2 A**2 + c3 A**3 + c4 A**4``. The second tuple contains
-    ``dc_k / dx`` and the third tuple contains ``d2c_k / dx2``.
+    ``dc_k / dx`` and the third tuple contains ``d2c_k / dx2``. The
+    derivatives keep their Taylor series up to at least
+    ``_LEFT_JACOBIAN_DERIVATIVE_SERIES_ANGLE``, below which their closed forms
+    lose precision.
 
     Args:
         angle_sq: Scalar squared rotational magnitude ``x``.
@@ -98,21 +180,19 @@ def _left_jacobian_coefficients_with_x_derivatives(
             + x * (1.0 / 120960.0 + x * (-1.0 / 9979200.0 + x / 1245404160.0))
         ),
     )
-    derivative_series = (
-        x * (-1.0 / 360.0 + x * (1.0 / 6720.0 - x / 302400.0)),
-        x * (-1.0 / 2520.0 + x * (1.0 / 60480.0 - x / 3326400.0)),
-        -1.0 / 360.0 + x * (1.0 / 6720.0 + x * (-1.0 / 302400.0 + x / 23950080.0)),
-        -1.0 / 2520.0 + x * (1.0 / 60480.0 + x * (-1.0 / 3326400.0 + x / 311351040.0)),
+    dc3, dc4, d2c3, d2c4 = (
+        _polynomial(x, coefficients)
+        for coefficients in _LEFT_JACOBIAN_DERIVATIVE_SERIES
     )
-    second_derivative_series = (
-        -1.0 / 360.0 + x * (1.0 / 3360.0 - x / 100800.0),
-        -1.0 / 2520.0 + x * (1.0 / 30240.0 - x / 1108800.0),
-        1.0 / 6720.0 + x * (-1.0 / 151200.0 + x / 7983360.0),
-        1.0 / 60480.0 + x * (-1.0 / 1663200.0 + x / 103783680.0),
+    derivative_series = (x * dc3, x * dc4, dc3, dc4)
+    second_derivative_series = (dc3 + x * d2c3, dc4 + x * d2c4, d2c3, d2c4)
+    use_derivative_series = use_series | (
+        x <= _LEFT_JACOBIAN_DERIVATIVE_SERIES_ANGLE**2
     )
     if strict_singularities_enabled():
         theta_safe = jnp.sqrt(x)
         use_series = jnp.zeros_like(x, dtype=jnp.bool_)
+        use_derivative_series = use_series
     sin_theta = jnp.sin(theta_safe)
     cos_theta = jnp.cos(theta_safe)
     common = -8.0 + (8.0 - theta_safe**2) * cos_theta + 5.0 * theta_safe * sin_theta
@@ -157,13 +237,13 @@ def _left_jacobian_coefficients_with_x_derivatives(
         for series_value, closed_value in zip(series, closed, strict=True)
     )
     derivatives = tuple(
-        jnp.where(use_series, series_value, closed_value)
+        jnp.where(use_derivative_series, series_value, closed_value)
         for series_value, closed_value in zip(
             derivative_series, derivative_closed, strict=True
         )
     )
     second_derivatives = tuple(
-        jnp.where(use_series, series_value, closed_value)
+        jnp.where(use_derivative_series, series_value, closed_value)
         for series_value, closed_value in zip(
             second_derivative_series,
             second_derivative_closed,

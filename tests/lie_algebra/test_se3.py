@@ -1,3 +1,6 @@
+from fractions import Fraction
+from math import factorial
+
 import jax
 import pytest
 from jax import Array
@@ -550,6 +553,64 @@ def test_reduced_coefficients_and_derivatives(
         derivative_reference,
         rtol=rtol,
         atol=derivative_atol,
+    )
+
+
+def _exact_left_jacobian_x_derivatives(angle, order, terms=40):
+    """Differentiate the left-Jacobian coefficients exactly in ``x = angle**2``.
+
+    The Taylor coefficients in ``x`` follow from the sine and cosine series of
+    ``(4 - 4 cos - t sin) / (2 t**2)``, ``(4 t - 5 sin + t cos) / (2 t**3)``,
+    ``(2 - 2 cos - t sin) / (2 t**4)`` and ``(2 t - 3 sin + t cos) / (2 t**5)``.
+
+    Args:
+        angle: Rotation angle, a float.
+        order: Derivative order in ``x``, 1 or 2.
+        terms: Number of Taylor terms; 40 is exact to double precision for
+            angles below ``pi``.
+
+    Returns:
+        The four derivatives as floats.
+    """
+    x = Fraction(angle) ** 2
+
+    def coefficient(k, j):
+        # Coefficient of x**j in c_(k+1), from the angle**(2 m) series terms.
+        m = j + (1 if k < 2 else 2)
+        if k % 2 == 0:
+            scale = 4 if k == 0 else 2
+            return (
+                Fraction(-scale * (-1) ** m, factorial(2 * m))
+                - Fraction((-1) ** (m - 1), factorial(2 * m - 1))
+            ) / 2
+        scale = 5 if k == 1 else 3
+        return (
+            Fraction(-scale * (-1) ** m, factorial(2 * m + 1))
+            + Fraction((-1) ** m, factorial(2 * m))
+        ) / 2
+
+    def derivative(k):
+        return sum(
+            coefficient(k, j) * factorial(j) / factorial(j - order) * x ** (j - order)
+            for j in range(order, terms)
+        )
+
+    return [float(derivative(k)) for k in range(4)]
+
+
+@pytest.mark.parametrize(
+    "angle", [1e-4, 0.07, 0.077, 0.1, 0.3, 1.0, 1.999, 2.001, 2.5, 3.1]
+)
+def test_left_jacobian_x_derivatives_are_accurate(angle):
+    _, first, second = se3._left_jacobian_coefficients_with_x_derivatives(
+        jnp.asarray(angle**2), 0.0
+    )
+
+    assert_allclose(
+        jnp.stack(first), _exact_left_jacobian_x_derivatives(angle, 1), rtol=1e-14
+    )
+    assert_allclose(
+        jnp.stack(second), _exact_left_jacobian_x_derivatives(angle, 2), rtol=2e-13
     )
 
 
