@@ -27,6 +27,8 @@ _DERIVATIVE_SERIES_ANGLE_SQ = wp.constant(
 )
 _DC3_SERIES = wp.constant(_SeriesVector(*_LEFT_JACOBIAN_DERIVATIVE_SERIES[0]))
 _DC4_SERIES = wp.constant(_SeriesVector(*_LEFT_JACOBIAN_DERIVATIVE_SERIES[1]))
+_D2C3_SERIES = wp.constant(_SeriesVector(*_LEFT_JACOBIAN_DERIVATIVE_SERIES[2]))
+_D2C4_SERIES = wp.constant(_SeriesVector(*_LEFT_JACOBIAN_DERIVATIVE_SERIES[3]))
 
 wp.set_module_options({"enable_backward": False})
 
@@ -196,6 +198,65 @@ def _left_coefficient_x_derivatives(angle_sq: wp.float64) -> wp.vec4d:
         d3 = common / (wp.float64(4.0) * theta6)
         d4 = alternate / (wp.float64(4.0) * theta7)
     return wp.vec4d(d1, d2, d3, d4)
+
+
+@wp.func
+def _left_coefficient_x_second_derivatives(angle_sq: wp.float64) -> wp.vec4d:
+    """Differentiate left-tangent coefficients twice with respect to angle squared.
+
+    Args:
+        angle_sq: Squared norm of the rotational exponential coordinate.
+
+    Returns:
+        Second derivatives of the four left-tangent coefficients.
+    """
+    e1 = wp.float64(0.0)
+    e2 = wp.float64(0.0)
+    e3 = wp.float64(0.0)
+    e4 = wp.float64(0.0)
+    if angle_sq <= _DERIVATIVE_SERIES_ANGLE_SQ:
+        e3 = _polynomial(angle_sq, _D2C3_SERIES)
+        e4 = _polynomial(angle_sq, _D2C4_SERIES)
+        e1 = _polynomial(angle_sq, _DC3_SERIES) + angle_sq * e3
+        e2 = _polynomial(angle_sq, _DC4_SERIES) + angle_sq * e4
+    else:
+        theta = wp.sqrt(angle_sq)
+        sine = wp.sin(theta)
+        cosine = wp.cos(theta)
+        theta2 = theta * theta
+        theta6 = theta2 * theta2 * theta2
+        common = (
+            -wp.float64(8.0)
+            + (wp.float64(8.0) - theta2) * cosine
+            + wp.float64(5.0) * theta * sine
+        )
+        alternate = (
+            -wp.float64(8.0) * theta
+            + (wp.float64(15.0) - theta2) * sine
+            - wp.float64(7.0) * theta * cosine
+        )
+        # Derivatives of common and alternate with respect to theta.
+        common_rate = (theta2 - wp.float64(3.0)) * sine + wp.float64(
+            3.0
+        ) * theta * cosine
+        alternate_rate = (
+            -wp.float64(8.0)
+            + wp.float64(5.0) * theta * sine
+            + (wp.float64(8.0) - theta2) * cosine
+        )
+        e1 = (theta * common_rate - wp.float64(4.0) * common) / (
+            wp.float64(8.0) * theta6
+        )
+        e2 = (theta * alternate_rate - wp.float64(5.0) * alternate) / (
+            wp.float64(8.0) * theta6 * theta
+        )
+        e3 = (theta * common_rate - wp.float64(6.0) * common) / (
+            wp.float64(8.0) * theta6 * theta2
+        )
+        e4 = (theta * alternate_rate - wp.float64(7.0) * alternate) / (
+            wp.float64(8.0) * theta6 * theta2 * theta
+        )
+    return wp.vec4d(e1, e2, e3, e4)
 
 
 @wp.func
