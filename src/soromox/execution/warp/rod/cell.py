@@ -150,6 +150,58 @@ CellKinematics = wp.types.matrix(shape=(16, 6), dtype=wp.float64)
 
 
 @wp.func
+def magnus_direction(
+    xi1: Vec6d,
+    xi2: Vec6d,
+    direction1: Vec6d,
+    direction2: Vec6d,
+    alpha: wp.float64,
+    commutator_coefficient: wp.float64,
+) -> Vec6d:
+    """Map strain directions at both Magnus nodes to a cell-twist direction.
+
+    Args:
+        xi1: Physical strain at the first Magnus node.
+        xi2: Physical strain at the second Magnus node.
+        direction1: Strain direction at the first node, ``B1 @ dq``.
+        direction2: Strain direction at the second node, ``B2 @ dq``.
+        alpha: Half the physical cell length.
+        commutator_coefficient: Magnus commutator coefficient.
+
+    Returns:
+        Magnus basis action ``basis @ dq``.
+    """
+    return alpha * (direction1 + direction2) + commutator_coefficient * (
+        _ad_action(direction1, xi2) + _ad_action(xi1, direction2)
+    )
+
+
+@wp.func
+def magnus_basis_dot(
+    rate1: Vec6d,
+    rate2: Vec6d,
+    direction1: Vec6d,
+    direction2: Vec6d,
+    commutator_coefficient: wp.float64,
+) -> Vec6d:
+    """Contract the Magnus basis derivative with a rate and a direction.
+
+    Args:
+        rate1: Strain rate at the first Magnus node, ``B1 @ rate``.
+        rate2: Strain rate at the second Magnus node, ``B2 @ rate``.
+        direction1: Strain direction at the first node, ``B1 @ dq``.
+        direction2: Strain direction at the second node, ``B2 @ dq``.
+        commutator_coefficient: Magnus commutator coefficient.
+
+    Returns:
+        ``D(basis)[rate] @ dq``.
+    """
+    return commutator_coefficient * (
+        _ad_action(rate1, direction2) - _ad_action(rate2, direction1)
+    )
+
+
+@wp.func
 def cell_kinematics_from_samples(
     xi1: Vec6d,
     xid1: Vec6d,
@@ -181,8 +233,8 @@ def cell_kinematics_from_samples(
     magnus_dot = length * width * xid1
     if constant_strain == 0:
         magnus = alpha * (xi1 + xi2) + commutator_coefficient * _ad_action(xi1, xi2)
-        magnus_dot = alpha * (xid1 + xid2) + commutator_coefficient * (
-            _ad_action(xid1, xi2) + _ad_action(xi1, xid2)
+        magnus_dot = magnus_direction(
+            xi1, xi2, xid1, xid2, alpha, commutator_coefficient
         )
     angle_sq = magnus[0] * magnus[0] + magnus[1] * magnus[1] + magnus[2] * magnus[2]
     coefficients = spatial_left_jacobian_coefficients(angle_sq)

@@ -24,6 +24,8 @@ from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
     _angular_dot,
+    _left_action,
+    _left_total_derivative_action,
 )
 from soromox.execution.warp.common.spatial import momentum_wrench
 
@@ -140,3 +142,66 @@ def wrench_projection_directional_derivative(
         power = -momentum_wrench(omega, power)
         result += c[r] * power_direction + cx[r] * angle_sq_direction * power
     return result
+
+
+@wp.func
+def motion_subspace_directional_derivatives(
+    omega: Vec6d,
+    omega_dot: Vec6d,
+    omega_ddot: Vec6d,
+    direction_q: Vec6d,
+    basis_dot_q: Vec6d,
+    basis_acceleration_q: Vec6d,
+    direction_v: Vec6d,
+    basis_dot_v: Vec6d,
+    direction_a: Vec6d,
+) -> tuple[Vec6d, Vec6d, Vec6d]:
+    """Differentiate the local motion of one node along paired state directions.
+
+    Matrix-free counterpart of ``motion_subspace_with_derivatives`` in
+    :mod:`soromox.utils.motion_subspace`, contracted with one direction of each
+    state. With ``S = T @ basis``, the local velocity is ``S @ v`` and the local
+    acceleration ``S @ a + Sd @ v``.
+
+    Args:
+        omega: Integrated twist.
+        omega_dot: Integrated-twist velocity ``basis @ v``.
+        omega_ddot: Integrated-twist acceleration ``basis @ a + D(basis)[v] @ v``.
+        direction_q: Direction ``d(omega)`` along ``dq``, ``basis @ dq``.
+        basis_dot_q: ``D(basis)[v] @ dq``; zero for a constant basis.
+        basis_acceleration_q: ``D(basis)[a] @ dq``; zero for a constant basis.
+        direction_v: Direction ``d(omega)`` along ``dv``, ``basis @ dv``.
+        basis_dot_v: ``D(basis)[v] @ dv``; zero for a constant basis.
+        direction_a: Direction ``d(omega)`` along ``da``, ``basis @ da``.
+
+    Returns:
+        Tuple ``(pose, velocity, acceleration)``: ``S @ dq`` and the
+        derivatives of the local velocity and acceleration along
+        ``(dq, dv, da)``.
+    """
+    angle_sq = _angular_dot(omega, omega)
+    angle_sq_rate = wp.float64(2.0) * _angular_dot(omega, omega_dot)
+    c = spatial_left_jacobian_coefficients(angle_sq)
+    c_rate = angle_sq_rate * spatial_left_jacobian_derivatives(angle_sq)
+    velocity_q, acceleration_q, convective_q = integrated_twist_directional_derivatives(
+        omega, omega_dot, omega_ddot, direction_q
+    )
+    # The configuration directions of the basis rate and the velocity
+    # direction of the twist enter the velocity and acceleration together.
+    rate = basis_dot_q + direction_v
+    velocity_rate, _, _ = integrated_twist_directional_derivatives(
+        omega, omega_dot, omega_ddot, rate
+    )
+    # S @ da, the velocity-direction basis rate from both Sd @ dv and the
+    # velocity Jacobian, and the basis acceleration act through T alone.
+    tangent_only = basis_acceleration_q + wp.float64(2.0) * basis_dot_v + direction_a
+    pose = _left_action(omega, direction_q, c)
+    velocity = velocity_q + _left_action(omega, rate, c)
+    acceleration = (
+        acceleration_q
+        + convective_q
+        + velocity_rate
+        + _left_total_derivative_action(omega, omega_dot, rate, Vec6d(), c, c_rate)
+        + _left_action(omega, tangent_only, c)
+    )
+    return pose, velocity, acceleration
