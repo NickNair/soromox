@@ -18,6 +18,7 @@ from jax import Array
 
 from .. import se2 as lie_se2
 from ..jacobian_coefficients import (
+    _adjoint_series_cutoff,
     one_minus_cosine_over_angle_squared,
     sine_over_angle,
 )
@@ -49,14 +50,18 @@ def _forward_coefficients(
 def _adjoint_coefficients(
     theta: Array, s: Array, eps: float | Array
 ) -> tuple[Array, Array, Array]:
-    r"""Return ``z``, ``sinc(z)``, and ``cosc(z)`` for an SE(2) adjoint.
+    """Return the two rotation factors for the planar adjoint.
 
-    The adjoint does not depend on ``tanc``. Avoiding its evaluation keeps the
-    single-operator public adjoint functions smaller than the full bundled
-    tangent path while retaining the same cutoff policy.
+    Args:
+        theta: Angular strain.
+        s: Integration length.
+        eps: Requested angular strain cutoff.
+
+    Returns:
+        Accumulated angle z and the values of sinc(z) and cosc(z).
     """
     z = s * theta
-    cutoff = lie_se2._left_jacobian_cutoff(_accumulated_eps(s, eps, z.dtype), z.dtype)
+    cutoff = _adjoint_series_cutoff(_accumulated_eps(s, eps, z.dtype), z.dtype)
     return (
         z,
         sine_over_angle(z, cutoff),

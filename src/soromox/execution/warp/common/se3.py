@@ -1,5 +1,5 @@
 # ruff: noqa: I001, UP018
-"""Forward-only Warp Lie-algebra preparation kernels for GVS dynamics.
+"""Spatial Lie algebra operations shared by Warp dynamics and kinematics.
 
 The implementation applies ``ad`` polynomials directly to spatial vectors
 instead of materializing dense ``ad``, tangent, or tangent-derivative
@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    forward_coefficient_series,
+)
 from soromox.execution.warp.common.so3 import _rotation_entry
 
 
@@ -47,127 +50,78 @@ def _ad_action(left: Vec6d, right: Vec6d) -> Vec6d:
 
 
 @wp.func
-def _left_coefficients(angle_sq: wp.float64) -> wp.vec4d:
-    """Evaluate stable coefficients for the SE(3) left tangent polynomial.
+def _angular_dot(a: Vec6d, b: Vec6d) -> wp.float64:
+    """Dot product of the angular components of two twists.
 
     Args:
-        angle_sq: Squared norm of the rotational exponential coordinate.
+        a: First spatial twist in angular then linear order.
+        b: Second twist in the same order.
 
     Returns:
-        Four coefficients multiplying the first through fourth powers of the
-        spatial adjoint operator.
+        Dot product of the two angular parts.
     """
-    c1 = wp.float64(0.0)
-    c2 = wp.float64(0.0)
-    c3 = wp.float64(0.0)
-    c4 = wp.float64(0.0)
-    if angle_sq <= wp.float64(0.00580466633864119):
-        x = angle_sq
-        c1 = wp.float64(0.5) + x * x * (
-            -wp.float64(1.0 / 720.0)
-            + x * (wp.float64(1.0 / 20160.0) - x * wp.float64(1.0 / 1209600.0))
-        )
-        c2 = wp.float64(1.0 / 6.0) + x * x * (
-            -wp.float64(1.0 / 5040.0)
-            + x * (wp.float64(1.0 / 181440.0) - x * wp.float64(1.0 / 13305600.0))
-        )
-        c3 = wp.float64(1.0 / 24.0) + x * (
-            -wp.float64(1.0 / 360.0)
-            + x
-            * (
-                wp.float64(1.0 / 13440.0)
-                + x * (-wp.float64(1.0 / 907200.0) + x * wp.float64(1.0 / 95800320.0))
-            )
-        )
-        c4 = wp.float64(1.0 / 120.0) + x * (
-            -wp.float64(1.0 / 2520.0)
-            + x
-            * (
-                wp.float64(1.0 / 120960.0)
-                + x
-                * (-wp.float64(1.0 / 9979200.0) + x * wp.float64(1.0 / 1245404160.0))
-            )
-        )
-    else:
-        theta = wp.sqrt(angle_sq)
-        sine = wp.sin(theta)
-        cosine = wp.cos(theta)
-        theta2 = theta * theta
-        theta3 = theta2 * theta
-        theta4 = theta2 * theta2
-        theta5 = theta4 * theta
-        c1 = (wp.float64(4.0) - wp.float64(4.0) * cosine - theta * sine) / (
-            wp.float64(2.0) * theta2
-        )
-        c2 = (wp.float64(4.0) * theta - wp.float64(5.0) * sine + theta * cosine) / (
-            wp.float64(2.0) * theta3
-        )
-        c3 = (wp.float64(2.0) - wp.float64(2.0) * cosine - theta * sine) / (
-            wp.float64(2.0) * theta4
-        )
-        c4 = (wp.float64(2.0) * theta - wp.float64(3.0) * sine + theta * cosine) / (
-            wp.float64(2.0) * theta5
-        )
-    return wp.vec4d(c1, c2, c3, c4)
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 @wp.func
-def _left_coefficient_x_derivatives(angle_sq: wp.float64) -> wp.vec4d:
-    """Differentiate left-tangent coefficients with respect to angle squared.
+def _angular_linear_dot(a: Vec6d, b: Vec6d) -> wp.float64:
+    """Dot the angular part of a with the linear part of b.
 
     Args:
-        angle_sq: Squared norm of the rotational exponential coordinate.
+        a: Twist supplying the angular part.
+        b: Twist supplying the linear part.
 
     Returns:
-        Derivatives of the four left-tangent coefficients.
+        Dot product of the first three components of ``a`` and last three of ``b``.
     """
-    d1 = wp.float64(0.0)
-    d2 = wp.float64(0.0)
-    d3 = wp.float64(0.0)
-    d4 = wp.float64(0.0)
-    if angle_sq <= wp.float64(0.00580466633864119):
-        x = angle_sq
-        d1 = x * (
-            -wp.float64(1.0 / 360.0)
-            + x * (wp.float64(1.0 / 6720.0) - x * wp.float64(1.0 / 302400.0))
-        )
-        d2 = x * (
-            -wp.float64(1.0 / 2520.0)
-            + x * (wp.float64(1.0 / 60480.0) - x * wp.float64(1.0 / 3326400.0))
-        )
-        d3 = -wp.float64(1.0 / 360.0) + x * (
-            wp.float64(1.0 / 6720.0)
-            + x * (-wp.float64(1.0 / 302400.0) + x * wp.float64(1.0 / 23950080.0))
-        )
-        d4 = -wp.float64(1.0 / 2520.0) + x * (
-            wp.float64(1.0 / 60480.0)
-            + x * (-wp.float64(1.0 / 3326400.0) + x * wp.float64(1.0 / 311351040.0))
-        )
-    else:
-        theta = wp.sqrt(angle_sq)
-        sine = wp.sin(theta)
-        cosine = wp.cos(theta)
-        theta2 = theta * theta
-        theta3 = theta2 * theta
-        theta4 = theta2 * theta2
-        theta5 = theta4 * theta
-        theta6 = theta3 * theta3
-        theta7 = theta6 * theta
-        common = (
-            -wp.float64(8.0)
-            + (wp.float64(8.0) - theta2) * cosine
-            + wp.float64(5.0) * theta * sine
-        )
-        alternate = (
-            -wp.float64(8.0) * theta
-            + (wp.float64(15.0) - theta2) * sine
-            - wp.float64(7.0) * theta * cosine
-        )
-        d1 = common / (wp.float64(4.0) * theta4)
-        d2 = alternate / (wp.float64(4.0) * theta5)
-        d3 = common / (wp.float64(4.0) * theta6)
-        d4 = alternate / (wp.float64(4.0) * theta7)
-    return wp.vec4d(d1, d2, d3, d4)
+    return a[0] * b[3] + a[1] * b[4] + a[2] * b[5]
+
+
+@wp.func
+def _reduced_action(
+    first_power: Vec6d, second_power: Vec6d, weights: wp.vec4d
+) -> Vec6d:
+    """Combine two adjoint powers and the lower block correction.
+
+    Args:
+        first_power: First adjoint action on a vector, or its derivative.
+        second_power: Second adjoint action on the same vector, or its derivative.
+        weights: Two action weights followed by two linear block corrections.
+
+    Returns:
+        Weighted spatial vector with the correction applied to its linear part.
+    """
+    result = weights[0] * first_power + weights[1] * second_power
+    for i in range(3):
+        result[i + 3] += weights[2] * first_power[i] + weights[3] * second_power[i]
+    return result
+
+
+@wp.func
+def _reduced_weights(
+    angle_sq: wp.float64, twice_angular_linear_dot: wp.float64, coefficients: wp.vec4d
+) -> wp.vec4d:
+    """Reduce the third and fourth powers of the spatial adjoint.
+
+    For A = ad(xi), x = omega · omega and k = 2 omega · v, the identity
+    A³ = -x A - k L A also gives A⁴ by multiplication with A. The matrix
+    L copies the angular block into the linear block and zeros the rest.
+
+    Args:
+        angle_sq: Square of the rotation angle measured in radians.
+        twice_angular_linear_dot: Twice the dot product of the angular and linear parts
+            of the twist.
+        coefficients: Factors of A through A⁴ in the left Jacobian or its derivative.
+
+    Returns:
+        Weights for A, A², L A and L A², in that order.
+    """
+    return wp.vec4d(
+        coefficients[0] - angle_sq * coefficients[2],
+        coefficients[1] - angle_sq * coefficients[3],
+        -twice_angular_linear_dot * coefficients[2],
+        -twice_angular_linear_dot * coefficients[3],
+    )
 
 
 @wp.func
@@ -177,17 +131,16 @@ def _left_action(xi: Vec6d, value: Vec6d, coefficients: wp.vec4d) -> Vec6d:
     Args:
         xi: Spatial exponential coordinate.
         value: Spatial vector to transform.
-        coefficients: Polynomial coefficients from :func:`_left_coefficients`.
+        coefficients: Polynomial coefficients from the spatial left Jacobian.
 
     Returns:
         Left-tangent action on ``value``.
     """
-    result = value
-    power = value
-    for order in range(4):
-        power = _ad_action(xi, power)
-        result += coefficients[order] * power
-    return result
+    x = _angular_dot(xi, xi)
+    k = wp.float64(2.0) * _angular_linear_dot(xi, xi)
+    p = _ad_action(xi, value)
+    q = _ad_action(xi, p)
+    return value + _reduced_action(p, q, _reduced_weights(x, k, coefficients))
 
 
 @wp.func
@@ -212,16 +165,26 @@ def _left_total_derivative_action(
     Returns:
         Directional derivative of ``J_l(xi) @ value``.
     """
-    result = value_dot
-    power = value
-    power_dot = value_dot
-    for order in range(4):
-        power_previous = power
-        power = _ad_action(xi, power_previous)
-        power_dot = _ad_action(xi_dot, power_previous) + _ad_action(xi, power_dot)
-        result += coefficient_directions[order] * power
-        result += coefficients[order] * power_dot
-    return result
+    x = _angular_dot(xi, xi)
+    k = wp.float64(2.0) * _angular_linear_dot(xi, xi)
+    dx = wp.float64(2.0) * _angular_dot(xi, xi_dot)
+    dk = wp.float64(2.0) * (
+        _angular_linear_dot(xi_dot, xi) + _angular_linear_dot(xi, xi_dot)
+    )
+    weights = _reduced_weights(x, k, coefficients)
+    dweights = _reduced_weights(x, k, coefficient_directions) - wp.vec4d(
+        dx * coefficients[2],
+        dx * coefficients[3],
+        dk * coefficients[2],
+        dk * coefficients[3],
+    )
+    p = _ad_action(xi, value)
+    q = _ad_action(xi, p)
+    dp = _ad_action(xi_dot, value) + _ad_action(xi, value_dot)
+    dq = _ad_action(xi_dot, p) + _ad_action(xi, dp)
+    return (
+        value_dot + _reduced_action(dp, dq, weights) + _reduced_action(p, q, dweights)
+    )
 
 
 @wp.func
@@ -234,41 +197,15 @@ def _forward_coefficients(angle_sq: wp.float64) -> wp.vec3d:
     Returns:
         ``(sinc, cosc, tanc)`` coefficients used by rotation and translation.
     """
-    sinc = wp.float64(0.0)
-    cosc = wp.float64(0.0)
-    tanc = wp.float64(0.0)
     if angle_sq <= wp.float64(0.0024607823917256556):
-        x = angle_sq
-        sinc = wp.float64(1.0) + x * (
-            -wp.float64(1.0 / 6.0)
-            + x
-            * (
-                wp.float64(1.0 / 120.0)
-                + x * (-wp.float64(1.0 / 5040.0) + x * wp.float64(1.0 / 362880.0))
-            )
-        )
-        cosc = wp.float64(0.5) + x * (
-            -wp.float64(1.0 / 24.0)
-            + x
-            * (
-                wp.float64(1.0 / 720.0)
-                + x * (-wp.float64(1.0 / 40320.0) + x * wp.float64(1.0 / 3628800.0))
-            )
-        )
-        tanc = wp.float64(1.0 / 6.0) + x * (
-            -wp.float64(1.0 / 120.0)
-            + x
-            * (
-                wp.float64(1.0 / 5040.0)
-                + x * (-wp.float64(1.0 / 362880.0) + x * wp.float64(1.0 / 39916800.0))
-            )
-        )
-    else:
-        theta = wp.sqrt(angle_sq)
-        sinc = wp.sin(theta) / theta
-        cosc = (wp.float64(1.0) - wp.cos(theta)) / angle_sq
-        tanc = (theta - wp.sin(theta)) / (angle_sq * theta)
-    return wp.vec3d(sinc, cosc, tanc)
+        return forward_coefficient_series(angle_sq)
+    theta = wp.sqrt(angle_sq)
+    sine = wp.sin(theta)
+    return wp.vec3d(
+        sine / theta,
+        (wp.float64(1.0) - wp.cos(theta)) / angle_sq,
+        (theta - sine) / (angle_sq * theta),
+    )
 
 
 @wp.func

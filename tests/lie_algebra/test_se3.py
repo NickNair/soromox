@@ -1,4 +1,5 @@
 import jax
+import numpy as np
 import pytest
 from jax import Array
 from jax import numpy as jnp
@@ -9,9 +10,11 @@ from soromox.autodiff import strict_singularities_mode
 from soromox.utils.geometry import poses
 from soromox.utils.lie_algebra import se2, se3, so3
 from soromox.utils.lie_algebra.jacobian_coefficients import (
+    _adjoint_series_cutoff,
     inverse_left_jacobian_series_threshold,
 )
 from soromox.utils.tolerance import Tolerance
+from tests.lie_algebra.references import ANGLES
 
 jax.config.update("jax_enable_x64", True)
 
@@ -349,37 +352,41 @@ def test_small_adjoint_se3_matches_block_structure():
     assert_allclose(result, expected, rtol=RTOL, atol=ATOL)
 
 
-def test_left_jacobian_se3_matches_exponential_series():
-    xi = jnp.array([0.2, -0.3, 0.4, -0.7, 0.1, 0.3])
-    ad_xi = se3.small_adjoint(xi)
-    expected = jnp.eye(6)
-    power = expected
-    factorial = 1.0
-    for order in range(1, 30):
-        power = power @ ad_xi
-        factorial *= order + 1
-        expected = expected + power / factorial
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_spatial_blocks_match_adjoint_powers(dtype: type) -> None:
+    """Check the compact value path against the full polynomial for general twists.
 
-    actual = se3.left_jacobian(xi, EPS)
+    Args:
+        dtype: Floating point type for the JAX calculation.
 
-    assert_allclose(actual, expected, rtol=RTOL, atol=ATOL)
+    Returns:
+        None. Checks both the Jacobian and its directional derivative.
+    """
+    with jax.enable_x64(True):
 
+        def check(xi: jax.Array) -> tuple[jax.Array, jax.Array]:
+            """Evaluate both spatial representations.
 
-def test_left_jacobian_se3_directional_derivative_matches_autodiff():
-    xi = jnp.array([0.2, -0.3, 0.4, -0.7, 0.1, 0.3])
-    xid = jnp.array([-0.1, 0.5, 0.2, 0.4, -0.2, 0.6])
-    expected = jax.jvp(lambda value: se3.left_jacobian(value, EPS), (xi,), (xid,))[1]
+            Args:
+                xi: Spatial twist used as the evaluation point and direction.
 
-    jacobian, actual = se3.left_jacobian_and_directional_derivative(xi, xid, EPS)
+            Returns:
+                Two stacks containing each Jacobian and its derivative.
+            """
+            value, slope = jax.jvp(lambda x: se3.left_jacobian(x, 0.0), (xi,), (xi,))
+            bundled, derivative = se3.left_jacobian_and_directional_derivative(
+                xi, xi, 0.0
+            )
+            return jnp.stack((value, slope)), jnp.stack((bundled, derivative))
 
-    assert_allclose(jacobian, se3.left_jacobian(xi, EPS), rtol=RTOL, atol=ATOL)
-    assert_allclose(actual, expected, rtol=RTOL, atol=ATOL)
-    assert_allclose(
-        actual,
-        se3.left_jacobian_directional_derivative(xi, xid, EPS),
-        rtol=RTOL,
-        atol=ATOL,
-    )
+        rng = np.random.default_rng(307)
+        twists = rng.normal(size=(len(ANGLES), 6))
+        twists[:, :3] *= (np.array(ANGLES) / np.linalg.norm(twists[:, :3], axis=1))[
+            :, None
+        ]
+        actual, expected = jax.jit(jax.vmap(check))(jnp.asarray(twists, dtype=dtype))
+        tol = 2e-6 if dtype == jnp.float32 else 5e-14
+        assert_allclose(actual, expected, atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize(
@@ -529,7 +536,19 @@ def _reduced_coefficient_references(angle_sq):
 def test_reduced_coefficients_and_derivatives(
     scale, dtype, rtol, atol, derivative_atol
 ):
-    angle = scale * se3._left_jacobian_series_threshold(dtype)
+    """Check spatial adjoint and Jacobian factors at small rotations.
+
+    Args:
+        scale: Scale applied to the adjoint series cutoff.
+        dtype: Floating point type used for the test.
+        rtol: Relative error tolerance.
+        atol: Absolute error tolerance.
+        derivative_atol: Absolute tolerance for the coefficient derivatives.
+
+    Returns:
+        None. Checks the factors and the Jacobian coefficient derivatives.
+    """
+    angle = scale * _adjoint_series_cutoff(0.0, dtype)
     angle_sq = angle**2
     adjoint_actual = jnp.stack(se3._adjoint_exponential_coefficients(angle_sq, 0.0))
     jacobian_actual, derivative_actual = (

@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _adjoint_inverse_action,
@@ -12,7 +15,6 @@ from soromox.execution.warp.common.se3 import (
     _adjoint_inverse_transpose_action,
     _forward_coefficients,
     _left_action,
-    _left_coefficients,
     _translation,
 )
 from soromox.execution.warp.common.spatial import (
@@ -99,7 +101,7 @@ def spatial_segment_pose_twist_kernel(
         partial_twist = _left_action(
             accumulated,
             accumulated_dot,
-            _left_coefficients(angle_sq),
+            spatial_left_jacobian_coefficients(angle_sq),
         )
         boundary_twist = _adjoint_inverse_action(
             omega,
@@ -192,7 +194,7 @@ def spatial_pose_twist_samples_kernel(
     partial_twist = _left_action(
         accumulated,
         accumulated_dot,
-        _left_coefficients(angle_sq),
+        spatial_left_jacobian_coefficients(angle_sq),
     )
     body_twist = _adjoint_inverse_action(
         omega,
@@ -275,7 +277,7 @@ def spatial_sample_vjp_kernel(
     omega = wp.vec3d(accumulated[0], accumulated[1], accumulated[2])
     linear = wp.vec3d(accumulated[3], accumulated[4], accumulated[5])
     angle_sq = wp.dot(omega, omega)
-    coefficients = _left_coefficients(angle_sq)
+    coefficients = spatial_left_jacobian_coefficients(angle_sq)
     exponential_coefficients = _forward_coefficients(angle_sq)
     translation = _translation(omega, linear, exponential_coefficients)
     pose = wp.mat44d()
@@ -358,7 +360,7 @@ def spatial_segment_vjp_kernel(
         omega = wp.vec3d(accumulated[0], accumulated[1], accumulated[2])
         linear = wp.vec3d(accumulated[3], accumulated[4], accumulated[5])
         angle_sq = wp.dot(omega, omega)
-        coefficients = _left_coefficients(angle_sq)
+        coefficients = spatial_left_jacobian_coefficients(angle_sq)
         exponential_coefficients = _forward_coefficients(angle_sq)
         translation = _translation(omega, linear, exponential_coefficients)
         source_wrench = _adjoint_inverse_transpose_action(
@@ -427,7 +429,7 @@ def spatial_cooperative_segment_vjp_kernel(
         omega = wp.vec3d(accumulated[0], accumulated[1], accumulated[2])
         linear = wp.vec3d(accumulated[3], accumulated[4], accumulated[5])
         angle_sq = wp.dot(omega, omega)
-        coefficients = _left_coefficients(angle_sq)
+        coefficients = spatial_left_jacobian_coefficients(angle_sq)
         exponential_coefficients = _forward_coefficients(angle_sq)
         translation = _translation(omega, linear, exponential_coefficients)
 

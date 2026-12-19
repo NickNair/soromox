@@ -18,6 +18,26 @@ def test_powers_builds_requested_orders():
     assert_allclose(actual[3], matrix @ matrix @ matrix)
 
 
+def test_power_directions_at_degrees_zero_and_one() -> None:
+    """Check the starting terms before the power recurrence begins.
+
+    Returns:
+        None. Verifies the lengths, values and directions of both lists.
+    """
+    matrix = jnp.array([[1.0, 2.0], [-0.5, 3.0]])
+    direction = jnp.array([[0.2, -0.1], [0.4, 0.3]])
+    for degree in (0, 1):
+        powers, derivatives = _matrix_polynomials.powers_and_directional_derivatives(
+            matrix, direction, degree
+        )
+        assert len(powers) == len(derivatives) == degree + 1
+        assert_allclose(powers[0], jnp.eye(2))
+        assert_allclose(derivatives[0], jnp.zeros_like(matrix))
+        if degree == 1:
+            assert_allclose(powers[1], matrix)
+            assert_allclose(derivatives[1], direction)
+
+
 def test_power_directions_match_centered_difference():
     matrix = jnp.array([[1.0, 2.0], [-0.5, 3.0]])
     direction = jnp.array([[0.2, -0.1], [0.4, 0.3]])

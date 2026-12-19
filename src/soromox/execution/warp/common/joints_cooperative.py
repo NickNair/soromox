@@ -6,6 +6,10 @@ from __future__ import annotations
 import warp as wp
 
 from soromox.execution.warp.common.joints import JointTermsData
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+    spatial_left_jacobian_derivatives,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
@@ -13,8 +17,6 @@ from soromox.execution.warp.common.se3 import (
     _adjoint_inverse_entry,
     _forward_coefficients,
     _left_action,
-    _left_coefficient_x_derivatives,
-    _left_coefficients,
     _left_total_derivative_action,
     _translation,
 )
@@ -107,7 +109,9 @@ def cooperative_joint_terms_at(
     coefficient_index = lane
     coefficient_value = wp.float64(0.0)
     if coefficient_index < 4:
-        coefficient_value = _left_coefficients(angle_sq_shared[0])[coefficient_index]
+        coefficient_value = spatial_left_jacobian_coefficients(angle_sq_shared[0])[
+            coefficient_index
+        ]
     wp.tile_scatter_masked(
         coefficients_shared, coefficient_index, coefficient_value, coefficient_index < 4
     )
@@ -153,7 +157,7 @@ def cooperative_joint_terms_at(
     )
     if lane == 0:
         velocity = _left_action(xi, xid, coefficients)
-        coefficient_derivatives = _left_coefficient_x_derivatives(angle_sq_shared[0])
+        coefficient_derivatives = spatial_left_jacobian_derivatives(angle_sq_shared[0])
         angle_sq_dot = wp.float64(2.0) * (
             xi[0] * xid[0] + xi[1] * xid[1] + xi[2] * xid[2]
         )

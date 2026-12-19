@@ -17,12 +17,28 @@ def powers(matrix: Array, degree: int) -> list[Array]:
 def powers_and_directional_derivatives(
     matrix: Array, matrix_direction: Array, degree: int
 ) -> tuple[list[Array], list[Array]]:
-    """Return powers and their derivatives along ``matrix_direction``."""
-    current = jnp.eye(matrix.shape[0], dtype=matrix.dtype)
-    current_direction = jnp.zeros_like(matrix)
-    result = [current]
-    result_directions = [current_direction]
-    for _ in range(degree):
+    """Return powers of a square matrix and their directional derivatives.
+
+    Args:
+        matrix: Square matrix to raise to successive powers.
+        matrix_direction: Perturbation with the same shape as ``matrix``.
+        degree: Highest power to include.
+
+    Returns:
+        Lists of powers and their derivatives, starting with the identity
+        and the zero matrix at degree zero.
+    """
+    result = [jnp.eye(matrix.shape[0], dtype=matrix.dtype)]
+    result_directions = [jnp.zeros_like(matrix)]
+    if degree < 1:
+        return result, result_directions
+
+    # The first power and its derivative are already available. Starting
+    # here avoids multiplying by the identity and the zero matrix.
+    current, current_direction = matrix, matrix_direction
+    result.append(current)
+    result_directions.append(current_direction)
+    for _ in range(1, degree):
         next_direction = current_direction @ matrix + current @ matrix_direction
         current = current @ matrix
         result.append(current)

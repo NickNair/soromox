@@ -5,106 +5,12 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    planar_left_jacobian_coefficients,
+    planar_left_jacobian_derivatives,
+)
+
 wp.set_module_options({"enable_backward": False})
-
-
-@wp.func
-def _forward_coefficients(z: wp.float64, cutoff: wp.float64) -> wp.vec3d:
-    """Evaluate stable scalar coefficients for planar exponential operators.
-
-    Args:
-        z: Integrated planar rotation.
-        cutoff: Magnitude below which a polynomial expansion is used.
-
-    Returns:
-        Stable ``(sinc, cosc, tanc)`` coefficients.
-    """
-    x = z * z
-    if wp.abs(z) <= cutoff:
-        return wp.vec3d(
-            wp.float64(1.0)
-            + x
-            * (
-                -wp.float64(1.0 / 6.0)
-                + x
-                * (
-                    wp.float64(1.0 / 120.0)
-                    + x * (-wp.float64(1.0 / 5040.0) + x * wp.float64(1.0 / 362880.0))
-                )
-            ),
-            wp.float64(0.5)
-            + x
-            * (
-                -wp.float64(1.0 / 24.0)
-                + x
-                * (
-                    wp.float64(1.0 / 720.0)
-                    + x * (-wp.float64(1.0 / 40320.0) + x * wp.float64(1.0 / 3628800.0))
-                )
-            ),
-            wp.float64(1.0 / 6.0)
-            + x
-            * (
-                -wp.float64(1.0 / 120.0)
-                + x
-                * (
-                    wp.float64(1.0 / 5040.0)
-                    + x
-                    * (-wp.float64(1.0 / 362880.0) + x * wp.float64(1.0 / 39916800.0))
-                )
-            ),
-        )
-    sine = wp.sin(z)
-    cosine = wp.cos(z)
-    return wp.vec3d(
-        sine / z,
-        (wp.float64(1.0) - cosine) / x,
-        (z - sine) / (x * z),
-    )
-
-
-@wp.func
-def _forward_coefficient_x_derivatives(z: wp.float64, cutoff: wp.float64) -> wp.vec3d:
-    """Differentiate planar exponential coefficients with respect to ``z**2``.
-
-    Args:
-        z: Integrated planar rotation.
-        cutoff: Magnitude below which a polynomial expansion is used.
-
-    Returns:
-        Derivatives of ``(sinc, cosc, tanc)`` with respect to ``z**2``.
-    """
-    x = z * z
-    if wp.abs(z) <= cutoff:
-        return wp.vec3d(
-            -wp.float64(1.0 / 6.0)
-            + x
-            * (
-                wp.float64(1.0 / 60.0)
-                + x * (-wp.float64(1.0 / 1680.0) + x * wp.float64(1.0 / 90720.0))
-            ),
-            -wp.float64(1.0 / 24.0)
-            + x
-            * (
-                wp.float64(1.0 / 360.0)
-                + x * (-wp.float64(1.0 / 13440.0) + x * wp.float64(1.0 / 907200.0))
-            ),
-            -wp.float64(1.0 / 120.0)
-            + x
-            * (
-                wp.float64(1.0 / 2520.0)
-                + x * (-wp.float64(1.0 / 120960.0) + x * wp.float64(1.0 / 9979200.0))
-            ),
-        )
-    sine = wp.sin(z)
-    cosine = wp.cos(z)
-    return wp.vec3d(
-        (z * cosine - sine) / (wp.float64(2.0) * x * z),
-        (z * sine + wp.float64(2.0) * cosine - wp.float64(2.0))
-        / (wp.float64(2.0) * x * x),
-        (wp.float64(3.0) * sine - wp.float64(2.0) * z - z * cosine)
-        / (wp.float64(2.0) * x * x * z),
-    )
 
 
 @wp.func
@@ -129,15 +35,18 @@ def _constant_strain_operators(
         transported tangent time-derivative action on strain rate.
     """
     z = s * xi[0]
-    adjoint_cutoff = wp.max(wp.abs(s * adjoint_eps), wp.float64(0.04964607461902946))
-    adjoint_coefficients = _forward_coefficients(z, adjoint_cutoff)
-    adjoint_sinc = adjoint_coefficients[0]
-    adjoint_cosc = adjoint_coefficients[1]
-    cosine = wp.cos(z)
-    sine = wp.sin(z)
+    # Reuse one evaluation for both operators. Recover sin and cos from
+    # their scaled forms without a second pair of trigonometric calls.
+    cutoff = wp.max(wp.abs(s * adjoint_eps), wp.abs(s * tangent_eps))
+    coefficients = planar_left_jacobian_coefficients(z, cutoff)
+    sinc = coefficients[0]
+    cosc = coefficients[1]
+    tanc = coefficients[2]
+    cosine = wp.float64(1.0) - z * z * cosc
+    sine = z * sinc
     adjoint_translation = wp.vec2d(
-        s * (adjoint_sinc * xi[2] + z * adjoint_cosc * xi[1]),
-        s * (-adjoint_sinc * xi[1] + z * adjoint_cosc * xi[2]),
+        s * (sinc * xi[2] + z * cosc * xi[1]),
+        s * (-sinc * xi[1] + z * cosc * xi[2]),
     )
 
     adjoint_inverse = wp.mat33d()
@@ -153,12 +62,7 @@ def _constant_strain_operators(
     adjoint_inverse[2, 1] = -sine
     adjoint_inverse[2, 2] = cosine
 
-    tangent_cutoff = wp.max(wp.abs(s * tangent_eps), wp.float64(0.07618835359095202))
-    coefficients = _forward_coefficients(z, tangent_cutoff)
-    coefficient_x_derivatives = _forward_coefficient_x_derivatives(z, tangent_cutoff)
-    sinc = coefficients[0]
-    cosc = coefficients[1]
-    tanc = coefficients[2]
+    coefficient_x_derivatives = planar_left_jacobian_derivatives(z, coefficients)
     accumulated_x = s * xi[1]
     accumulated_y = s * xi[2]
     lower_left = wp.vec2d(
@@ -178,9 +82,9 @@ def _constant_strain_operators(
     accumulated_dot_y = s * xid[2]
     z_dot = s * xid[0]
     x = z * z
-    sinc_x = coefficient_x_derivatives[0]
-    cosc_x = coefficient_x_derivatives[1]
-    tanc_x = coefficient_x_derivatives[2]
+    sinc_x = wp.float64(0.5) * (tanc - cosc)
+    cosc_x = coefficient_x_derivatives[0]
+    tanc_x = coefficient_x_derivatives[1]
     sinc_dot = wp.float64(2.0) * z * sinc_x * z_dot
     cosc_dot = wp.float64(2.0) * z * cosc_x * z_dot
     z_cosc_dot = z_dot * (cosc + wp.float64(2.0) * x * cosc_x)
@@ -238,8 +142,8 @@ def planar_pose_step(
         Absolute planar pose ``[theta, x, y]`` after the step.
     """
     z = arc_length * xi[0]
-    cutoff = wp.max(wp.abs(arc_length * eps), wp.float64(0.04964607461902946))
-    coefficients = _forward_coefficients(z, cutoff)
+    cutoff = wp.abs(arc_length * eps)
+    coefficients = planar_left_jacobian_coefficients(z, cutoff)
     vx = arc_length * xi[1]
     vy = arc_length * xi[2]
     local_x = coefficients[0] * vx - z * coefficients[1] * vy
@@ -255,7 +159,5 @@ def planar_pose_step(
 
 __all__ = [
     "_constant_strain_operators",
-    "_forward_coefficients",
-    "_forward_coefficient_x_derivatives",
     "planar_pose_step",
 ]

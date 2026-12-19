@@ -9,6 +9,7 @@ from numpy.testing import assert_allclose
 from soromox.autodiff import strict_singularities_mode
 from soromox.utils.lie_algebra import se3
 from soromox.utils.lie_algebra.constant_strain import se3 as constant_strain_se3
+from soromox.utils.lie_algebra.jacobian_coefficients import _adjoint_series_cutoff
 from soromox.utils.tolerance import Tolerance
 
 jax.config.update("jax_enable_x64", True)
@@ -167,8 +168,19 @@ def _integrated_exp_series_directional(matrix, matrix_direction, s, terms=20):
     [(jnp.float64, 2e-9, 2e-10), (jnp.float32, 1e-3, 1e-4)],
 )
 def test_operators_match_independent_series(scale, dtype, rtol, atol):
+    """Compare constant strain operators with their matrix series.
+
+    Args:
+        scale: Scale applied to the adjoint series cutoff.
+        dtype: Floating point type used for the test.
+        rtol: Relative error tolerance.
+        atol: Absolute error tolerance.
+
+    Returns:
+        None. Checks values and derivatives near the adjoint cutoff.
+    """
     s = jnp.asarray(0.73, dtype=dtype)
-    threshold = se3._left_jacobian_series_threshold(dtype)
+    threshold = _adjoint_series_cutoff(0.0, dtype)
     theta = scale * threshold / s
     axis = jnp.array([1.0, -2.0, 0.5], dtype=dtype)
     axis = axis / jnp.sqrt(jnp.dot(axis, axis))
@@ -242,8 +254,19 @@ def test_zero_arc_length_limits():
     [(jnp.float64, 2e-9, 2e-10), (jnp.float32, 1e-3, 1e-4)],
 )
 def test_fused_operators_match_public_operators(scale, dtype, rtol, atol):
+    """Compare the bundled adjoint and tangent with separate evaluations.
+
+    Args:
+        scale: Scale applied to the adjoint series cutoff.
+        dtype: Floating point type used for the test.
+        rtol: Relative error tolerance.
+        atol: Absolute error tolerance.
+
+    Returns:
+        None. Checks the operators with and without a twist rate.
+    """
     s = jnp.asarray(0.73, dtype=dtype)
-    threshold = se3._left_jacobian_series_threshold(dtype)
+    threshold = _adjoint_series_cutoff(0.0, dtype)
     theta = scale * threshold / s
     axis = jnp.array([1.0, -2.0, 0.5], dtype=dtype)
     axis = axis / jnp.linalg.norm(axis)

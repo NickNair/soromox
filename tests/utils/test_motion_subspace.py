@@ -7,7 +7,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.linalg import expm
 
 from soromox.systems._inertia_derivatives import local_operators_pushforward
 from soromox.utils.lie_algebra import se3
@@ -15,6 +14,7 @@ from soromox.utils.motion_subspace import (
     motion_subspace_with_derivatives,
     motion_subspace_wrench_jacobian,
 )
+from tests.lie_algebra.references import matrix_series_reference
 
 jax.config.update("jax_enable_x64", True)
 
@@ -388,60 +388,17 @@ def test_motion_subspace_derivatives_preserve_precision_near_series_cutoffs(
             assert_allclose(value, reference_value, rtol=rtol, atol=atol)
 
 
-def _matrix_series_reference(h, basis, reference, q, velocity, acceleration, wrench):
-    """Differentiate an unreduced matrix series without scalar SE(3) coefficients."""
-
-    def skew(value):
-        x, y, z = value
-        return np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-
-    def adjoint(value):
-        zero = np.zeros((3, 3))
-        return np.block([[skew(value[:3]), zero], [skew(value[3:]), skew(value[:3])]])
-
-    z = h * basis
-    omega = h * (basis @ q + reference)
-    omega_rate = z @ velocity
-    k = adjoint(omega)
-    rate_k = adjoint(omega_rate)
-    direction_k = np.stack([adjoint(column) for column in z.T])
-    term = np.eye(6)
-    rate = np.zeros((6, 6))
-    partial = np.zeros_like(direction_k)
-    mixed = np.zeros_like(direction_k)
-    tangent, tangent_rate = term.copy(), rate.copy()
-    tangent_partial, tangent_mixed = partial.copy(), mixed.copy()
-    # J_l = sum(ad_omega**degree / (degree + 1)!). Differentiate each
-    # matrix product directly, independently of the reduced polynomial.
-    for degree in range(1, 81):
-        denominator = degree + 1
-        term, rate, partial, mixed = (
-            term @ k / denominator,
-            (rate @ k + term @ rate_k) / denominator,
-            (partial @ k + term @ direction_k) / denominator,
-            (mixed @ k + partial @ rate_k + rate @ direction_k) / denominator,
-        )
-        tangent += term
-        tangent_rate += rate
-        tangent_partial += partial
-        tangent_mixed += mixed
-    hat = np.zeros((4, 4))
-    hat[:3, :3] = skew(omega[:3])
-    hat[:3, 3] = omega[3:]
-    return (
-        expm(hat),
-        tangent @ z,
-        tangent_rate @ z,
-        np.einsum("nij,j->in", tangent_partial, omega_rate),
-        np.einsum("nij,j->in", tangent_partial, z @ acceleration),
-        np.einsum("nij,j->in", tangent_mixed, omega_rate),
-        np.einsum("nij,jm,i->mn", tangent_partial, z, wrench),
-    )
-
-
 @pytest.mark.parametrize("num_dofs, h", [(2, 0.07), (5, 0.7), (6, 1.3)])
 def test_motion_subspace_derivatives_match_independent_matrix_series(num_dofs, h):
-    """Validate dense bases, nonzero reference curvature, and large rotations."""
+    """Validate dense bases, nonzero reference curvature, and large rotations.
+
+    Args:
+        num_dofs: Number of generalized coordinates.
+        h: Integration length.
+
+    Returns:
+        None. Compares motion and projected wrench derivatives with the matrix series.
+    """
     rng = np.random.default_rng(85133 + num_dofs)
     basis = rng.normal(size=(6, num_dofs)) * 0.6
     samples, expected = [], []
@@ -456,7 +413,7 @@ def test_motion_subspace_derivatives_match_independent_matrix_series(num_dofs, h
         reference[:3] = axis * angle / h - (basis @ q)[:3]
         samples.append((q, reference, velocity, acceleration, wrench))
         expected.append(
-            _matrix_series_reference(
+            matrix_series_reference(
                 h, basis, reference, q, velocity, acceleration, wrench
             )
         )

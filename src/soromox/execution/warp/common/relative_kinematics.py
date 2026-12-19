@@ -10,13 +10,15 @@ import equinox as eqx
 import jax.numpy as jnp
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+)
 from soromox.execution.warp.common.rotations import _quaternion_rotation_matrix
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
     _exponential_transform,
     _left_action,
-    _left_coefficients,
 )
 
 
@@ -234,7 +236,9 @@ def relative_kinematics_kernel(
             derivative = _transport(
                 step,
                 derivative
-                + _left_action(increment, variation, _left_coefficients(angle_sq)),
+                + _left_action(
+                    increment, variation, spatial_left_jacobian_coefficients(angle_sq)
+                ),
             )
         if cell == 0:
             if lane == 0:

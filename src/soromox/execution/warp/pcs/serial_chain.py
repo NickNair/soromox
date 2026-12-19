@@ -8,6 +8,10 @@ from ..common.floating_base import (
     _root_motion,
     _root_rotation,
 )
+from ..common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+    spatial_left_jacobian_derivatives,
+)
 from ..common.relative_kinematics import _transport
 from ..common.se2 import _constant_strain_operators
 from ..common.se3 import (
@@ -15,8 +19,6 @@ from ..common.se3 import (
     _ad_action,
     _exponential_transform,
     _left_action,
-    _left_coefficient_x_derivatives,
-    _left_coefficients,
     _left_total_derivative_action,
 )
 from ..common.so2 import _rotation_matrix
@@ -140,7 +142,7 @@ def _spatial_point_motion(
     omega = wp.vec3d(step[0], step[1], step[2])
     angle_sq = wp.dot(omega, omega)
     angle_sq_dot = wp.float64(2.0) * wp.dot(omega, wp.vec3d(rate[0], rate[1], rate[2]))
-    coefficients = _left_coefficients(angle_sq)
+    coefficients = spatial_left_jacobian_coefficients(angle_sq)
     local = _transport(transform, _left_action(step, rate, coefficients))
     derivative = _left_total_derivative_action(
         step,
@@ -148,7 +150,7 @@ def _spatial_point_motion(
         rate,
         Vec6d(),
         coefficients,
-        _left_coefficient_x_derivatives(angle_sq) * angle_sq_dot,
+        spatial_left_jacobian_derivatives(angle_sq) * angle_sq_dot,
     )
     transported = _transport(transform, velocity)
     bias = _transport(transform, acceleration + derivative) - _ad_action(

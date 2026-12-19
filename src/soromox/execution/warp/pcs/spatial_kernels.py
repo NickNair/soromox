@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+    spatial_left_jacobian_derivatives,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
@@ -12,8 +16,6 @@ from soromox.execution.warp.common.se3 import (
     _adjoint_inverse_entry,
     _forward_coefficients,
     _left_action,
-    _left_coefficient_x_derivatives,
-    _left_coefficients,
     _left_total_derivative_action,
     _translation,
 )
@@ -101,7 +103,7 @@ def spatial_local_operators_kernel(
         + accumulated[1] * accumulated[1]
         + accumulated[2] * accumulated[2]
     )
-    coefficients = _left_coefficients(angle_sq)
+    coefficients = spatial_left_jacobian_coefficients(angle_sq)
     exponential_coefficients = _forward_coefficients(angle_sq)
     omega = wp.vec3d(accumulated[0], accumulated[1], accumulated[2])
     linear = wp.vec3d(accumulated[3], accumulated[4], accumulated[5])
@@ -149,7 +151,7 @@ def spatial_local_operators_kernel(
         exponential_coefficients,
         tangent_velocity,
     )
-    coefficient_derivatives = _left_coefficient_x_derivatives(angle_sq)
+    coefficient_derivatives = spatial_left_jacobian_derivatives(angle_sq)
     angle_sq_dot = wp.float64(2.0) * (
         accumulated[0] * accumulated_dot[0]
         + accumulated[1] * accumulated_dot[1]

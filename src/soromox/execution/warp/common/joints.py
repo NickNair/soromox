@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+    spatial_left_jacobian_derivatives,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
@@ -17,8 +21,6 @@ from soromox.execution.warp.common.se3 import (
     _adjoint_inverse_entry,
     _forward_coefficients,
     _left_action,
-    _left_coefficient_x_derivatives,
-    _left_coefficients,
     _left_total_derivative_action,
     _translation,
 )
@@ -191,8 +193,8 @@ def joint_terms_at(data: JointTermsData, work_item: int):
         data.basis, data.v_internal, data.local_to_global, environment, segment
     )
     angle_sq = xi[0] * xi[0] + xi[1] * xi[1] + xi[2] * xi[2]
-    coefficients = _left_coefficients(angle_sq)
-    coefficient_derivatives = _left_coefficient_x_derivatives(angle_sq)
+    coefficients = spatial_left_jacobian_coefficients(angle_sq)
+    coefficient_derivatives = spatial_left_jacobian_derivatives(angle_sq)
     angle_sq_dot = wp.float64(2.0) * (xi[0] * xid[0] + xi[1] * xid[1] + xi[2] * xid[2])
     omega = wp.vec3d(xi[0], xi[1], xi[2])
     linear = wp.vec3d(xi[3], xi[4], xi[5])

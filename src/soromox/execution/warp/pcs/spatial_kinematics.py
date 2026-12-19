@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
     _forward_coefficients,
     _left_action,
-    _left_coefficients,
     _translation,
 )
 from soromox.execution.warp.common.so3 import _rotation_entry
@@ -105,7 +107,9 @@ def spatial_operator_entry(
         )
     basis = Vec6d()
     basis[column] = wp.float64(1.0)
-    tangent = _left_action(accumulated, basis, _left_coefficients(angle_sq))
+    tangent = _left_action(
+        accumulated, basis, spatial_left_jacobian_coefficients(angle_sq)
+    )
     tangent = _adjoint_inverse_action(
         omega, translation, angle_sq, exponential_coefficients, tangent
     )
@@ -298,7 +302,7 @@ def spatial_segment_states_kernel(
         angle_sq = wp.dot(omega, omega)
         exponential_coefficients = _forward_coefficients(angle_sq)
         translation = _translation(omega, linear, exponential_coefficients)
-        coefficients = _left_coefficients(angle_sq)
+        coefficients = spatial_left_jacobian_coefficients(angle_sq)
         row = int(0)
         while row < 4:
             column = int(0)
@@ -432,7 +436,7 @@ def spatial_cooperative_segment_states_kernel(
         coefficient_index = lane
         coefficient_value = wp.float64(0.0)
         if coefficient_index < 4:
-            coefficient_value = _left_coefficients(angle_sq_shared[0])[
+            coefficient_value = spatial_left_jacobian_coefficients(angle_sq_shared[0])[
                 coefficient_index
             ]
         wp.tile_scatter_masked(
@@ -585,7 +589,7 @@ def write_spatial_sample_jacobian(
     angle_sq = wp.dot(omega, omega)
     exponential_coefficients = _forward_coefficients(angle_sq)
     translation = _translation(omega, linear, exponential_coefficients)
-    coefficients = _left_coefficients(angle_sq)
+    coefficients = spatial_left_jacobian_coefficients(angle_sq)
     column = int(0)
     while column < segment_jacobian.shape[3]:
         body = propagate_spatial_jacobian_column(

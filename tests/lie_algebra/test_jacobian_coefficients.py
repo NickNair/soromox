@@ -1,12 +1,14 @@
-"""Tests for the public scalar Lie-Jacobian coefficient module."""
+"""Scalar coefficients of Lie group Jacobians."""
 
 import jax
+import numpy as np
 import pytest
 from jax import numpy as jnp
 from numpy.testing import assert_allclose
 
 from soromox.autodiff import strict_singularities_mode
-from soromox.utils.lie_algebra import jacobian_coefficients
+from soromox.utils.lie_algebra import jacobian_coefficients, se2, se3
+from tests.lie_algebra.references import ANGLES, coefficient_reference
 
 jax.config.update("jax_enable_x64", True)
 
@@ -124,3 +126,46 @@ def test_strict_mode_exposes_forward_coefficient_quotients():
         )
 
     assert all(not jnp.isfinite(result).all() for result in results)
+
+
+@pytest.mark.parametrize("eps", [0.0, 3.0])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_left_jacobian_coefficient_series(dtype: type, eps: float) -> None:
+    """Cover both signs, both cutoffs and the user override.
+
+    Args:
+        dtype: Floating point type for the JAX calculation.
+        eps: Requested Taylor cutoff in radians.
+
+    Returns:
+        None. Checks coefficient values and derivatives against rational series.
+    """
+
+    def evaluate(t: jax.Array) -> tuple[jax.Array, ...]:
+        """Evaluate both groups at one rotation.
+
+        Args:
+            t: Signed rotation in radians.
+
+        Returns:
+            Values, first derivatives and spatial second derivatives.
+        """
+        p, dp = se2._left_jacobian_coefficients_and_x_derivatives(t, eps)
+        c, dc, ddc = se3._left_jacobian_coefficients_with_x_derivatives(t * t, eps)
+        return jnp.array((*p, *c)), jnp.array((*dp, *dc)), jnp.array(ddc)
+
+    with jax.enable_x64(True):
+        angles = jnp.asarray(ANGLES, dtype=dtype)
+        result = jax.jit(jax.vmap(evaluate))(jnp.concatenate([angles, -angles]))
+        for order, values in enumerate(result):
+            expected = np.stack(
+                [coefficient_reference(float(t), order) for t in angles]
+            )
+            if order == 2:
+                expected = expected[:, 3:]
+            assert values.dtype == dtype
+            assert_allclose(
+                values,
+                np.tile(expected, (2, 1)),
+                rtol=3e-4 if dtype == jnp.float32 else 3e-13,
+            )

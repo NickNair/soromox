@@ -13,6 +13,7 @@ __all__ = [
     "left_jacobian_directional_derivative",
 ]
 
+import jax
 import jax.numpy as jnp
 from jax import Array
 
@@ -21,6 +22,9 @@ from soromox.autodiff import strict_singularities_enabled
 from .. import _matrix_polynomials
 from . import so3
 from .jacobian_coefficients import (
+    _adjoint_series_cutoff,
+    _evaluate_forward_coefficients,
+    _evaluate_spatial_coefficients,
     angle_minus_sine_over_angle_cubed,
     inverse_left_jacobian_quadratic_coefficient,
     one_minus_cosine_over_angle_squared,
@@ -30,24 +34,10 @@ from .jacobian_coefficients import (
 _REDUCED_POLYNOMIAL_DEGREE = 4
 
 
-def _left_jacobian_series_threshold(dtype: jnp.dtype) -> Array:
-    """Return the dtype-aware dimensionless SE(3) Jacobian cutoff.
-
-    Args:
-        dtype: JAX floating-point dtype whose machine precision determines the
-            cutoff.
-
-    Returns:
-        Scalar array with ``dtype`` containing the smallest recommended
-        near-zero series threshold.
-    """
-    return jnp.asarray(jnp.finfo(dtype).eps ** (1.0 / 14.0), dtype=dtype)
-
-
-def _left_jacobian_series_arguments(
+def _adjoint_series_arguments(
     angle_sq: Array, eps: float | Array
 ) -> tuple[Array, Array, Array]:
-    """Prepare stable scalar arguments for SE(3) Jacobian coefficients.
+    """Prepare stable scalar arguments for the adjoint exponential.
 
     Args:
         angle_sq: Scalar squared rotational magnitude
@@ -56,11 +46,10 @@ def _left_jacobian_series_arguments(
 
     Returns:
         Tuple ``(angle_sq, use_series, theta_safe)``. ``use_series`` selects
-        the near-zero coefficient series, while ``theta_safe`` is a safe
-        square-root argument for closed-form trigonometric expressions.
+        the near-zero coefficient series, while ``theta_safe`` is the
+        rotation magnitude outside the series region and one inside it.
     """
-    requested = jnp.abs(jnp.asarray(eps, dtype=angle_sq.dtype))
-    threshold = jnp.maximum(requested, _left_jacobian_series_threshold(angle_sq.dtype))
+    threshold = _adjoint_series_cutoff(eps, angle_sq.dtype)
     use_series = angle_sq <= threshold**2
     angle_sq_safe = jnp.where(use_series, jnp.ones_like(angle_sq), angle_sq)
     return angle_sq, use_series, jnp.sqrt(angle_sq_safe)
@@ -77,100 +66,14 @@ def _left_jacobian_coefficients_with_x_derivatives(
 
     Args:
         angle_sq: Scalar squared rotational magnitude ``x``.
-        eps: Requested non-negative dimensionless small-angle threshold.
+        eps: Requested Taylor cutoff in radians, bounded to [2, 3].
 
     Returns:
         Tuple ``(coefficients, x_derivatives, x_second_derivatives)``. Each
         element is a four-item tuple for ``c1`` through ``c4`` and their first
         and second derivatives with respect to ``x``.
     """
-    x, use_series, theta_safe = _left_jacobian_series_arguments(angle_sq, eps)
-    series = (
-        0.5 + x**2 * (-1.0 / 720.0 + x * (1.0 / 20160.0 - x / 1209600.0)),
-        1.0 / 6.0 + x**2 * (-1.0 / 5040.0 + x * (1.0 / 181440.0 - x / 13305600.0)),
-        1.0 / 24.0
-        + x
-        * (-1.0 / 360.0 + x * (1.0 / 13440.0 + x * (-1.0 / 907200.0 + x / 95800320.0))),
-        1.0 / 120.0
-        + x
-        * (
-            -1.0 / 2520.0
-            + x * (1.0 / 120960.0 + x * (-1.0 / 9979200.0 + x / 1245404160.0))
-        ),
-    )
-    derivative_series = (
-        x * (-1.0 / 360.0 + x * (1.0 / 6720.0 - x / 302400.0)),
-        x * (-1.0 / 2520.0 + x * (1.0 / 60480.0 - x / 3326400.0)),
-        -1.0 / 360.0 + x * (1.0 / 6720.0 + x * (-1.0 / 302400.0 + x / 23950080.0)),
-        -1.0 / 2520.0 + x * (1.0 / 60480.0 + x * (-1.0 / 3326400.0 + x / 311351040.0)),
-    )
-    second_derivative_series = (
-        -1.0 / 360.0 + x * (1.0 / 3360.0 - x / 100800.0),
-        -1.0 / 2520.0 + x * (1.0 / 30240.0 - x / 1108800.0),
-        1.0 / 6720.0 + x * (-1.0 / 151200.0 + x / 7983360.0),
-        1.0 / 60480.0 + x * (-1.0 / 1663200.0 + x / 103783680.0),
-    )
-    if strict_singularities_enabled():
-        theta_safe = jnp.sqrt(x)
-        use_series = jnp.zeros_like(x, dtype=jnp.bool_)
-    sin_theta = jnp.sin(theta_safe)
-    cos_theta = jnp.cos(theta_safe)
-    common = -8.0 + (8.0 - theta_safe**2) * cos_theta + 5.0 * theta_safe * sin_theta
-    alternate = (
-        -8.0 * theta_safe
-        + (15.0 - theta_safe**2) * sin_theta
-        - 7.0 * theta_safe * cos_theta
-    )
-    common_derivative = (
-        5.0 * sin_theta
-        + sin_theta * (theta_safe**2 - 8.0)
-        + 3.0 * theta_safe * cos_theta
-    )
-    alternate_derivative = (
-        -8.0
-        + 5.0 * theta_safe * sin_theta
-        + (15.0 - theta_safe**2) * cos_theta
-        - 7.0 * cos_theta
-    )
-    closed = (
-        (4.0 - 4.0 * cos_theta - theta_safe * sin_theta) / (2.0 * theta_safe**2),
-        (4.0 * theta_safe - 5.0 * sin_theta + theta_safe * cos_theta)
-        / (2.0 * theta_safe**3),
-        (2.0 - 2.0 * cos_theta - theta_safe * sin_theta) / (2.0 * theta_safe**4),
-        (2.0 * theta_safe - 3.0 * sin_theta + theta_safe * cos_theta)
-        / (2.0 * theta_safe**5),
-    )
-    derivative_closed = (
-        common / (4.0 * theta_safe**4),
-        alternate / (4.0 * theta_safe**5),
-        common / (4.0 * theta_safe**6),
-        alternate / (4.0 * theta_safe**7),
-    )
-    second_derivative_closed = (
-        (theta_safe * common_derivative - 4.0 * common) / (8.0 * theta_safe**6),
-        (theta_safe * alternate_derivative - 5.0 * alternate) / (8.0 * theta_safe**7),
-        (theta_safe * common_derivative - 6.0 * common) / (8.0 * theta_safe**8),
-        (theta_safe * alternate_derivative - 7.0 * alternate) / (8.0 * theta_safe**9),
-    )
-    coefficients = tuple(
-        jnp.where(use_series, series_value, closed_value)
-        for series_value, closed_value in zip(series, closed, strict=True)
-    )
-    derivatives = tuple(
-        jnp.where(use_series, series_value, closed_value)
-        for series_value, closed_value in zip(
-            derivative_series, derivative_closed, strict=True
-        )
-    )
-    second_derivatives = tuple(
-        jnp.where(use_series, series_value, closed_value)
-        for series_value, closed_value in zip(
-            second_derivative_series,
-            second_derivative_closed,
-            strict=True,
-        )
-    )
-    return coefficients, derivatives, second_derivatives
+    return _evaluate_spatial_coefficients(angle_sq, eps, strict_singularities_enabled())
 
 
 def _left_jacobian_coefficients_and_x_derivatives(
@@ -180,7 +83,7 @@ def _left_jacobian_coefficients_and_x_derivatives(
 
     Args:
         angle_sq: Squared rotational magnitude.
-        eps: Positive tolerance for safe divisions in the general branch.
+        eps: Requested Taylor cutoff in radians, bounded to [2, 3].
 
     Returns:
         Coefficient tuple and its derivatives with respect to squared angle.
@@ -195,8 +98,16 @@ def _left_jacobian_coefficients_and_x_derivatives(
 def _adjoint_exponential_coefficients(
     angle_sq: Array, eps: float | Array
 ) -> tuple[Array, Array, Array, Array]:
-    """Return reduced coefficients for ``exp(ad_xi)`` in accumulated units."""
-    x, use_series, theta_safe = _left_jacobian_series_arguments(angle_sq, eps)
+    """Return reduced coefficients for ``exp(ad_xi)`` in accumulated units.
+
+    Args:
+        angle_sq: Square of the rotation angle measured in radians.
+        eps: Requested adjoint series cutoff in radians.
+
+    Returns:
+        Coefficients of adjoint powers one through four for the exponential.
+    """
+    x, use_series, theta_safe = _adjoint_series_arguments(angle_sq, eps)
     series = (
         1.0 + x**2 * (-1.0 / 120.0 + x * (1.0 / 2520.0 - x / 120960.0)),
         0.5 + x**2 * (-1.0 / 720.0 + x * (1.0 / 20160.0 - x / 1209600.0)),
@@ -505,19 +416,47 @@ def left_jacobian(xi: Array, eps: float | Array) -> Array:
     Args:
         xi: Accumulated spatial twist with shape ``(6,)`` or ``(6, 1)`` in
             ``[omega_x, omega_y, omega_z, v_x, v_y, v_z]`` order.
-        eps: Minimum dimensionless small-angle threshold for the stable
-            coefficient series. The implementation also applies a
-            dtype-aware threshold so first and higher derivatives remain
-            finite near zero.
+        eps: Requested Taylor cutoff in radians, bounded to [2, 3] for
+            the Jacobian coefficient series.
 
     Returns:
         Left Jacobian with shape ``(6, 6)``.
     """
     xi = jnp.asarray(xi).reshape(-1)
     angle_sq = jnp.dot(xi[:3], xi[:3])
-    powers = _matrix_polynomials.powers(small_adjoint(xi), _REDUCED_POLYNOMIAL_DEGREE)
-    coefficients, _ = _left_jacobian_coefficients_and_x_derivatives(angle_sq, eps)
-    return _left_jacobian_from_powers(powers, coefficients)
+    # J_l is block triangular. The lower left block is the directional
+    # derivative of the SO(3) Jacobian along the translation. Work with
+    # three by three blocks to avoid differentiating dense adjoint powers.
+    (_, cosc, tanc), (_, dc, dt) = _evaluate_forward_coefficients(
+        angle_sq, eps, strict_singularities_enabled()
+    )
+    omega, linear = xi[:3], xi[3:]
+    W, V = so3.skew(omega), so3.skew(linear)
+    W2 = W @ W
+    diagonal = jnp.eye(3, dtype=xi.dtype) + cosc * W + tanc * W2
+    lower = (
+        cosc * V
+        + tanc * (W @ V + V @ W)
+        + 2 * jnp.dot(omega, linear) * (dc * W + dt * W2)
+    )
+    return jnp.block([[diagonal, jnp.zeros_like(diagonal)], [lower, diagonal]])
+
+
+def _left_jacobian_powers(xi: Array, xid: Array) -> tuple[list[Array], list[Array]]:
+    """Compute the adjoint powers and their derivatives for the SE(3) left Jacobian.
+
+    Args:
+        xi: Spatial twist of shape ``(6,)`` in angular then linear order.
+        xid: Twist direction with the same shape and ordering.
+
+    Returns:
+        Lists of adjoint powers zero through four and their directional derivatives.
+    """
+    # Avoid TF32 rounding in successive batched adjoint products.
+    with jax.default_matmul_precision("highest"):
+        return _matrix_polynomials.powers_and_directional_derivatives(
+            small_adjoint(xi), small_adjoint(xid), _REDUCED_POLYNOMIAL_DEGREE
+        )
 
 
 def left_jacobian_directional_derivative(
@@ -539,8 +478,8 @@ def left_jacobian_directional_derivative(
         xid: Direction with the same shape and coordinate order as ``xi``.
             It is interpreted as a directional derivative, not necessarily a
             physical time derivative.
-        eps: Minimum dimensionless small-angle threshold for the stable
-            coefficient series.
+        eps: Requested Taylor cutoff in radians, bounded to [2, 3] for
+            the Jacobian coefficient series.
 
     Returns:
         Directional derivative with shape ``(6, 6)``.
@@ -549,11 +488,7 @@ def left_jacobian_directional_derivative(
     xid = jnp.asarray(xid).reshape(-1)
     angle_sq = jnp.dot(xi[:3], xi[:3])
     angle_sq_dot = 2.0 * jnp.dot(xi[:3], xid[:3])
-    powers, power_directions = _matrix_polynomials.powers_and_directional_derivatives(
-        small_adjoint(xi),
-        small_adjoint(xid),
-        _REDUCED_POLYNOMIAL_DEGREE,
-    )
+    powers, power_directions = _left_jacobian_powers(xi, xid)
     coefficients, derivatives = _left_jacobian_coefficients_and_x_derivatives(
         angle_sq, eps
     )
@@ -582,8 +517,8 @@ def left_jacobian_and_directional_derivative(
         xi: Accumulated spatial twist with shape ``(6,)`` or ``(6, 1)`` in
             ``[omega_x, omega_y, omega_z, v_x, v_y, v_z]`` order.
         xid: Direction with the same shape and coordinate order as ``xi``.
-        eps: Minimum dimensionless small-angle threshold for the stable
-            coefficient series.
+        eps: Requested Taylor cutoff in radians, bounded to [2, 3] for
+            the Jacobian coefficient series.
 
     Returns:
         Tuple ``(J, Jd)`` whose arrays both have shape ``(6, 6)``.
@@ -592,11 +527,7 @@ def left_jacobian_and_directional_derivative(
     xid = jnp.asarray(xid).reshape(-1)
     angle_sq = jnp.dot(xi[:3], xi[:3])
     angle_sq_dot = 2.0 * jnp.dot(xi[:3], xid[:3])
-    powers, power_directions = _matrix_polynomials.powers_and_directional_derivatives(
-        small_adjoint(xi),
-        small_adjoint(xid),
-        _REDUCED_POLYNOMIAL_DEGREE,
-    )
+    powers, power_directions = _left_jacobian_powers(xi, xid)
     coefficients, derivatives = _left_jacobian_coefficients_and_x_derivatives(
         angle_sq, eps
     )

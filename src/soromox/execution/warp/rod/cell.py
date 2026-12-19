@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    spatial_left_jacobian_coefficients,
+    spatial_left_jacobian_derivatives,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
@@ -12,8 +16,6 @@ from soromox.execution.warp.common.se3 import (
     _adjoint_inverse_entry,
     _forward_coefficients,
     _left_action,
-    _left_coefficient_x_derivatives,
-    _left_coefficients,
     _left_total_derivative_action,
     _translation,
 )
@@ -183,7 +185,7 @@ def cell_kinematics_from_samples(
             _ad_action(xid1, xi2) + _ad_action(xi1, xid2)
         )
     angle_sq = magnus[0] * magnus[0] + magnus[1] * magnus[1] + magnus[2] * magnus[2]
-    coefficients = _left_coefficients(angle_sq)
+    coefficients = spatial_left_jacobian_coefficients(angle_sq)
     omega = wp.vec3d(magnus[0], magnus[1], magnus[2])
     linear = wp.vec3d(magnus[3], magnus[4], magnus[5])
     exponential_coefficients = _forward_coefficients(angle_sq)
@@ -414,7 +416,7 @@ def cell_velocity_from_bias(state: CellKinematics, magnus_basis_dot_v: Vec6d):
             state[_LEFT_COEFFICIENTS, 2],
             state[_LEFT_COEFFICIENTS, 3],
         ),
-        _left_coefficient_x_derivatives(state[_ANGLE_SQ, 0]) * angle_sq_dot,
+        spatial_left_jacobian_derivatives(state[_ANGLE_SQ, 0]) * angle_sq_dot,
     )
     return link, step, derivative
 

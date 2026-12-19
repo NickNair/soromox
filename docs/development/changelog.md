@@ -24,6 +24,9 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Fixed
 
+- Improved the accuracy of SE(2) and SE(3) left Jacobians and their derivatives
+  near zero rotation in JAX and Warp ([PR #307](https://github.com/phi-lab-research/soromox/pull/307)).
+
 ### Documentation
 
 ### Contributors
