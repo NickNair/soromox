@@ -4,30 +4,33 @@ __all__ = [
     "scale_interior_gaussian_quadrature",
 ]
 
-# For documentation purposes
 from functools import lru_cache, partial
 
+import numpy as np
 from jax import Array, jit
 from jax import numpy as jnp
 from scipy.special import roots_legendre
 
+# Strongly typed host scalars preserve mixed-precision bounds without starting JAX.
+_DEFAULT_LOWER_BOUND = np.float64(0.0)
+_DEFAULT_UPPER_BOUND = np.float64(1.0)
+
 
 def gauss_quadrature(
-    N_GQ: int, a: float | Array = 0.0, b: float | Array = 1.0
+    N_GQ: int,
+    a: float | Array = _DEFAULT_LOWER_BOUND,
+    b: float | Array = _DEFAULT_UPPER_BOUND,
 ) -> tuple[Array, Array, int]:
-    """
-    Computes the Legendre-Gauss nodes and weights on the interval [0, 1]
-    using Legendre-Gauss Quadrature with truncation order N_GQ.
+    """Compute Gauss–Legendre nodes and weights on ``[a, b]``.
 
     Args:
-        N_GQ (int): order of the truncature.
-        a (float | Array, optional): The lower bound of the interval. Default is 0.0.
-        b (float | Array, optional): The upper bound of the interval. Default is 1.0.
+        N_GQ: Number of interior nodes.
+        a: Lower bound of the interval. Defaults to 0.0.
+        b: Upper bound of the interval. Defaults to 1.0.
 
     Returns:
-        Xs (Array): The Gauss nodes on [a, b].
-        Ws (Array): The Gauss weights on [a, b].
-        nGauss (int): The number of Gauss points including boundary points, i.e., N_GQ + 2.
+        Nodes, weights and total count ``N_GQ + 2``, including both endpoints
+        with zero weight.
     """
 
     nodes, weights = _gauss_quadrature_arrays(N_GQ, a, b)
@@ -47,7 +50,7 @@ def _gauss_quadrature_arrays(
     """Evaluate a Gauss rule using an executable reusable for each order.
 
     Args:
-        N_GQ: Number of interior Gauss nodes; static because it fixes shapes.
+        N_GQ: Static number of interior Gauss nodes.
         a: Lower interval bound, retained as a dynamic scalar.
         b: Upper interval bound, retained as a dynamic scalar.
 
@@ -67,20 +70,21 @@ def _gauss_quadrature_arrays(
 
 
 def scale_gaussian_quadrature(
-    Xs: Array, Ws: Array, a: float | Array = 0.0, b: float | Array = 1.0
+    Xs: Array,
+    Ws: Array,
+    a: float | Array = _DEFAULT_LOWER_BOUND,
+    b: float | Array = _DEFAULT_UPPER_BOUND,
 ) -> tuple[Array, Array]:
-    """
-    Scale the Gauss nodes and weights from [0, 1] to the interval [a, b].
+    """Scale the Gauss nodes and weights from ``[0, 1]`` to ``[a, b]``.
 
     Args:
-        Xs (Array): The Gauss nodes on [0, 1].
-        Ws (Array): The Gauss weights on [0, 1].
-        a (float | Array): The lower bound of the interval.
-        b (float | Array): The upper bound of the interval.
+        Xs: Gauss nodes on ``[0, 1]``.
+        Ws: Gauss weights on ``[0, 1]``.
+        a: Lower bound of the interval. Defaults to 0.0.
+        b: Upper bound of the interval. Defaults to 1.0.
 
     Returns:
-        Xs_scaled (Array): The scaled Gauss nodes on [a, b].
-        Ws_scaled (Array): The scaled Gauss weights on [a, b].
+        Scaled nodes and weights on ``[a, b]``.
     """
     Xs_scaled = a + (b - a) * Xs
     Ws_scaled = Ws * (b - a)
@@ -88,23 +92,24 @@ def scale_gaussian_quadrature(
 
 
 def scale_interior_gaussian_quadrature(
-    Xs: Array, Ws: Array, a: float | Array = 0.0, b: float | Array = 1.0
+    Xs: Array,
+    Ws: Array,
+    a: float | Array = _DEFAULT_LOWER_BOUND,
+    b: float | Array = _DEFAULT_UPPER_BOUND,
 ) -> tuple[Array, Array]:
-    """
-    Scale only the non-zero weighted Gauss nodes and weights to ``[a, b]``.
+    """Scale the interior Gauss nodes and weights to ``[a, b]``.
 
     The PCS quadrature convention includes the interval endpoints with zero
     weights. Dynamics integrals do not need those nodes, so this helper drops
     them before scaling.
 
     Args:
-        Xs (Array): Gauss nodes including zero-weight endpoints.
-        Ws (Array): Gauss weights including zero-weight endpoints.
-        a (float | Array): The lower bound of the interval.
-        b (float | Array): The upper bound of the interval.
+        Xs: Gauss nodes on ``[0, 1]`` including both endpoints.
+        Ws: Corresponding weights with zeros at both endpoints.
+        a: Lower bound of the interval. Defaults to 0.0.
+        b: Upper bound of the interval. Defaults to 1.0.
 
     Returns:
-        Xs_scaled (Array): Scaled interior Gauss nodes on ``[a, b]``.
-        Ws_scaled (Array): Scaled interior Gauss weights on ``[a, b]``.
+        Scaled interior nodes and weights on ``[a, b]``.
     """
     return scale_gaussian_quadrature(Xs[1:-1], Ws[1:-1], a, b)

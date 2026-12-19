@@ -6,7 +6,39 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-from soromox.utils.integration import gauss_quadrature
+from soromox.utils.integration import (
+    gauss_quadrature,
+    scale_gaussian_quadrature,
+    scale_interior_gaussian_quadrature,
+)
+
+
+@pytest.mark.parametrize("double", [False, True])
+def test_default_bounds_preserve_quadrature_precision(double):
+    """Keep the interval length accurate when one bound has lower precision."""
+    with jax.enable_x64(double):
+        a = jnp.float32(1e-8) if double else jnp.float16(1e-4)
+        tolerance = 2e-13 if double else 3e-6
+        nodes, weights, _ = gauss_quadrature(5)
+        _, direct_weights, _ = gauss_quadrature(5, a=a)
+        scaled_nodes, scaled_weights = scale_gaussian_quadrature(nodes, weights, a=a)
+        _, interior_weights = scale_interior_gaussian_quadrature(nodes, weights, a=a)
+
+        assert_allclose(scaled_nodes[-1], 1.0, rtol=tolerance)
+        for w in (direct_weights, scaled_weights, interior_weights):
+            assert_allclose(w.sum(), 1.0 - float(a), rtol=tolerance)
+
+
+@pytest.mark.parametrize("double", [False, True])
+def test_default_bounds_promote_lower_precision_rules(double):
+    """Scale lower-precision inputs at the active JAX precision."""
+    with jax.enable_x64(double):
+        nodes = jnp.array([0.0, 0.5, 1.0], dtype=jnp.float16)
+        weights = jnp.array([0.0, 1.0, 0.0], dtype=jnp.float16)
+        dtype = jnp.float64 if double else jnp.float32
+        for scale in (scale_gaussian_quadrature, scale_interior_gaussian_quadrature):
+            x, w = scale(nodes, weights)
+            assert x.dtype == w.dtype == dtype
 
 
 @pytest.mark.parametrize("count", [1, 2, 5, 8, 12, 17])
