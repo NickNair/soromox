@@ -253,6 +253,34 @@ def _evaluate_forward_coefficients(
     return coefficients, derivatives
 
 
+def _forward_second_derivatives(
+    theta: Array, derivatives: tuple[Array, Array, Array], *, eps: float | Array
+) -> tuple[Array, Array, Array]:
+    """Return second derivatives of sinc, cosc and tanc in x = theta².
+
+    Differentiate 2x cosc' = sinc - 2 cosc and 2x tanc' = cosc - 3 tanc.
+    Reuse the first derivatives and avoid these quotients near the origin.
+
+    Args:
+        theta: Signed planar rotation in radians.
+        derivatives: First derivatives of sinc, cosc and tanc in the squared angle.
+        eps: Requested Taylor cutoff in radians, bounded to [2, 3].
+
+    Returns:
+        The three second derivatives in the same order.
+    """
+    x, use_series, safe_sq = _jacobian_series_arguments(
+        theta**2, eps, strict_singularities_enabled()
+    )
+    ds, dc, dt = derivatives
+    closed = ((ds - 4 * dc) / (2 * safe_sq), (dc - 5 * dt) / (2 * safe_sq))
+    ddc, ddt = (
+        jnp.where(use_series, horner(x, row), value)
+        for row, value in zip(series_data.FORWARD_D2[1:], closed, strict=True)
+    )
+    return (dt - dc) * 0.5, ddc, ddt
+
+
 @partial(jax.jit, static_argnames=("strict",), inline=True)
 def _evaluate_spatial_coefficients(
     angle_sq: Array, eps: float | Array, strict: bool

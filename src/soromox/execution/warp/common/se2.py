@@ -14,6 +14,53 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
+def _small_adjoint(xi: wp.vec3d) -> wp.mat33d:
+    """Construct the planar Lie bracket matrix.
+
+    Args:
+        xi: Planar twist in angular, x and y order.
+
+    Returns:
+        Matrix mapping a second twist to its bracket with ``xi``.
+    """
+    A = wp.mat33d()
+    A[1, 0] = xi[2]
+    A[1, 2] = -xi[0]
+    A[2, 0] = -xi[1]
+    A[2, 1] = xi[0]
+    return A
+
+
+@wp.func
+def _left_jacobian_directional_derivative(
+    adjoint: wp.mat33d,
+    adjoint_sq: wp.mat33d,
+    adjoint_direction: wp.mat33d,
+    angle_sq_direction: wp.float64,
+    values: wp.vec3d,
+    derivatives: wp.vec2d,
+) -> wp.mat33d:
+    """Differentiate the planar left Jacobian along one twist direction.
+
+    Args:
+        adjoint: Planar Lie bracket matrix.
+        adjoint_sq: Square of the bracket matrix.
+        adjoint_direction: Bracket matrix of the twist direction.
+        angle_sq_direction: Directional derivative of the squared angle.
+        values: The sinc, cosc and tanc factors.
+        derivatives: First derivatives of cosc and tanc in the squared angle.
+
+    Returns:
+        A 3 by 3 directional derivative matrix.
+    """
+    return (
+        angle_sq_direction * (derivatives[0] * adjoint + derivatives[1] * adjoint_sq)
+        + values[1] * adjoint_direction
+        + values[2] * (adjoint * adjoint_direction + adjoint_direction * adjoint)
+    )
+
+
+@wp.func
 def _constant_strain_operators(
     xi: wp.vec3d,
     xid: wp.vec3d,
@@ -159,5 +206,7 @@ def planar_pose_step(
 
 __all__ = [
     "_constant_strain_operators",
+    "_left_jacobian_directional_derivative",
+    "_small_adjoint",
     "planar_pose_step",
 ]

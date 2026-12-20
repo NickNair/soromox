@@ -167,3 +167,45 @@ def tangent_reference(
         1.0, np.eye(6), embed @ xi, zero, embed @ rate, zero, zero
     )
     return embed.T @ tangent @ embed, embed.T @ derivative @ embed
+
+
+def motion_derivative_cases(dim: int) -> tuple[np.ndarray, ...]:
+    """Build motion and wrench samples and their independent directional derivatives.
+
+    Args:
+        dim: Number of twist components, three for SE(2) or six for SE(3).
+
+    Returns:
+        Input rows of twist, rates, wrench and direction, input perturbations,
+        output cotangents, expected motion and wrench derivatives, and the
+        expected derivative of each seeded output along the perturbation.
+    """
+    rng = np.random.default_rng(325)
+    angles = np.array(
+        [0.0, 1e-7, 0.0761, 0.0763, -0.3, 0.999, -1.001, 1.999, 2.0, -2.001, 2.9, 6.0]
+    )
+    data = rng.normal(size=(len(angles), 5, dim))
+    axes = data[:, 0, : dim // 2]
+    axes *= (angles / np.linalg.norm(axes, axis=1))[:, None]
+    perturbation = rng.normal(size=data.shape)
+    seed = rng.normal(size=(len(angles), 4, dim))
+    # The planar subgroup occupies [wz, vx, vy] in a spatial twist.
+    embed = np.eye(6)[:, [2, 3, 4]] if dim == 3 else np.eye(6)
+    expected = []
+    # Perturb all five inputs. The imaginary part checks differentiation
+    # through the analytical derivatives, including third derivatives of T.
+    for twist, v, a, wrench, direction in data + 1e-20j * perturbation:
+        ref = matrix_series_reference(
+            1.0,
+            np.eye(6),
+            embed @ twist,
+            np.zeros(6),
+            embed @ v,
+            embed @ a,
+            embed @ wrench,
+        )
+        expected.append([embed.T @ block @ embed @ direction for block in ref[3:]])
+    reference_blocks = np.asarray(expected)
+
+    expected_slope = (seed * reference_blocks.imag).sum(axis=(1, 2)) / 1e-20
+    return data, perturbation, seed, reference_blocks.real, expected_slope

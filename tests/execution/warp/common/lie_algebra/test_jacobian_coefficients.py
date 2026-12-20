@@ -188,3 +188,51 @@ def test_actions_and_adjoint_match_matrix_series(
         rtol=2e-12,
         atol=2e-12,
     )
+
+
+@wp.kernel
+def _second_derivatives_kernel(
+    angles: wp.array[wp.float64],
+    # outputs
+    out: wp.array2d[wp.float64],
+):
+    """Evaluate second derivatives in the squared angle.
+
+    Args:
+        angles: Signed rotation angles in radians.
+        out: Output rows with two planar and four spatial second derivatives.
+
+    Returns:
+        None. Writes one row of ``out`` per thread.
+    """
+    i = wp.tid()
+    z = angles[i]
+    x = z * z
+    cutoff = wp.float64(0.0)
+    p = coefficients.planar_left_jacobian_coefficients(z, cutoff)
+    slopes = coefficients.planar_left_jacobian_derivatives(z, p)
+    ddp = coefficients.planar_left_jacobian_second_derivatives(z, p, slopes, cutoff)
+    first = coefficients.spatial_left_jacobian_derivatives(x)
+    second = coefficients.spatial_left_jacobian_second_derivatives(x, first)
+    out[i, 0] = ddp[0]
+    out[i, 1] = ddp[1]
+    for k in range(4):
+        out[i, k + 2] = second[k]
+
+
+def test_second_derivatives() -> None:
+    """Check the scalar factors even when contraction would hide an error.
+
+    Returns:
+        None. Compares second derivatives with the rational series.
+    """
+    out = wp.empty((len(ANGLES), 6), dtype=wp.float64, device=DEVICE)
+    wp.launch(
+        _second_derivatives_kernel,
+        dim=len(ANGLES),
+        inputs=[wp.array(np.array(ANGLES), dtype=wp.float64, device=DEVICE)],
+        outputs=[out],
+        device=DEVICE,
+    )
+    expected = np.stack([coefficient_reference(t, 2)[1:] for t in ANGLES])
+    np.testing.assert_allclose(out.numpy(), expected, rtol=3e-13)

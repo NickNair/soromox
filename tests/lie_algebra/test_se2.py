@@ -311,6 +311,18 @@ def test_coadjoint_action_se2_matches_matrix_product():
     assert_allclose(xi @ result, 0.0, atol=ATOL)
 
 
+def test_coadjoint_bar_se2_matches_twist_jacobian() -> None:
+    """Verify the planar wrench map against the derivative of the coadjoint action.
+
+    Returns:
+        None. Checks the twist Jacobian for a fixed wrench.
+    """
+    xi = jnp.array([0.3, -0.5, 0.7])
+    wrench = jnp.array([-0.2, 0.4, -0.6])
+    expected = jax.jacfwd(lambda x: se2.coadjoint_action(x, wrench))(xi)
+    assert_allclose(se2.coadjoint_bar(wrench), expected, rtol=RTOL, atol=ATOL)
+
+
 @pytest.mark.parametrize("xi", [(0.0, 0.7, -0.4), (0.6, 0.0, 0.0), (-0.3, 0.5, 0.8)])
 def test_coadjoint_matches_dual_frame_transport_and_spatial_embedding(xi):
     """Check the sign against finite frame transport and the spatial algebra."""
