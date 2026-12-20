@@ -66,7 +66,7 @@ def _inputs(model):
 @pytest.mark.usefixtures("analytical_derivatives")
 def test_extended_physics_preserves_dynamics_derivatives(kind):
     model = _model(kind)
-    assert model._supports_analytical_dynamics()
+    assert model._supports_analytical_dynamics_derivatives()
     y, u, force = _inputs(model)
     direction = jnp.linspace(-0.01, 0.02, y.size)
 
@@ -211,7 +211,7 @@ def test_explicit_jacobians_follow_mode_and_component_dispatch(
                 ),
             ),
         )
-    assert model._supports_analytical_dynamics()
+    assert model._supports_analytical_dynamics_derivatives()
     y, u, force = _inputs(model)
     with custom_jvp_mode(False):
         expected = jax.jit(

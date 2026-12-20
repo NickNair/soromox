@@ -4435,14 +4435,14 @@ class PCS(SoftRobot):
             ``(self.num_velocities, self.num_velocities)`` and all vectors have shape
             ``(self.num_velocities,)``.
         """
-        if not self._supports_analytical_inertia():
+        if not self._supports_analytical_inertia_derivatives():
             values, directions = jvp(
                 self._assemble_dynamics_terms, (q, v), (q_direction, v_direction)
             )
             return (*values, *directions)
         if (
             self.floating_base or self._has_custom_inertia
-        ) and self._supports_analytical_inertia():
+        ) and self._supports_analytical_inertia_derivatives():
             return _inertia_derivatives.dynamics_terms_pushforward(
                 self, q, v, q_direction, v_direction
             )
@@ -4824,16 +4824,16 @@ class PCS(SoftRobot):
         """Report spatial inertia solver support, independently of AD mode."""
         return type(self) is PCS
 
-    def _supports_analytical_inertia(self) -> bool:
-        """Check whether the spatial recurrence covers this model.
+    def _supports_analytical_inertia_derivatives(self) -> bool:
+        """Check whether the recurrence can differentiate mass, bias and gravity.
 
         Returns:
             Whether the model uses the standard spatial state and inertia layout.
         """
         return type(self) is PCS
 
-    def _supports_analytical_dynamics(self) -> bool:
-        """Report support for composing inertia and force derivative blocks.
+    def _supports_analytical_dynamics_derivatives(self) -> bool:
+        """Check whether inertia and force Jacobians can be combined for dynamics.
 
         Returns:
             Whether the model has the standard configuration/velocity state layout.
@@ -4877,7 +4877,7 @@ class PCS(SoftRobot):
         Returns:
             Packed output and direction, or ``None`` for unsupported inertia or state layouts.
         """
-        if not self._supports_analytical_inertia():
+        if not self._supports_analytical_inertia_derivatives():
             return None
         return _derivatives.forward_dynamics_jvp(primals, tangents)
 
@@ -5392,9 +5392,9 @@ class PCS(SoftRobot):
         """
         if (
             self.floating_base or self._has_custom_inertia
-        ) and self._supports_analytical_inertia():
+        ) and self._supports_analytical_inertia_derivatives():
             return _inertia_derivatives.inertial_force_jacobians(self, q, v, a)
-        if not self._supports_analytical_inertia():
+        if not self._supports_analytical_inertia_derivatives():
             return super()._inertial_force_jacobians(q, v, a)
         (
             segment_indices,
@@ -5577,7 +5577,7 @@ class PCS(SoftRobot):
         Returns:
             Direction columns of ``M @ a + Cv + G``, shape ``(nv, k)``.
         """
-        if self._supports_analytical_inertia():
+        if self._supports_analytical_inertia_derivatives():
             return _inertia_derivatives.inertial_state_directions(
                 self, q, v, a, q_directions, v_directions
             )
@@ -5604,6 +5604,6 @@ class PCS(SoftRobot):
         Returns:
             Required effort and direction, or ``None`` for unsupported inertia or state layouts.
         """
-        if not self._supports_analytical_inertia():
+        if not self._supports_analytical_inertia_derivatives():
             return None
         return _derivatives.inverse_dynamics_jvp(primals, tangents)

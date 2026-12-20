@@ -26,7 +26,7 @@ def terms_jvp(primals: _dynamics.TermsPrimals, tangents: _dynamics.TermsTangents
     robot = primals[0]
     action = (
         robot._dynamics_terms_with_state_pushforward
-        if robot._supports_analytical_inertia()
+        if robot._supports_analytical_inertia_derivatives()
         else None
     )
     return _dynamics.terms_jvp(primals, tangents, state_action=action)
@@ -47,7 +47,7 @@ def _select_rule(compose: Callable, primals: tuple, tangents: tuple, *, forward:
     """
     robot = primals[0]
     parameter_active = has_tangent(tangents[0])
-    if parameter_active or not robot._supports_analytical_inertia():
+    if parameter_active or not robot._supports_analytical_inertia_derivatives():
         return compose(primals, tangents)
     if not forward:
         return compose(
@@ -81,7 +81,7 @@ def forward_dynamics_jvp(
     Returns:
         Packed state derivative and its direction.
     """
-    if primals[0]._supports_analytical_inertia():
+    if primals[0]._supports_analytical_inertia_derivatives():
         return dispatch_inertia_solver(
             primals[0],
             spatial=lambda: _spatial.jvp(primals, tangents),

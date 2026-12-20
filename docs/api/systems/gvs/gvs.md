@@ -194,9 +194,11 @@ tracing to select the analytical derivative rules. See
 [Differentiation](../../../user-guide/differentiation.md) and the
 [native Warp API](../../execution/warp/gvs.md) for directional and recorded derivatives.
 
-`inertia_solver="auto"` uses spatial elimination for JAX CPU forward dynamics
-and a dense solve on GPU or with explicit Warp. The explicit `"spatial"` and
-`"dense"` choices both support analytical derivatives.
+For `GVS`, `inertia_solver="auto"` uses spatial elimination for JAX CPU forward
+dynamics and a dense solve on GPU or with explicit Warp. Subclasses such as
+`Helicoidal` default to dense solves on every device. Subclasses that inherit
+the GVS inertia and forward dynamics equations can request `"spatial"` with
+JAX on CPU or GPU. Both solvers support analytical derivatives.
 [JAX inertia assembly](../../execution/configuration.md) controls dense
 inertial-term queries independently of this solve.
 

@@ -122,16 +122,17 @@ class SoftRobot(DynamicalSystem):
         Args:
             inertia_solver: Static implementation choice:
 
-                - ``"auto"`` uses spatial block elimination for supported PCS/GVS
-                  models on CPU with JAX/auto and dense factorization on
-                  accelerators. Unsupported layouts and explicit Warp execution
-                  use the dense path. There is no segment-count threshold.
+                - ``"auto"`` uses spatial block elimination for the concrete PCS
+                  and GVS classes on CPU with JAX/auto. Subclasses, other
+                  layouts, accelerators and explicit Warp execution use dense
+                  factorization. There is no segment-count threshold.
                 - ``"dense"`` assembles and factorizes the generalized inertia
                   matrix on either device, using the configured execution backend
                   for supported term assembly.
                 - ``"spatial"`` uses JAX spatial block elimination on CPU or GPU
-                  for the concrete PCS and GVS classes. Other model families,
-                  subclasses, and explicit Warp execution are unsupported.
+                  for PCS, GVS and GVS subclasses that inherit the standard
+                  inertia and forward dynamics equations. Explicit Warp
+                  execution is unsupported.
 
         JAX array placement and runtime configuration select the device. The model's
         ``backend`` selects JAX/auto/Warp execution; derivative transformations use
@@ -2385,7 +2386,7 @@ class SoftRobot(DynamicalSystem):
         """
         elastic = (
             self._elastic_force(q)
-            if self._supports_analytical_dynamics()
+            if self._supports_analytical_dynamics_derivatives()
             else self.elastic_force(q)
         )
         return elastic + self.damping_matrix(q) @ v
@@ -3482,7 +3483,10 @@ class SoftRobot(DynamicalSystem):
         Returns:
             Array: State Jacobian with shape ``(self.state_size, self.state_size)``.
         """
-        if not custom_jvp_enabled() or not self._supports_analytical_dynamics():
+        if (
+            not custom_jvp_enabled()
+            or not self._supports_analytical_dynamics_derivatives()
+        ):
             return jacfwd(
                 lambda state: self._forward_dynamics(t, state, actuation_args)
             )(y)
@@ -3536,7 +3540,10 @@ class SoftRobot(DynamicalSystem):
             ``(self.state_size, self.num_actuators)``, and
             ``(self.state_size, self.num_velocities)``, respectively.
         """
-        if not custom_jvp_enabled() or not self._supports_analytical_dynamics():
+        if (
+            not custom_jvp_enabled()
+            or not self._supports_analytical_dynamics_derivatives()
+        ):
             u, tau_ext = self._actuation_inputs(actuation_args, y.dtype)
             return jacfwd(
                 lambda state, control, force: self._forward_dynamics(
@@ -3576,8 +3583,8 @@ class SoftRobot(DynamicalSystem):
             jnp.concatenate((jnp.zeros((q.size, v.size), dtype=q.dtype), da_dtau_ext)),
         )
 
-    def _supports_analytical_dynamics(self) -> bool:
-        """Report support for component assembly in the packed state layout.
+    def _supports_analytical_dynamics_derivatives(self) -> bool:
+        """Check whether inertia and force Jacobians can be combined for dynamics.
 
         Returns:
             Whether this model supplies inertia derivative and state-layout hooks.

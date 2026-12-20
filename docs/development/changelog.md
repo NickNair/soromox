@@ -19,6 +19,11 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Changed
 
+- GVS subclasses that inherit the relevant equations can use analytical
+  dynamics and tendon derivatives, combined passive forces and explicit
+  spatial inertia solves. Automatic solves stay dense for subclasses
+  ([PR #310](https://github.com/phi-lab-research/soromox/pull/310)).
+
 ### Performance
 
 ### Deprecated
@@ -27,6 +32,8 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Fixed
 
+- Enabled Warp forward kinematics and inertial Jacobians at single or batched
+  backbone coordinates for Helicoidal arms and other GVS subclasses ([PR #310](https://github.com/phi-lab-research/soromox/pull/310)).
 - Preserved float32 precision in batched JAX motion subspace and wrench
   derivatives on CUDA ([PR #308](https://github.com/phi-lab-research/soromox/pull/308)).
 - Improved the accuracy of SE(2) and SE(3) left Jacobians and their derivatives

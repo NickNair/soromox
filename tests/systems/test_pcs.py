@@ -2748,8 +2748,8 @@ def test_custom_effort_uses_local_fallback(
     model = eqx.tree_at(
         lambda m: m.actuators[0]._effort_model, model, NonlinearEffort()
     )
-    assert model._supports_analytical_inertia()
-    assert model._supports_analytical_dynamics()
+    assert model._supports_analytical_inertia_derivatives()
+    assert model._supports_analytical_dynamics_derivatives()
     calls = []
     owner = _derivatives._inertia_derivatives
     state_action = "dynamics_pushforward"
@@ -2847,7 +2847,7 @@ def test_state_derivative_strategy_uses_shared_recurrence(forward, num_velocitie
     """Supported state requests select shared inertia actions for each model size."""
     model = SimpleNamespace(
         num_velocities=num_velocities,
-        _supports_analytical_inertia=lambda: True,
+        _supports_analytical_inertia_derivatives=lambda: True,
     )
     actions = _derivatives._select_rule(
         lambda primals, tangents, **kwargs: kwargs,
@@ -2877,7 +2877,9 @@ def test_state_derivative_fallback_bypasses_platform_selection(
 ):
     """Mixed parameter/state requests and unsupported inertia retain general AD."""
     model = SimpleNamespace(
-        _supports_analytical_inertia=lambda: fallback != "unsupported-inertia"
+        _supports_analytical_inertia_derivatives=lambda: (
+            fallback != "unsupported-inertia"
+        )
     )
 
     def forbidden(**kwargs):

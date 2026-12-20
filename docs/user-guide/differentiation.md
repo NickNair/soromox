@@ -16,15 +16,11 @@ model parameters are differentiable.
 Use products for directional sensitivities and scalar losses. Form full matrices
 when the algorithm consumes their entries, as in many MPC linearizations.
 
-PCS and GVS also provide `forward_dynamics_state_jacobian` and
-`forward_dynamics_jacobians` for explicit state and input matrices. These use
-analytical inertia and component force derivatives where supported. Direct
-actuation, frictionless material-frame or Euclidean routing, and linear material
-or threadlike spring/damping laws have analytical force blocks; other laws use
-component autodiff fallbacks when `custom_jvp_mode(True)` is enabled. With custom mode
-disabled, these APIs differentiate the complete dynamics. Spatial floating bases
-and custom sectional/tip inertia use the shared analytical inertial recurrence
-in both models.
+PCS, GVS and Helicoidal provide `forward_dynamics_state_jacobian` for the
+state Jacobian and `forward_dynamics_jacobians` for the state, control and
+external force Jacobians. By default, JAX differentiates the complete forward
+dynamics function. With `custom_jvp_mode(True)`, these APIs can assemble the
+Jacobians from derivatives of individual terms.
 
 Standalone `inertia_matrix`, `gravitational_force`, `actuation_force`,
 `elastic_force`, and `passive_force` queries use the same analytical rules when
@@ -87,8 +83,8 @@ when tracing; existing compiled functions retain their mode.
 The switch applies to ordinary JAX transformations and public dynamics/force
 Jacobian APIs. Numerical-safety primitives and implicit solvers retain their
 specified derivative algorithms.
-Execution backend selection is independent; see
-[Execution Devices and Backends](execution-devices-and-backends.md#differentiation).
+You can choose the derivative mode independently of the inertia solver and
+[execution backend](execution-devices-and-backends.md#differentiation).
 
 ## Analytical support
 
@@ -121,22 +117,38 @@ spatial batches can also use AD.
 | PlanarPCS, PlanarHSA | AD | AD | AD | AD |
 | PCS | Analytical + component fallbacks | Analytical + component fallbacks | Analytical | Analytical |
 | ISupport | AD | AD | AD | AD |
-| GVS | Analytical + component fallbacks | Analytical + component fallbacks | Analytical | Analytical |
-| Helicoidal | AD | AD | AD | AD |
+| GVS, Helicoidal | Analytical + component fallbacks | Analytical + component fallbacks | Analytical | Analytical |
 
-For PCS and GVS, **Analytical + component fallbacks** means analytical state
-derivatives for inertia, the standard configuration-rate map, and supported
-actuator/passive laws. An unsupported force law uses AD for that component.
-An overridden configuration-rate map uses AD for that map. With supported laws,
-the complete dynamics state derivative is analytical.
+**Analytical inertia derivatives** describe how the mass matrix `M`,
+convective force `Cv` and gravity force `G` change with configuration and
+velocity. SoRoMoX propagates these derivatives along the robot's segments.
+For example, at fixed acceleration `a`, it can compute the state Jacobian of
+`M @ a + Cv + G`. The derivative with respect to `a` is `M`. When the model
+uses different inertia equations, JAX differentiates the model's own terms.
 
-The terms `(M, Cv, G)` contain inertia, convective effort, and gravity; they
-exclude actuator and passive forces. Their state derivatives use analytical
-recurrences. The inverse-dynamics acceleration derivative is the inertia matrix
-`M`. These inertial rules support fixed and spatial floating bases, including
-custom sectional and tip inertia. Products and explicit matrices share the
-component force derivatives, including control derivatives. Model-parameter
-derivatives, including mixed state/parameter requests, retain AD fallbacks.
+**Analytical dynamics derivatives** combine the inertia derivatives with
+derivatives of actuator forces, passive forces and the configuration rate.
+The forward dynamics Jacobian captures how a change in configuration affects
+both inertia and elastic restoring force. The solver can reuse the same
+inertia factors for multiple Jacobian columns. Directional products and
+explicit Jacobians share the force derivatives, including those with respect
+to controls.
+
+Dedicated force derivatives cover direct actuation, frictionless routing in
+the material frame or along straight spans, linear materials, and threadlike
+springs and dampers.
+
+**Component fallbacks** let JAX differentiate a single force law or
+configuration rate when it has no dedicated formula. For example, a custom
+actuator can use autodiff while the inertia derivatives remain analytical.
+If the model cannot assemble the full Jacobian from these components, the
+forward dynamics Jacobian APIs use autodiff on the complete function.
+
+Helicoidal arms inherit the GVS equations and supply their own material and
+inertia parameters. The same inertia derivatives apply to fixed and floating
+bases, including custom sectional and tip inertias. Other GVS subclasses can
+reuse the rules for the equations they inherit. Derivatives with respect to
+model parameters, including mixed state and parameter requests, use autodiff.
 
 Measure your application's queries before changing the default; analytical
 rules do not guarantee a speedup.

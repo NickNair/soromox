@@ -36,7 +36,7 @@ def terms_jvp(
     robot = primals[0]
     action = (
         robot._dynamics_terms_with_state_pushforward
-        if robot._supports_analytical_inertia()
+        if robot._supports_analytical_inertia_derivatives()
         else None
     )
     return _dynamics.terms_jvp(primals, tangents, state_action=action)
@@ -248,7 +248,7 @@ def forward_dynamics_jvp(
     Returns:
         Packed state derivative and its direction, sharing an inertia solve.
     """
-    if primals[0]._supports_analytical_inertia():
+    if primals[0]._supports_analytical_inertia_derivatives():
         prepared = None
         if tangents[2] is not None and not _dynamics.has_tangent(tangents[0]):
             q, v, _ = primals[0].split_state(primals[2])
@@ -300,7 +300,7 @@ def _dense_forward_jvp(primals, tangents, prepared=None):
         tangents,
         terms_action=terms_jvp,
         prepare_state_action=(
-            prepare if primals[0]._supports_analytical_inertia() else None
+            prepare if primals[0]._supports_analytical_inertia_derivatives() else None
         ),
         inertial_state_action=partial(
             _dynamics.inertial_state_action,

@@ -246,7 +246,9 @@ def test_static_selection_errors_and_capability_independence(monkeypatch, family
     y, u, force = inputs(spatial)
     with pytest.raises(ValueError, match="backend"):
         spatial.forward_dynamics(0.0, y, (u, force), backend="warp")
-    monkeypatch.setattr(type(m), "_supports_analytical_inertia", lambda self: False)
+    monkeypatch.setattr(
+        type(m), "_supports_analytical_inertia_derivatives", lambda self: False
+    )
     assert spatial._supports_spatial_inertia_solver()
     with custom_jvp_mode(True):
         actual = jax.jit(
@@ -257,7 +259,7 @@ def test_static_selection_errors_and_capability_independence(monkeypatch, family
 
 
 @pytest.mark.parametrize("family", ["pcs", "gvs"])
-def test_auto_device_policy_and_unsupported_subclass(family):
+def test_auto_device_policy_and_inherited_equations(family):
     """Auto uses spatial on CPU and dense elsewhere; subclasses stay dense."""
     m = model(family)
     actual = jax.jit(
@@ -266,18 +268,27 @@ def test_auto_device_policy_and_unsupported_subclass(family):
     assert_array_equal(actual, 2.0 if jax.default_backend() == "cpu" else 1.0)
     cls = type(m)
 
-    class Unsupported(cls):
+    class Inherited(cls):
         pass
 
-    subclass = Unsupported(
+    subclass = Inherited(
         params=m.params,
         backend="jax",
         structure=m.structure if family == "gvs" else None,
     )
-    assert not subclass._supports_spatial_inertia_solver()
-    with pytest.raises(ValueError, match="unsupported"):
-        subclass.with_inertia_solver("spatial")
+    assert_array_equal(dispatch_inertia_solver(subclass, lambda: 1, lambda: 2), 1)
     y, u, force = inputs(subclass)
+    if family == "gvs":
+        spatial = subclass.with_inertia_solver("spatial")
+        assert_allclose(
+            spatial.forward_dynamics(0.0, y, (u, force)),
+            reference(subclass.with_inertia_solver("dense"), y, u, force),
+            rtol=1e-7,
+            atol=2e-5,
+        )
+    else:
+        with pytest.raises(ValueError, match="unsupported"):
+            subclass.with_inertia_solver("spatial")
     with custom_jvp_mode(True):
         assert_allclose(
             jax.jit(lambda yy: subclass.forward_dynamics(0.0, yy, (u, force)))(y),

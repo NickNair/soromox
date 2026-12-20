@@ -345,7 +345,7 @@ def test_model_parameter_and_floating_state_directions_match_autodiff(monkeypatc
         jax.jvp(lambda *x: parameterized(*x, False), primals, tangents),
     )
     floating = _model("floating")
-    assert floating._supports_analytical_inertia()
+    assert floating._supports_analytical_inertia_derivatives()
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Floating state directions used the inertia AD fallback")
@@ -1285,3 +1285,125 @@ def test_segment_sampling_preserves_numeric_parameters_and_directions(monkeypatc
         assert value.dtype == expected.dtype
         assert_allclose(value, expected, rtol=0, atol=0)
     jax.clear_caches()
+
+
+class _InheritedGVS(GVS):
+    """A model with no changes to the equations."""
+
+
+class _ExtraSpring(GVS):
+    def elastic_force(self, q):
+        return super().elastic_force(q) + 0.5 * q
+
+
+@pytest.mark.usefixtures("analytical_derivatives")
+@pytest.mark.parametrize("kind", ["fixed", "sigmoid"])
+@pytest.mark.parametrize("cls", [_InheritedGVS, _ExtraSpring])
+def test_subclass_passive_forces_and_derivatives(cls, kind, monkeypatch):
+    """A custom spring contributes to both the primal and its tangent."""
+    base = _parameterized_model(kind)
+    model = cls(base.params, base.structure, backend="jax")
+    q, v, _, _ = _parameterized_inputs(model, kind)
+    inherited = cls is _InheritedGVS
+    assert model._supports_analytical_inertia_derivatives()
+    assert model._supports_analytical_dynamics_derivatives() == inherited
+    material = model._intrinsic_stiffness_and_damping()
+    assert (material is not None) == (inherited and kind == "fixed")
+
+    def reference(q, v):
+        return model.elastic_force(q) + model.damping_matrix(q) @ v
+
+    with custom_jvp_mode(False):
+        expected = reference(q, v)
+        derivatives = jax.jacfwd(reference, argnums=(0, 1))(q, v)
+    if inherited and kind == "sigmoid":
+
+        def separate_forces(*args):
+            raise AssertionError("Expected combined material integration")
+
+        monkeypatch.setattr(SoftRobot, "_passive_force", separate_forces)
+    assert_allclose(model.passive_force(q, v), expected, rtol=2e-7, atol=2e-9)
+    _assert_tree(model.passive_force_jacobians(q, v), derivatives)
+
+
+@pytest.mark.usefixtures("analytical_derivatives")
+def test_subclass_without_constant_matrices_avoids_recursive_passive_jvp():
+    class NoConstantMatrices(GVS):
+        def _intrinsic_stiffness_and_damping(self):
+            return None
+
+    base = _parameterized_model("fixed")
+    model = NoConstantMatrices(base.params, base.structure, backend="jax")
+    q, v, _, _ = _parameterized_inputs(model, "fixed")
+    _assert_tree(model.passive_force_jacobians(q, v), (model.K, model.D_active))
+
+
+@pytest.mark.usefixtures("analytical_derivatives")
+def test_subclass_passive_force_override_reaches_both_dynamics_rules():
+    class ExtraEffort(GVS):
+        def passive_force(self, q, v):
+            return super().passive_force(q, v) + q**2
+
+    base = _parameterized_model("fixed")
+    model = ExtraEffort(base.params, base.structure, backend="jax")
+    q, v, dq, _ = _parameterized_inputs(model, "fixed")
+
+    def dynamics(q):
+        y = model.pack_state(q, v)
+        return model.forward_dynamics(0.0, y), model.inverse_dynamics(q, v, v)
+
+    with custom_jvp_mode(False):
+        expected = jax.jvp(dynamics, (q,), (dq,))
+    _assert_tree(jax.jvp(dynamics, (q,), (dq,)), expected)
+
+
+def test_subclass_inertia_override_preserves_derivatives_and_dense_solve():
+    class ExtraMass(GVS):
+        def _assemble_dynamics_terms(self, q, v):
+            mass, bias, gravity = super()._assemble_dynamics_terms(q, v)
+            return mass + (0.1 + 0.04 * q[0]) * jnp.eye(q.size), bias, gravity
+
+    base = _model()
+    model = ExtraMass(base.params, base.structure, backend="jax")
+    assert not model._supports_analytical_inertia_derivatives()
+    assert not model._supports_analytical_dynamics_derivatives()
+    with pytest.raises(ValueError, match="unsupported"):
+        model.with_inertia_solver("spatial")
+    q, v, dq, dv = _inputs(model)
+    expected = jax.jvp(model._assemble_dynamics_terms, (q, v), (dq, dv))
+    _assert_tree(
+        model._dynamics_terms_with_state_pushforward(q, v, dq, dv),
+        (*expected[0], *expected[1]),
+    )
+    y = model.pack_state(q, v)
+    assert_allclose(
+        model.forward_dynamics(0.0, y), model._dense_forward_dynamics(0.0, y)
+    )
+
+
+def test_subclass_routing_respects_overridden_geometry():
+    class LongerPath(GVS):
+        def _threadlike_path_lengths(self, q, routing):
+            return super()._threadlike_path_lengths(q, routing) + q[0] ** 2
+
+    class ShiftedGuide(GVS):
+        def relative_segment_kinematics(self, configuration):
+            links, jacobians, joints = super().relative_segment_kinematics(
+                configuration
+            )
+            return links.at[:, 0, 3].add(0.01), jacobians, joints
+
+    base = _model()
+    q, *_ = _inputs(base)
+    for cls in (_InheritedGVS, LongerPath, ShiftedGuide):
+        model = cls(base.params, base.structure, backend="jax")
+        assert (model._affine_strain_quadrature(q) is None) == (cls is LongerPath)
+        assert (model._routing_motion_increments(q) is None) == (cls is ShiftedGuide)
+        if cls is LongerPath:
+            route = ThreadlikeRouting.linear(
+                intercept=jnp.array([[0.0, 0.01, 0.0]]),
+                slope=jnp.zeros((1, 3)),
+                start_segment_index=0,
+                end_segment_index=(0,),
+            )
+            assert route.path_length_derivatives(model, q) is None

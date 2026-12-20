@@ -548,7 +548,7 @@ def _supports_component_rules(model):
     Returns:
         Whether custom mode is enabled and the host supports component assembly.
     """
-    support = getattr(model, "_supports_analytical_dynamics", None)
+    support = getattr(model, "_supports_analytical_dynamics_derivatives", None)
     return custom_jvp_enabled() and support is not None and support()
 
 

@@ -34,7 +34,8 @@ def select_inertia_solver(model, *, backend: ExecutionBackend | None = None):
 
     Returns:
         Dense or spatial for an explicit choice. Auto means spatial on CPU and
-        dense on other devices; unsupported models and Warp resolve to dense.
+        dense on other devices. Models can default to dense even when they
+        support explicit spatial solves. Warp always resolves to dense.
 
     Raises:
         ValueError: Spatial was explicitly requested for an unsupported model
@@ -56,7 +57,7 @@ def select_inertia_solver(model, *, backend: ExecutionBackend | None = None):
         return "spatial"
     if choice == "dense" or not supported or requested not in ("auto", "jax"):
         return "dense"
-    return "auto"
+    return getattr(model, "_auto_inertia_solver", "auto")
 
 
 def dispatch_inertia_solver(
