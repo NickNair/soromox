@@ -166,16 +166,22 @@ def _local_motion_kernel(
     omega_ddot = magnus_direction(
         xi1, xi2, acceleration1, acceleration2, alpha, coefficient
     ) + magnus_basis_dot(rate1, rate2, rate1, rate2, coefficient)
-    pose, velocity, acceleration = se3.motion_subspace_directional_derivatives(
+    omega_direction = magnus_direction(xi1, xi2, dq1, dq2, alpha, coefficient)
+    omega_dot_direction = magnus_direction(
+        xi1, xi2, dv1, dv2, alpha, coefficient
+    ) + magnus_basis_dot(rate1, rate2, dq1, dq2, coefficient)
+    omega_ddot_direction = (
+        magnus_direction(xi1, xi2, da1, da2, alpha, coefficient)
+        + magnus_basis_dot(acceleration1, acceleration2, dq1, dq2, coefficient)
+        + wp.float64(2.0) * magnus_basis_dot(rate1, rate2, dv1, dv2, coefficient)
+    )
+    pose, velocity, acceleration = se3.local_motion_directional_derivatives(
         omega,
         omega_dot,
         omega_ddot,
-        magnus_direction(xi1, xi2, dq1, dq2, alpha, coefficient),
-        magnus_basis_dot(rate1, rate2, dq1, dq2, coefficient),
-        magnus_basis_dot(acceleration1, acceleration2, dq1, dq2, coefficient),
-        magnus_direction(xi1, xi2, dv1, dv2, alpha, coefficient),
-        magnus_basis_dot(rate1, rate2, dv1, dv2, coefficient),
-        magnus_direction(xi1, xi2, da1, da2, alpha, coefficient),
+        omega_direction,
+        omega_dot_direction,
+        omega_ddot_direction,
     )
     for column in range(6):
         out[i, 0, column] = pose[column]
