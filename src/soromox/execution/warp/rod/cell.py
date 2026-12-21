@@ -150,7 +150,7 @@ CellKinematics = wp.types.matrix(shape=(16, 6), dtype=wp.float64)
 
 
 @wp.func
-def magnus_direction(
+def magnus_jacobian_action(
     xi1: Vec6d,
     xi2: Vec6d,
     direction1: Vec6d,
@@ -158,18 +158,20 @@ def magnus_direction(
     alpha: wp.float64,
     commutator_coefficient: wp.float64,
 ) -> Vec6d:
-    """Map strain directions at both Magnus nodes to a cell-twist direction.
+    """Apply the Jacobian of the Magnus map to strain directions at both nodes.
+
+    The directions may come from a velocity, a perturbation or a basis column.
 
     Args:
         xi1: Physical strain at the first Magnus node.
         xi2: Physical strain at the second Magnus node.
-        direction1: Strain direction at the first node, ``B1 @ dq``.
-        direction2: Strain direction at the second node, ``B2 @ dq``.
+        direction1: Strain direction at the first node.
+        direction2: Strain direction at the second node.
         alpha: Half the physical cell length.
         commutator_coefficient: Magnus commutator coefficient.
 
     Returns:
-        Magnus basis action ``basis @ dq``.
+        Cell-twist direction.
     """
     return alpha * (direction1 + direction2) + commutator_coefficient * (
         _ad_action(direction1, xi2) + _ad_action(xi1, direction2)
@@ -233,7 +235,7 @@ def cell_kinematics_from_samples(
     magnus_dot = length * width * xid1
     if constant_strain == 0:
         magnus = alpha * (xi1 + xi2) + commutator_coefficient * _ad_action(xi1, xi2)
-        magnus_dot = magnus_direction(
+        magnus_dot = magnus_jacobian_action(
             xi1, xi2, xid1, xid2, alpha, commutator_coefficient
         )
     angle_sq = magnus[0] * magnus[0] + magnus[1] * magnus[1] + magnus[2] * magnus[2]
@@ -402,8 +404,13 @@ def cell_tangent_column(
         basis2 = _load_sparse_column(
             basis_z2, basis_rows, cell_item, segment, local_column
         )
-        magnus_basis = state[_ALPHA, 0] * (basis1 + basis2) + state[_COMMUTATOR, 0] * (
-            _ad_action(state[_XI1], basis2) - _ad_action(state[_XI2], basis1)
+        magnus_basis = magnus_jacobian_action(
+            state[_XI1],
+            state[_XI2],
+            basis1,
+            basis2,
+            state[_ALPHA, 0],
+            state[_COMMUTATOR, 0],
         )
     return _left_action(
         state[_MAGNUS],
@@ -789,7 +796,7 @@ def _project_parameterized_cell_tangent(
     Returns:
         One cell motion-subspace column in the tangent-map frame.
     """
-    basis = alpha * (g1 + g2) + commutator * (_ad_action(xi1, g2) - _ad_action(xi2, g1))
+    basis = magnus_jacobian_action(xi1, xi2, g1, g2, alpha, commutator)
     return _left_action(magnus, basis, coefficients)
 
 
