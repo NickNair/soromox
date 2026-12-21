@@ -247,3 +247,51 @@ def test_local_motion_directions_match_jax(joint, scale):
     np.testing.assert_allclose(
         out.numpy()[0] / scale_rows, expected / scale_rows, rtol=0, atol=1e-11
     )
+
+
+@wp.kernel
+def _local_motion_from_variations_kernel(
+    twists: wp.array[Vec6d],
+    # outputs
+    out: wp.array[Vec6d],
+):
+    """Evaluate local motion variations from complete twist variations.
+
+    Args:
+        twists: Twist, its two time derivatives and their three variations.
+        out: Pose, velocity and acceleration variations.
+
+    Returns:
+        None. Writes into out.
+    """
+    pose, velocity, acceleration = se3.local_motion_directional_derivatives(
+        twists[0], twists[1], twists[2], twists[3], twists[4], twists[5]
+    )
+    out[0] = pose
+    out[1] = velocity
+    out[2] = acceleration
+
+
+def test_local_motion_keeps_twist_curvature():
+    """The acceleration variation retains the third derivative of a cubic twist.
+
+    A pure translation ``q**3`` at ``q = a = dv = da = 0`` and ``v = dq = 1``
+    has ``B = 3 q**2 = 0``, ``D(B) = 6 q = 0`` and ``D²(B) = 6``. Only
+    ``D²(B)[v, v] @ dq`` enters ``omega_ddot_direction``.
+
+    Returns:
+        None. The acceleration variation is the translation ``6``.
+    """
+    twists = np.zeros((6, 6))
+    twists[5, 3] = 6.0
+    out = wp.empty(3, dtype=Vec6d, device=DEVICE)
+    wp.launch(
+        _local_motion_from_variations_kernel,
+        dim=1,
+        inputs=[wp.array(twists, dtype=Vec6d, device=DEVICE)],
+        outputs=[out],
+        device=DEVICE,
+    )
+    expected = np.zeros((3, 6))
+    expected[2, 3] = 6.0
+    np.testing.assert_allclose(out.numpy(), expected, rtol=0, atol=1e-15)
