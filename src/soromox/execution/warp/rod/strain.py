@@ -1,6 +1,8 @@
 # ruff: noqa: SIM109, UP018
 """Evaluate spatial strain terms shared by cell integration and material sampling."""
 
+from typing import Any
+
 import warp as wp
 
 from soromox.execution.warp.common.se3 import Vec6d
@@ -63,7 +65,7 @@ StrainSample = wp.types.matrix(shape=(3, 6), dtype=wp.float64)
 
 
 @wp.func
-def profile(kind: int, z: wp.float64):
+def profile(kind: int, z: Any):
     """Scalar shape value and its first two argument derivatives.
 
     Args:
@@ -78,7 +80,7 @@ def profile(kind: int, z: wp.float64):
     first = -wp.float64(2.0) * z * f
     second = (wp.float64(4.0) * z * z - wp.float64(2.0)) * f
     if kind == 2:
-        if z >= wp.float64(0.0):
+        if wp.value(z) >= wp.float64(0.0):
             e = wp.exp(-z)
             f = e / (wp.float64(1.0) + e)
         else:

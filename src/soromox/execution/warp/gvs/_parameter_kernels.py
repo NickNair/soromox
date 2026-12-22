@@ -4,6 +4,7 @@ import warp as wp
 
 from soromox.execution.warp.common.recorded import make_recorded_kernel
 from soromox.execution.warp.cross_sections import rod_section_values
+from soromox.execution.warp.rod.jets import J
 
 
 @wp.func
@@ -156,6 +157,73 @@ class _DesignData:
     z2: wp.array2d[wp.float64]
 
 
+_SectionInputs = wp.types.vector(length=7, dtype=wp.float64)
+
+
+@wp.func
+def _section_inputs(frame: _DesignData, segment: int, fraction: wp.float64):
+    """Sample the section dimensions and material properties.
+
+    Args:
+        frame: Physical leaves and section profile metadata.
+        segment: Segment index.
+        fraction: Normalized arc length in this segment.
+
+    Returns:
+        Four profile dimensions, Young and shear moduli, and material damping.
+    """
+    x = _SectionInputs()
+    for i in range(4):
+        x[i] = _profile(
+            frame.cross_section_coefficients,
+            frame.profile_starts,
+            frame.profile_counts,
+            segment,
+            i,
+            fraction,
+        )
+    x[4] = frame.young_modulus[segment]
+    x[5] = frame.shear_modulus[segment]
+    x[6] = frame.material_damping[segment]
+    return x
+
+
+@wp.func
+def _section_diagonals(
+    x: _SectionInputs, geometry: int, shear: int, torsion: int, hollow: int
+):
+    """Evaluate the common section law for a sampled profile.
+
+    Args:
+        x: Four profile dimensions, two moduli and the damping coefficient.
+        geometry: Section geometry code.
+        shear: Shear correction law.
+        torsion: Torsion correction law.
+        hollow: Solid, wall thickness or explicit inner dimensions.
+
+    Returns:
+        Inertia and unit Young, shear and viscosity diagonals.
+    """
+    a, b, t = x[0], x[1], x[2]
+    ai, bi = wp.float64(0.0), wp.float64(0.0)
+    if hollow == 2:
+        ai = t
+        bi = x[3]
+    elif hollow != 0:
+        wall = wp.float64(2.0) * t if geometry == 1 else t
+        ai, bi = a - wall, b - wall
+    nu = x[4] / (wp.float64(2.0) * x[5]) - wp.float64(1.0)
+    return rod_section_values(
+        geometry,
+        shear != 0,
+        torsion != 0,
+        hollow != 0,
+        wp.vec2d(a, b),
+        wp.vec2d(ai, bi),
+        nu,
+    )
+
+
 @wp.func
 def _section_values_at(frame: _DesignData, segment: int, x: wp.float64):
     """Evaluate the section law for preparation and physical validation.
@@ -168,39 +236,12 @@ def _section_values_at(frame: _DesignData, segment: int, x: wp.float64):
     Returns:
         Inertia and unit Young, shear and viscosity diagonals at the sample.
     """
-    coeff = frame.cross_section_coefficients
-    starts = frame.profile_starts
-    counts = frame.profile_counts
-    geometry = frame.geometry
-    hollow = frame.hollow
-    shear = frame.shear_law
-    torsion = frame.torsion_law
-    young = frame.young_modulus
-    shear_mod = frame.shear_modulus
-    a = _profile(coeff, starts, counts, segment, 0, x)
-    b = _profile(coeff, starts, counts, segment, 1, x)
-    t = _profile(coeff, starts, counts, segment, 2, x)
-    ai = wp.float64(0.0)
-    bi = wp.float64(0.0)
-    geom = geometry[segment]
-    if hollow[segment] == 2:
-        ai = t
-        bi = _profile(coeff, starts, counts, segment, 3, x)
-    elif hollow[segment] != 0:
-        ai = a - wp.float64(2.0) * t
-        bi = b - wp.float64(2.0) * t
-        if geom != 1:
-            ai = a - t
-            bi = b - t
-    nu = young[segment] / (wp.float64(2.0) * shear_mod[segment]) - wp.float64(1.0)
-    return rod_section_values(
-        geom,
-        shear[segment] != 0,
-        torsion[segment] != 0,
-        hollow[segment] != 0,
-        wp.vec2d(a, b),
-        wp.vec2d(ai, bi),
-        nu,
+    return _section_diagonals(
+        _section_inputs(frame, segment, x),
+        frame.geometry[segment],
+        frame.shear_law[segment],
+        frame.torsion_law[segment],
+        frame.hollow[segment],
     )
 
 
@@ -449,3 +490,233 @@ def _refresh_forward_inputs(
     dst.sectional_inertia = src.sectional_inertia
     dst.tip_inertia = src.tip_inertia
     target[i] = dst
+
+
+@wp.func
+def _section_coefficient(
+    x: _SectionInputs, geometry: int, shear: int, torsion: int, hollow: int, entry: int
+):
+    """Select one section coefficient for local differentiation.
+
+    Args:
+        x: Four profile dimensions, two moduli and the damping coefficient.
+        geometry: Section geometry code.
+        shear: Shear correction law.
+        torsion: Torsion correction law.
+        hollow: Solid, wall thickness or explicit inner dimensions.
+        entry: Index into the three consecutive six-component diagonals.
+
+    Returns:
+        One inertia, stiffness or damping coefficient.
+    """
+    md, yd, sd, dd = _section_diagonals(x, geometry, shear, torsion, hollow)
+    if entry < 6:
+        return md[entry]
+    if entry < 12:
+        return x[4] * yd[entry - 6] + x[5] * sd[entry - 6]
+    return x[6] * dd[entry - 12]
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _sections_jvp(
+    frame: _DesignData,
+    direction: _DesignData,
+    mass_diag: wp.array3d[J.scalar],
+    elastic_diag: wp.array3d[J.scalar],
+    viscous_diag: wp.array3d[J.scalar],
+):
+    """Contract each section gradient with the supplied physical direction.
+
+    The local gradient reuses the section laws and their custom adjoints,
+    including the hollow ellipse solve.
+
+    Args:
+        frame: Physical inputs and section metadata.
+        direction: Direction in the physical leaves.
+        mass_diag: Destination unit mass diagonals.
+        elastic_diag: Destination stiffness diagonals.
+        viscous_diag: Destination damping diagonals.
+
+    Returns:
+        None. Writes a scalar Jet for each section coefficient.
+    """
+    segment, point, entry = wp.tid()
+    fraction = frame.normalized_points[segment, point]
+    x, dx = (
+        _section_inputs(frame, segment, fraction),
+        _section_inputs(direction, segment, fraction),
+    )
+    val = _section_coefficient(
+        x,
+        frame.geometry[segment],
+        frame.shear_law[segment],
+        frame.torsion_law[segment],
+        frame.hollow[segment],
+        entry,
+    )
+    grad, g1, g2, g3, g4, g5 = wp.grad(_section_coefficient)(
+        x,
+        frame.geometry[segment],
+        frame.shear_law[segment],
+        frame.torsion_law[segment],
+        frame.hollow[segment],
+        entry,
+    )
+    jet = J.directional(val, wp.dot(grad, dx))
+    if entry < 6:
+        mass_diag[segment, point, entry] = jet
+    elif entry < 12:
+        elastic_diag[segment, point, entry - 6] = jet
+    else:
+        viscous_diag[segment, point, entry - 12] = jet
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _geometry_jvp(
+    frame: _DesignData,
+    segment_lengths: wp.array[J.scalar],
+    z1: wp.array2d[J.scalar],
+    z2: wp.array2d[J.scalar],
+    basis: wp.array4d[J.scalar],
+    physical_points: wp.array2d[J.scalar],
+    integration_weights: wp.array2d[J.scalar],
+):
+    """Convert normalized samples and angular bases to physical coordinates.
+
+    Args:
+        frame: Normalized quadrature nodes and raw basis values.
+        segment_lengths: Length Jets in meters.
+        z1: Destination basis at the first Magnus node.
+        z2: Destination basis at the second Magnus node.
+        basis: Destination dense quadrature basis.
+        physical_points: Destination distances along the rod in meters.
+        integration_weights: Destination quadrature weights in meters.
+
+    Returns:
+        None. Writes scaled basis and quadrature Jets for one segment.
+    """
+    segment = wp.tid()
+    start = J.constant(wp.float64(0.0))
+    for i in range(segment):
+        start += segment_lengths[i]
+    for point in range(physical_points.shape[1]):
+        physical_points[segment, point] = (
+            start + segment_lengths[segment] * frame.normalized_points[segment, point]
+        )
+        integration_weights[segment, point] = (
+            segment_lengths[segment] * frame.normalized_weights[segment, point]
+        )
+        for row in range(6):
+            for local in range(basis.shape[3]):
+                b = J.constant(frame.raw_basis[segment, point, row, local])
+                if frame.scale_rotations and row < 3:
+                    b = b / segment_lengths[segment]
+                basis[segment, point, row, local] = b
+    for cell in range(frame.cells):
+        item = segment * frame.cells + cell
+        for local in range(z1.shape[1]):
+            a, b2 = (
+                J.constant(frame.raw_z1[item, local]),
+                J.constant(frame.raw_z2[item, local]),
+            )
+            if (
+                frame.scale_rotations
+                and frame.rows[segment, local] >= 0
+                and frame.rows[segment, local] < 3
+            ):
+                a = a / segment_lengths[segment]
+                b2 = b2 / segment_lengths[segment]
+            z1[item, local] = a
+            z2[item, local] = b2
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _inertias_jvp(
+    frame: _DesignData,
+    direction: _DesignData,
+    mass_diag: wp.array3d[J.scalar],
+    integration_weights: wp.array2d[J.scalar],
+    masses: wp.array2d[J.scalar],
+):
+    """Form one entry of the weighted spatial inertia and its derivative.
+
+    Args:
+        frame: Mass layout, density and optional full inertia inputs.
+        direction: Directions for density and explicit inertia.
+        mass_diag: Unit mass diagonals at the quadrature points.
+        integration_weights: Physical quadrature weights.
+        masses: Destination diagonal or full spatial inertia entries.
+
+    Returns:
+        None. Includes a tip entry when the layout uses full spatial inertia.
+    """
+    item, index = wp.tid()
+    stride = integration_weights.shape[1] + int(frame.full)
+    segment, point = item // stride, item % stride
+    row, column = index, index
+    if frame.full:
+        row = index // 6
+        column = index % 6
+    value = J.constant(wp.float64(0.0))
+    if point == integration_weights.shape[1]:
+        value = J.directional(
+            frame.tip_inertia[segment, row, column],
+            direction.tip_inertia[segment, row, column],
+        )
+    else:
+        if frame.inertia_mask[segment] != 0:
+            value = J.directional(
+                frame.sectional_inertia[segment, point, row, column],
+                direction.sectional_inertia[segment, point, row, column],
+            )
+        elif row == column:
+            value = mass_diag[segment, point, row] * J.directional(
+                frame.density[segment], direction.density[segment]
+            )
+        value = value * integration_weights[segment, point]
+    masses[item, index] = value
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _passive_jvp(
+    frame: _DesignData,
+    basis: wp.array4d[J.scalar],
+    integration_weights: wp.array2d[J.scalar],
+    elastic_diag: wp.array3d[J.scalar],
+    viscous_diag: wp.array3d[J.scalar],
+    stiffness: wp.array2d[J.scalar],
+    damping: wp.array2d[J.scalar],
+):
+    """Project sectional stiffness and damping into generalized coordinates.
+
+    Args:
+        frame: Coordinate mapping and constant joint contributions.
+        basis: Physical strain basis at each quadrature point.
+        integration_weights: Physical quadrature weights.
+        elastic_diag: Sectional stiffness diagonals.
+        viscous_diag: Sectional damping diagonals.
+        stiffness: Destination stiffness matrix.
+        damping: Destination damping matrix.
+
+    Returns:
+        None. Writes the projected operators and their directional derivatives.
+    """
+    i, j = wp.tid()
+    k, c = (
+        J.constant(frame.joint_stiffness[i, j]),
+        J.constant(frame.joint_damping[i, j]),
+    )
+    for segment in range(integration_weights.shape[0]):
+        a, b = frame.mapping[segment, i], frame.mapping[segment, j]
+        if a >= 0 and b >= 0:
+            for point in range(integration_weights.shape[1]):
+                for row in range(6):
+                    product = (
+                        basis[segment, point, row, a]
+                        * basis[segment, point, row, b]
+                        * integration_weights[segment, point]
+                    )
+                    k += product * elastic_diag[segment, point, row]
+                    c += product * viscous_diag[segment, point, row]
+    stiffness[i, j] = k
+    damping[i, j] = c

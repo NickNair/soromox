@@ -294,10 +294,70 @@ and forward/inverse dynamics, and scalar energy queries.
 See [Differentiation](differentiation.md) for mode selection, derivative
 representations, examples, and analytical support by model.
 
-The same routing applies to `jax.jvp`, `jax.jacfwd`, `jax.jacrev`, and reverse
-mode through a rollout. The returned derivatives therefore retain the existing
-JAX semantics; gradients are not computed by differentiating the current
-forward-only Warp kernels.
+This routing applies to `jax.jvp`, `jax.jacfwd`, `jax.jacrev` and reverse
+mode through a rollout.
+
+The native Warp API supports differentiation for PlanarPCS, PCS and GVS
+rods with fixed or floating bases. Use forward mode (`jvp`) when you need
+the effect of a few input directions on many outputs. Use reverse mode
+(`wp.Tape`) when you need the gradient of a few outputs with respect to
+many inputs.
+
+For a single state direction, use the same FP64 layout for the tangent
+arrays `dq` and `dv` as for `q` and `v`. For example, to differentiate
+dynamics and sample the base and tip at fixed material points, use
+
+```python
+from soromox.execution.warp import WarpEvaluator
+
+evaluator = WarpEvaluator(model, device=q.device, batch_size=q.shape[0])
+dynamics = evaluator.prepare_dynamics_terms()
+terms, dterms = dynamics.jvp(q, v, dq, dv)
+samples = evaluator.prepare_kinematics(material_points=[0.0, float(model.length)])
+poses_and_jacobians, derivatives = samples.jvp(q, dq)
+```
+
+PlanarPCS evaluates these derivatives directly in SE(2). A floating base
+uses angle, x and y in `q` and the corresponding world velocities in `v`.
+Dense planar batches accumulate angles continuously across segment
+boundaries, including complete turns. PlanarPCS accepts state directions.
+Spatial PCS and GVS also accept physical directions as described below.
+
+### Repeated dynamics derivatives
+
+Prepare a callable once for a dense rod batch. For example, to differentiate
+bias and gravity along four directions at each state, use
+
+```python
+dynamics = evaluator.prepare_dynamics_terms()
+push = dynamics.prepare_jvp(directions=4, include_inertia=False)
+values, dots = push(q, v, dq, dv)
+pull = dynamics.prepare_vjp(directions=4)
+q_grad, v_grad = pull(q, v, bias=bias_seeds, gravity=gravity_seeds)
+```
+
+For `E` states, `q` and `v` have `E` rows. Each seed and result array has
+`4 * E` rows in this example, with the four directions for each state
+stored consecutively. All inputs are contiguous FP64 Warp arrays on the
+evaluator device. Each direction requires workspace. Split large Jacobians
+into smaller batches when memory is limited.
+
+The prepared forward call reuses its output arrays. Copy any results needed
+after the next call, and prepare a separate callable for concurrent work.
+Omitting inertia sets both inertia fields to `None`. The ordinary
+`dynamics.jvp` returns fresh arrays for a single direction per state.
+The reverse call returns fresh state gradients. For PlanarPCS, supplying
+only bias or gravity seeds skips the mass matrix and the segment Jacobians.
+Pass an inertia seed when you also need its contribution. For large CPU rods,
+recording once with `wp.Tape` and running several backward passes can be faster.
+
+For physical derivatives, spatial PCS and GVS dynamics and sample JVPs accept
+`RodJetParameters` from `soromox.execution.warp`. These operands describe
+segment lengths, sparse basis values and integrated sectional inertias.
+Supply compatible FP64 arrays or Jets, keeping dependent quantities consistent.
+GVS also provides `GVSDesignParameters.prepare_jvp` to derive these operands
+from geometry and material inputs. A supplied physical direction is shared
+by the dense batch.
 
 ## Warp launch settings
 

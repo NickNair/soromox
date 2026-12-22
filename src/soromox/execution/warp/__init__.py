@@ -6,7 +6,7 @@ workspace shapes for custom schedules. Importing these operations requires
 the optional ``warp-lang`` package.
 """
 
-__all__ = ["DynamicsTerms", "Kinematics", "WarpEvaluator"]
+__all__ = ["DynamicsTerms", "Kinematics", "RodJetParameters", "WarpEvaluator"]
 
 
 def __getattr__(name):

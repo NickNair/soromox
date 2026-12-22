@@ -14,6 +14,11 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
+- Added Warp forward mode for PlanarPCS, PCS and GVS dynamics and material
+  samples, plus batched state derivatives in both modes. PlanarPCS uses SE(2)
+  for dense batches with fixed and floating bases
+  ([PR #313](https://github.com/phi-lab-research/soromox/pull/313)).
+
 - Added analytical derivatives of planar and spatial motion subspaces and
   projected wrenches in JAX and Warp, and of local motion for planar PCS
   segments, spatial joints and Magnus cells in Warp

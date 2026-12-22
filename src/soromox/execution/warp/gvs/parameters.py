@@ -8,6 +8,7 @@ from dataclasses import dataclass, fields
 import numpy as np
 import warp as wp
 
+from soromox.execution.warp.common.buffers import _check_array, _require_forward_mode
 from soromox.execution.warp.common.recorded import (
     RecordedArena,
     RecordedArray,
@@ -17,8 +18,17 @@ from soromox.execution.warp.common.recorded import (
     recorded_placeholder,
     recorded_view,
 )
+from soromox.execution.warp.rod.jets import J, seeded
 
-from ._parameter_kernels import _KERNELS, _DesignData, _refresh_forward_inputs
+from ._parameter_kernels import (
+    _KERNELS,
+    _DesignData,
+    _geometry_jvp,
+    _inertias_jvp,
+    _passive_jvp,
+    _refresh_forward_inputs,
+    _sections_jvp,
+)
 from ._parameter_validation import GVSParameterValidation
 
 
@@ -507,6 +517,118 @@ class GVSDesignParameters:
         if self._validation is None:
             self._validation = GVSParameterValidation([self])
         self._validation.validate()
+
+    def prepare_jvp(self, **directions: wp.array) -> PreparedGVSParameters:
+        """Propagate one physical direction through the derived rod operands.
+
+        Args:
+            **directions: Contiguous FP64 arrays named after active physical
+                leaves, with matching shapes and device. Missing directions
+                default to zero.
+
+        Returns:
+            result (PreparedGVSParameters): Fresh operands for jvp calls.
+                Each varying operand carries its value and one derivative.
+
+        Raises:
+            ValueError: If a leaf is invalid or a direction is unknown,
+                inactive or incompatible with its leaf.
+            RuntimeError: If a Warp tape is active.
+        """
+        _require_forward_mode()
+        self.validate()
+        names = self.parameter_names if self.full else self.parameter_names[:6]
+        if set(directions).difference(names):
+            raise ValueError("Unknown or inactive physical parameter direction")
+        for key, value in directions.items():
+            _check_array(value, getattr(self, key).shape, self.device)
+        frame, direction = _DesignData(), _DesignData()
+        for name in _DesignData.vars:
+            if not hasattr(self, name):
+                continue
+            x = getattr(self, name)
+            setattr(frame, name, x)
+            if name in self.parameter_names:
+                x = (
+                    directions[name]
+                    if name in directions
+                    else wp.zeros_like(x, requires_grad=False)
+                )
+            setattr(direction, name, x)
+
+        def empty(shape):
+            """Allocate a physical operand on the model device.
+
+            Args:
+                shape: Operand dimensions.
+
+            Returns:
+                An uninitialized array of FP64 Jets.
+            """
+            return wp.empty(shape, dtype=J.scalar, device=self.device)
+
+        mass_diag, elastic_diag, viscous_diag = (
+            empty((*self.normalized_points.shape, 6)) for _ in range(3)
+        )
+        wp.launch(
+            _sections_jvp,
+            dim=(*self.normalized_points.shape, 18),
+            inputs=[frame, direction],
+            outputs=[mass_diag, elastic_diag, viscous_diag],
+            device=self.device,
+        )
+        length = seeded(frame.length, direction.length)
+        z1, z2, basis, points, weights = (
+            empty(x.shape)
+            for x in (
+                frame.raw_z1,
+                frame.raw_z2,
+                frame.raw_basis,
+                frame.normalized_points,
+                frame.normalized_weights,
+            )
+        )
+        wp.launch(
+            _geometry_jvp,
+            dim=self.segments,
+            inputs=[frame, length],
+            outputs=[z1, z2, basis, points, weights],
+            device=self.device,
+        )
+        masses = empty(self.workspace_shapes["masses"])
+        wp.launch(
+            _inertias_jvp,
+            dim=masses.shape,
+            inputs=[frame, direction, mass_diag, weights],
+            outputs=[masses],
+            device=self.device,
+        )
+        stiffness, damping = (
+            empty(frame.joint_stiffness.shape),
+            empty(frame.joint_damping.shape),
+        )
+        wp.launch(
+            _passive_jvp,
+            dim=stiffness.shape,
+            inputs=[frame, basis, weights, elastic_diag, viscous_diag],
+            outputs=[stiffness, damping],
+            device=self.device,
+        )
+        return PreparedGVSParameters(
+            length,
+            z1,
+            z2,
+            masses,
+            stiffness,
+            damping,
+            basis,
+            points,
+            weights,
+            elastic_diag,
+            viscous_diag,
+            frame.joint_stiffness,
+            frame.joint_damping,
+        )
 
     def prepare(self):
         """Prepare fresh physical operands with native Warp differentiation.

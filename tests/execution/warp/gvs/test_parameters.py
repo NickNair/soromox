@@ -7,6 +7,7 @@ import pytest
 import warp as wp
 from numpy.testing import assert_allclose
 
+from soromox.execution.warp import WarpEvaluator
 from soromox.execution.warp.gvs import GVSDesignParameters, GVSDesignParametersBatch
 from soromox.systems import (
     GVS,
@@ -203,6 +204,89 @@ def test_physical_parameter_gradients(geometry, scale, native_warp_device):
         assert_allclose(
             analytical, (losses[1] - losses[0]) / 2e-5, rtol=3e-5, atol=2e-7
         )
+
+
+@pytest.mark.parametrize(
+    "geometry", ["circular", "rectangular_hollow", "elliptical_hollow", "full"]
+)
+def test_material_direction(geometry, native_warp_device):
+    """Check the directional derivative against a reverse gradient contraction.
+
+    Args:
+        geometry: Section profile or explicit sectional and tip inertia.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Checks the physical operands, the adjoint identity and invalid seeds.
+    """
+    model = make_design_model("circular" if geometry == "full" else geometry, True)
+    if geometry == "full":
+        model = model.update_link_params(
+            sectional_inertia=jnp.asarray(model.inner_mass_matrices),
+            tip_inertia=jnp.tile(jnp.eye(6) * 0.01, (model.num_segments, 1, 1)),
+        )
+    device = native_warp_device
+    parameters = GVSDesignParameters(
+        model,
+        device=device,
+        young_modulus=2.5e5,
+        shear_modulus=9e4,
+        material_damping=0.02,
+    )
+    dyn = WarpEvaluator(model, device=device).prepare_dynamics_terms()
+    rng = np.random.default_rng(18)
+
+    def array(x):
+        """Copy physical data to the model device.
+
+        Args:
+            x: Host values or seed components.
+
+        Returns:
+            Contiguous FP64 Warp array.
+        """
+        return wp.array(x, dtype=wp.float64, device=device)
+
+    q, v = (
+        array(rng.uniform(-0.05, 0.05, (1, model.num_coordinates))) for _ in range(2)
+    )
+    seeds = {
+        name: array(
+            getattr(parameters, name).numpy()
+            * rng.normal(size=getattr(parameters, name).shape)
+        )
+        for name in (
+            parameters.parameter_names
+            if parameters.full
+            else parameters.parameter_names[:6]
+        )
+    }
+    primal, tangent = dyn.jvp(
+        q,
+        v,
+        wp.zeros_like(q),
+        wp.zeros_like(v),
+        parameters=parameters.prepare_jvp(**seeds),
+    )
+    with wp.Tape() as tape:
+        ref = dyn.record(q, v, parameters=parameters.prepare())
+    cotangents = {}
+    lhs = 0.0
+    for name in ("inertia", "bias", "gravity"):
+        x = getattr(ref, name)
+        assert_allclose(getattr(primal, name).numpy(), x.numpy(), rtol=1e-9, atol=1e-11)
+        cotangents[x] = array(rng.normal(size=x.shape))
+        lhs += np.sum(getattr(tangent, name).numpy() * cotangents[x].numpy())
+    tape.backward(grads=cotangents)
+    rhs = sum(
+        np.sum(getattr(parameters, name).grad.numpy() * seed.numpy())
+        for name, seed in seeds.items()
+    )
+    assert_allclose(lhs, rhs, rtol=1e-8, atol=1e-10)
+    with pytest.raises(ValueError, match="direction"):
+        parameters.prepare_jvp(unknown=v)
+    with pytest.raises(ValueError, match="contiguous"):
+        dyn.jvp(q, v, parameters.length, v)
 
 
 def test_invalid_physical_dimensions_are_rejected():

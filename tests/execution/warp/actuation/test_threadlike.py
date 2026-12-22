@@ -1166,6 +1166,15 @@ def test_gvs_threadlike_gradients(
     )
     seed = np.random.default_rng(123).normal(size=force.shape)
     tape.backward(grads={force: wp.array(seed, dtype=wp.float64, device=device)})
+    directions = [wp.full_like(x, 0.125, requires_grad=False) for x in inputs]
+    value, tangent = evaluator.jvp(*inputs, *directions)
+    assert_allclose(value.numpy(), force.numpy(), rtol=1e-10, atol=1e-12)
+    assert_allclose(
+        np.sum(tangent.numpy() * seed),
+        sum(np.sum(x.grad.numpy()) * 0.125 for x in inputs),
+        rtol=1e-9,
+        atol=1e-11,
+    )
     for variable in inputs:
         original = variable.numpy().copy()
         gradient = variable.grad.numpy().copy()

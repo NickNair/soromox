@@ -10,7 +10,8 @@ Pass the full configuration `q` and generalized velocity `v` as contiguous FP64
 Warp arrays on the same device. For a single rod their shapes are
 `(1, model.num_coordinates)` and `(1, model.num_velocities)`. Each row includes
 any floating base, followed by the internal coordinates or velocities. A spatial
-base contributes seven entries to `q` and six to `v`.
+base contributes seven entries to `q` and six to `v`. A planar base contributes
+three to each in angle, x and y order.
 
 ```python
 from soromox.execution.warp import WarpEvaluator
@@ -46,6 +47,12 @@ Before capturing a CUDA graph, run the prepared operation once with the same
 input and output arrays and keep it alive throughout replay.
 
 ## Differentiate an evaluation
+
+Use `dynamics.jvp(q, v, dq, dv)` and `kinematics.jvp(q, dq)` for a state
+direction without an active tape. The kinematics call requires fixed
+material points and both poses and Jacobians. See the
+[examples for repeated dynamics derivatives](../../../user-guide/execution-devices-and-backends.md#repeated-dynamics-derivatives)
+for batching directions with `prepare_jvp` and `prepare_vjp`.
 
 For `PlanarPCS`, `PCS` and `GVS`, one `wp.Tape` can differentiate inertia,
 velocity bias, gravity, poses and inertial Jacobians with respect to `q` and `v`.

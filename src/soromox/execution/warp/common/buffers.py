@@ -95,3 +95,38 @@ def chain_workspace(shapes, device, *, jacobians_only=False):
         for key in ("inertia", "coriolis_v", "gravity_force"):
             del scratch[key]
     return workspace(scratch, device)
+
+
+def _check_array(value: wp.array, shape: tuple[int, ...], device: wp.Device) -> None:
+    """Validate a native buffer before dispatch.
+
+    Args:
+        value: Caller-supplied array.
+        shape: Required dimensions.
+        device: Prepared device.
+
+    Returns:
+        None. Raises ValueError on a layout mismatch.
+    """
+    if (
+        not isinstance(value, wp.array)
+        or value.shape != shape
+        or value.dtype != wp.float64
+        or value.device != device
+        or not value.is_contiguous
+    ):
+        raise ValueError(
+            f"Expected contiguous FP64 Warp array of shape {shape} on {device}"
+        )
+
+
+def _require_forward_mode() -> None:
+    """Reject accidental recording of forward kernels.
+
+    Returns:
+        None. Raises RuntimeError when a tape is active.
+    """
+    if wp._src.context.runtime.tape is not None:
+        raise RuntimeError(
+            "Forward launches cannot run on a tape. Use record or record_from."
+        )

@@ -12,12 +12,12 @@ import warp as wp
 from numpy.typing import ArrayLike
 
 from ..types import KinematicsOperation
-from .common.buffers import array, material_points
+from .common.buffers import _check_array, _require_forward_mode, array, material_points
 from .common.recorded import RecordedViews
 from .gvs import prepared_launches as gvs_launches
 from .gvs import recording as gvs_recording
 from .gvs.packed_launches import PackedGVSLaunches
-from .pcs import planar
+from .pcs import planar, planar_jets
 from .pcs import prepared_launches as pcs_launches
 from .pcs import recording as pcs_recording
 from .recording.dynamics import (
@@ -26,6 +26,8 @@ from .recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
+from .rod.jets import DynamicsJVP, RodJetParameters, repeat_state
+from .rod.samples import launch_kinematics_jvp
 
 if TYPE_CHECKING:
     from .gvs.operands import GVSOperandSource
@@ -41,12 +43,12 @@ class DynamicsTerms:
     """Generalized inertia, velocity bias and gravity, including base velocities.
 
     Attributes:
-        inertia: Mass matrices shaped (E, Nv, Nv).
+        inertia: Mass matrices shaped (E, Nv, Nv), or None if omitted by a JVP.
         bias: Velocity bias forces shaped (E, Nv).
         gravity: Gravity terms shaped (E, Nv).
     """
 
-    inertia: wp.array
+    inertia: wp.array | None
     bias: wp.array
     gravity: wp.array
     _history: _KinematicsHistory | None = field(default=None, repr=False)
@@ -129,41 +131,6 @@ class _KinematicsHistory(NamedTuple):
         ):
             raise ValueError("Expected results from one recording in model order")
         return history
-
-
-def _check_array(value: wp.array, shape: tuple[int, ...], device: wp.Device) -> None:
-    """Validate a native buffer before dispatch.
-
-    Args:
-        value: Caller-supplied array.
-        shape: Required dimensions.
-        device: Prepared device.
-
-    Returns:
-        None. Raises ValueError on a layout mismatch.
-    """
-    if (
-        not isinstance(value, wp.array)
-        or value.shape != shape
-        or value.dtype != wp.float64
-        or value.device != device
-        or not value.is_contiguous
-    ):
-        raise ValueError(
-            f"Expected contiguous FP64 Warp array of shape {shape} on {device}"
-        )
-
-
-def _require_forward_mode() -> None:
-    """Reject accidental recording of forward kernels.
-
-    Returns:
-        None. Raises RuntimeError when a tape is active.
-    """
-    if wp._src.context.runtime.tape is not None:
-        raise RuntimeError(
-            "Forward launches cannot run on a tape. Use record or record_from."
-        )
 
 
 class WarpEvaluator:
@@ -253,17 +220,12 @@ class WarpEvaluator:
 
     @cached_property
     def _planar_recording(self):
-        """Prepare native planar recursion for dense rods with a fixed mount.
+        """Prepare native planar recursion for dense fixed or floating rods.
 
         Returns:
             A shared planar recorder or None for the spatial batch schedule.
         """
-        if (
-            self._rods
-            or self._is_gvs
-            or not self.model.is_planar
-            or self.model.floating_base
-        ):
+        if self._rods or self._is_gvs or not self.model.is_planar:
             return None
         return pcs_recording.PlanarRecording(self.model, self.device)
 
@@ -412,6 +374,162 @@ class DynamicsEvaluator:
             )
         )
 
+    def _direction_rows(self, directions):
+        """Check that each direction has a homogeneous state row."""
+        _require_forward_mode()
+        if self.owner._rods:
+            raise NotImplementedError("Prepared directions require a dense batch")
+        if type(directions) is not int or directions < 1:
+            raise ValueError("directions must be a positive integer")
+        return self.owner.batch_size * directions
+
+    def prepare_jvp(
+        self, *, directions: int = 1, include_inertia: bool = True
+    ) -> DynamicsJVP:
+        """Prepare reusable dynamics and tangent storage for PlanarPCS, PCS or GVS.
+
+        Args:
+            directions: Consecutive seed rows per state. Use smaller batches of
+                directions to bound memory when constructing large Jacobians.
+            include_inertia: Allocate and project the mass matrix and its tangent.
+
+        Returns:
+            A callable like jvp with reusable results. For E states and D
+            directions, state arrays have E rows, seeds and results have E*D.
+            Use separate plans for overlapping calls.
+        """
+        rows = self._direction_rows(directions)
+        n = self._v[1]
+        device = self.owner.device
+        results = tuple(
+            DynamicsTerms(
+                wp.empty((rows, n, n), dtype=wp.float64, device=device)
+                if include_inertia
+                else None,
+                wp.empty((rows, n), dtype=wp.float64, device=device),
+                wp.empty((rows, n), dtype=wp.float64, device=device),
+            )
+            for _ in range(2)
+        )
+        if self.owner.model.is_planar:
+            return planar_jets.PlanarJVP(
+                self.owner._planar_recording, self._q, self._v, results
+            )
+        return DynamicsJVP(self.owner._recorders[0], self._q, self._v, results)
+
+    def prepare_vjp(self, *, directions: int = 1):
+        """Prepare independent reverse directions for state derivatives.
+
+        PlanarPCS skips the inertia calculation and the segment Jacobians
+        when only bias or gravity is seeded.
+
+        Args:
+            directions: Number of output seeds per state. Each row gets its own
+                recording storage. Limit directions to fit available memory.
+
+        Returns:
+            A callable accepting q, v and optional inertia, bias and gravity
+            keyword seeds. Returns fresh configuration and velocity gradients
+            ordered by state row then direction. For a single scalar objective
+            or physical parameters, record() also supports custom tape composition.
+        """
+        rows = self._direction_rows(directions)
+        planar = self.owner._planar_recording
+        device = self.owner.device
+        dense = (
+            self
+            if directions == 1 or planar is not None
+            else WarpEvaluator(
+                self.owner.model, device=device, batch_size=rows
+            ).prepare_dynamics_terms()
+        )
+
+        def vjp(q, v, *, inertia=None, bias=None, gravity=None):
+            """Apply output cotangents to the dynamics at the supplied states."""
+            _require_forward_mode()
+            _check_array(q, self._q, device)
+            _check_array(v, self._v, device)
+            if inertia is None and bias is None and gravity is None:
+                raise ValueError("Supply at least one output seed")
+            inputs = []
+            for x in (q, v):
+                buf = wp.empty(
+                    (rows, x.shape[1]),
+                    dtype=wp.float64,
+                    device=device,
+                    requires_grad=True,
+                )
+                wp.launch(repeat_state, buf.shape, [x, buf], device=device)
+                inputs.append(buf)
+            with wp.Tape() as tape:
+                if planar is not None:
+                    values, _ = planar.record(
+                        *inputs, include_inertia=inertia is not None
+                    )
+                    terms = DynamicsTerms(*values)
+                else:
+                    terms = dense.record(*inputs)
+            grads = {}
+            for output, seed in (
+                (terms.bias, bias),
+                (terms.gravity, gravity),
+                (terms.inertia, inertia),
+            ):
+                if seed is not None:
+                    _check_array(seed, output.shape, device)
+                    grads[output] = seed
+            tape.backward(grads=grads)
+            return inputs[0].grad, inputs[1].grad
+
+        return vjp
+
+    def jvp(
+        self,
+        q: _Rows,
+        v: _Rows,
+        dq: _Rows,
+        dv: _Rows,
+        *,
+        parameters: RodJetParameters
+        | PreparedGVSParameters
+        | Sequence[RodJetParameters | PreparedGVSParameters | None]
+        | None = None,
+    ) -> (
+        tuple[DynamicsTerms, DynamicsTerms]
+        | tuple[list[DynamicsTerms], list[DynamicsTerms]]
+    ):
+        """Evaluate dynamics and their directional derivatives with jets.
+
+        Args:
+            q: Dense FP64 configurations or a list of one-row arrays.
+            v: Generalized velocities with the same batch layout.
+            dq: Direction in configuration coordinates, including quaternion entries.
+            dv: Direction in generalized velocities.
+            parameters: RodJetParameters for spatial PCS or GVS, or GVS operands
+                from prepare() or prepare_jvp(),
+                one entry per rod for a group.
+
+        Returns:
+            Pair of fresh DynamicsTerms (values, directions), or two ordered
+            lists for heterogeneous models. No gradient storage is needed.
+
+        Raises:
+            ValueError: If input layouts are incompatible with the model.
+            NotImplementedError: For physical parameter seeds on PlanarPCS.
+            RuntimeError: If a Warp tape is active.
+        """
+        _require_forward_mode()
+        if self.owner._rods:
+            params = [None] * len(self._children) if parameters is None else parameters
+            results = [
+                child.jvp(qi, vi, dqi, dvi, parameters=p)
+                for child, qi, vi, dqi, dvi, p in zip(
+                    self._children, q, v, dq, dv, params, strict=True
+                )
+            ]
+            return [r[0] for r in results], [r[1] for r in results]
+        return self.prepare_jvp()(q, v, dq, dv, parameters=parameters)
+
     def launch(
         self,
         q: _Rows,
@@ -530,7 +648,11 @@ class DynamicsEvaluator:
         if owner._rods:
             q = tuple(q)
         if owner._planar_recording is not None:
-            results = owner._planar_recording.record(*self._record_state(q, v))
+            _check_array(q, self._q, owner.device)
+            _check_array(v, self._v, owner.device)
+            results = owner._planar_recording.record(
+                q, v, retain_kinematics=retain_kinematics
+            )
             q_rows = ()
         else:
             results, q_rows = self._record_spatial(q, v, params, retain_kinematics)
@@ -555,7 +677,7 @@ class DynamicsEvaluator:
                 for i, r in enumerate(results)
             ]
         terms, _ = results
-        return self._record_terms(terms, history)
+        return DynamicsTerms(*terms, history)
 
     def _record_spatial(self, q, v, params, retain_kinematics):
         """Bind the shared spatial recording schedule for dense or grouped rods.
@@ -654,6 +776,65 @@ class KinematicsEvaluator:
             self._launch = owner._launches.kinematics(
                 model, n, device, count, operation
             )
+
+    def jvp(
+        self,
+        q: _Rows,
+        dq: _Rows,
+        *,
+        parameters: RodJetParameters
+        | PreparedGVSParameters
+        | Sequence[RodJetParameters | PreparedGVSParameters | None]
+        | None = None,
+    ) -> tuple[Kinematics, Kinematics] | tuple[list[Kinematics], list[Kinematics]]:
+        """Return sampled poses and geometric Jacobians and their variations.
+
+        Args:
+            q: FP64 configurations or an ordered list of one-row arrays.
+            dq: Directions in configuration coordinates, with the same layout.
+            parameters: RodJetParameters for spatial PCS or GVS, or GVS operands
+                from prepare() or prepare_jvp(),
+                one entry per rod for a group.
+
+        Returns:
+            Pair of Kinematics or pair of lists in model order. Requires
+            fixed material points and the 'both' output mode.
+
+        Raises:
+            ValueError: If input layouts are incompatible with the model.
+            NotImplementedError: If the sample configuration is unsupported.
+            RuntimeError: If a Warp tape is active.
+        """
+        _require_forward_mode()
+        if self.owner._rods:
+            params = [None] * len(self._children) if parameters is None else parameters
+            results = [
+                c.jvp(x, dx, parameters=p)
+                for c, x, dx, p in zip(self._children, q, dq, params, strict=True)
+            ]
+            return [r[0] for r in results], [r[1] for r in results]
+        if self._points is None or self._operation != "both":
+            raise NotImplementedError(
+                "Jet samples require poses and Jacobians at fixed points"
+            )
+        for x in (q, dq):
+            _check_array(x, self._q, self.owner.device)
+        outputs, tangents = self.allocate_outputs(), self.allocate_outputs()
+        if self.owner.model.is_planar:
+            planar_jets.launch_samples(
+                self.owner._planar_recording,
+                self._planar_locations,
+                q,
+                dq,
+                outputs,
+                tangents,
+                parameters,
+            )
+        else:
+            launch_kinematics_jvp(
+                self._sampler.evaluators[0], q, dq, outputs, tangents, parameters
+            )
+        return outputs, tangents
 
     def allocate_outputs(self) -> Kinematics | list[Kinematics]:
         """Allocate only the requested public sample arrays.

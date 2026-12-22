@@ -92,6 +92,114 @@ def test_forward(request, factory, constant_segments, floating, native_warp_devi
                 )
 
 
+@pytest.mark.parametrize("floating", [False, True])
+@pytest.mark.parametrize("family", ["planar", "pcs", "gvs", "sigmoid"])
+def test_rod_jvp(
+    make_planar_pcs_model,
+    make_pcs_model,
+    make_gvs_model,
+    family,
+    floating,
+    native_warp_device,
+):
+    """Compare directional dynamics and material samples with centered differences.
+
+    Args:
+        make_planar_pcs_model: Planar PCS factory.
+        make_pcs_model: Spatial PCS factory.
+        make_gvs_model: Spatial GVS factory.
+        family: PlanarPCS, PCS, linear GVS or GVS with a nonlinear strain field.
+        floating: Include the base and its rotation direction.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Checks the values and derivatives for both rows of a batch.
+    """
+    if family in ("pcs", "planar"):
+        model = (make_planar_pcs_model if family == "planar" else make_pcs_model)("jax")
+        if floating:
+            model = type(model)(model.params, floating_base=True)
+    else:
+        model = make_gvs_model(
+            "jax",
+            floating_base=floating,
+            strain="sigmoid" if family == "sigmoid" else "linear",
+        )
+    rng = np.random.default_rng(31)
+    q = rng.uniform(-0.2, 0.2, (2, model.num_coordinates))
+    if floating and not model.is_planar:
+        q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
+    v = rng.normal(size=(2, model.num_velocities))
+    dq, dv = rng.normal(size=q.shape), rng.normal(size=v.shape)
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=2
+    ).prepare_dynamics_terms()
+
+    def array(x):
+        """Copy a host array to the evaluator device.
+
+        Args:
+            x: State or direction as a NumPy array.
+
+        Returns:
+            Contiguous FP64 Warp array.
+        """
+        return wp.array(x, dtype=wp.float64, device=native_warp_device)
+
+    values, dots = dyn.jvp(*map(array, (q, v, dq, dv)))
+
+    def run(t):
+        """Evaluate ordinary dynamics at a perturbed state.
+
+        Args:
+            t: Scale applied to both input directions.
+
+        Returns:
+            Dynamics terms at the perturbed state.
+        """
+        out = dyn.allocate_outputs()
+        dyn.launch(array(q + t * dq), array(v + t * dv), out)
+        return out
+
+    eps = 1e-5
+    ref, lo, hi = run(0), run(-eps), run(eps)
+    for name in ("inertia", "bias", "gravity"):
+        assert_allclose(
+            getattr(values, name).numpy(),
+            getattr(ref, name).numpy(),
+            rtol=2e-9,
+            atol=2e-11,
+        )
+        expected = (getattr(hi, name).numpy() - getattr(lo, name).numpy()) / (2 * eps)
+        assert_allclose(getattr(dots, name).numpy(), expected, rtol=1e-6, atol=2e-8)
+    kin = dyn.owner.prepare_kinematics(material_points=[0.0, 0.037, 0.091])
+    poses, tangents = kin.jvp(array(q), array(dq))
+
+    def samples(t):
+        """Evaluate ordinary samples at a perturbed configuration.
+
+        Args:
+            t: Scale applied to the configuration direction.
+
+        Returns:
+            World transforms and geometric Jacobians.
+        """
+        out = kin.allocate_outputs()
+        kin.launch(array(q + t * dq), out)
+        return out
+
+    for value, dot, expected, left, right in zip(
+        poses, tangents, samples(0), samples(-eps), samples(eps), strict=True
+    ):
+        assert_allclose(value.numpy(), expected.numpy(), atol=2e-10)
+        assert_allclose(
+            dot.numpy(),
+            (right.numpy() - left.numpy()) / (2 * eps),
+            rtol=1e-6,
+            atol=2e-8,
+        )
+
+
 def test_launch_contract(make_planar_pcs_model):
     """Reject unsupported gradient requests and incompatible arrays.
 
@@ -652,7 +760,7 @@ def test_retained_samples(request, factory, floating, native_warp_device):
         result = both.record_from(state)
         only = pose.record_from(state)
     assert only.inertial_jacobians is None
-    if model.is_planar and not floating:
+    if model.is_planar:
         assert "_recorders" not in vars(evaluator)
         assert "_sampler" not in vars(pose)
     else:
@@ -673,23 +781,29 @@ def test_retained_samples(request, factory, floating, native_warp_device):
     assert_allclose(actual, q.grad.numpy(), atol=2e-9, rtol=2e-8)
 
 
-def test_planar_recursion(make_planar_pcs_model, native_warp_device):
+@pytest.mark.parametrize("floating", [False, True])
+def test_planar_recursion(make_planar_pcs_model, native_warp_device, floating):
     """Compare native planar recursion with the spatial path for grouped rods.
 
     Args:
-        make_planar_pcs_model: Factory for a fixed planar rod.
+        make_planar_pcs_model: Factory for a planar rod.
+        floating: Include a floating planar base.
         native_warp_device: Warp CPU or CUDA device.
 
     Returns:
         None. Checks values and both state gradients for asymmetric seeds.
     """
     model = make_planar_pcs_model("jax")
+    if floating:
+        model = type(model)(model.params, floating_base=True)
     device = native_warp_device
     points = [float(model.length), 0.0, float(model.L[0]), 0.073]
     rng = np.random.default_rng(218)
     states = [
         rng.normal(size=(1, n)) for n in (model.num_coordinates, model.num_velocities)
     ]
+    if floating:
+        states[0] *= 0.2  # Keep both angle representations on the same branch.
     seeds = None
     expected = None
     for grouped in (False, True):
@@ -725,3 +839,182 @@ def test_planar_recursion(make_planar_pcs_model, native_warp_device):
                 assert_allclose(native, spatial, atol=2e-9, rtol=2e-8)
         else:
             expected = values
+
+
+@pytest.mark.parametrize("family", ["planar", "planar_floating", "pcs", "gvs"])
+def test_prepared_jvp_and_vjp(
+    make_planar_pcs_model, make_pcs_model, make_gvs_model, family, native_warp_device
+):
+    """Check direction ordering, refreshed inputs, optional inertia and tape isolation."""
+    if family.startswith("planar"):
+        model = make_planar_pcs_model("jax")
+        if family == "planar_floating":
+            model = type(model)(model.params, floating_base=True)
+    elif family == "pcs":
+        model = make_pcs_model("jax")
+    else:
+        model = make_gvs_model("jax", floating_base=True, strain="sigmoid")
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=2
+    ).prepare_dynamics_terms()
+    rng = np.random.default_rng(15)
+    nq, n = model.num_coordinates, model.num_velocities
+
+    def random(*shape):
+        return wp.array(
+            rng.normal(size=shape) * 0.2, dtype=wp.float64, device=native_warp_device
+        )
+
+    jvp = dyn.prepare_jvp(directions=3)
+    forces = dyn.prepare_jvp(directions=3, include_inertia=False)
+    vjp = dyn.prepare_vjp(directions=3)
+    dq, dv = random(6, nq), random(6, n)
+    address = None
+    for _ in range(2):
+        q, v = random(2, nq), random(2, n)
+        _, dots = jvp(q, v, dq, dv)
+        if address is not None:
+            assert address == dots.bias.ptr
+        address = dots.bias.ptr
+        values, subset = forces(q, v, dq, dv)
+        assert values.inertia is None and subset.inertia is None
+        for name in ("bias", "gravity"):
+            assert_allclose(
+                getattr(subset, name).numpy(), getattr(dots, name).numpy(), atol=1e-12
+            )
+        seeds = {
+            "inertia": random(6, n, n),
+            "bias": random(6, n),
+            "gravity": random(6, n),
+        }
+        gq, gv = vjp(q, v, **seeds)
+        product = sum(
+            (getattr(dots, name).numpy() * seed.numpy()).reshape(6, -1).sum(axis=1)
+            for name, seed in seeds.items()
+        )
+        transpose = (gq.numpy() * dq.numpy()).sum(axis=1) + (
+            gv.numpy() * dv.numpy()
+        ).sum(axis=1)
+        assert_allclose(product, transpose, rtol=2e-8, atol=2e-10)
+        # Force seeds skip the planar mass matrix and Jacobian history.
+        # Alternate full and reduced recordings on the same prepared plan.
+        for name in ("bias", "gravity"):
+            fq, fv = vjp(q, v, **{name: seeds[name]})
+            lhs = (getattr(dots, name).numpy() * seeds[name].numpy()).sum(axis=1)
+            rhs = (fq.numpy() * dq.numpy()).sum(axis=1) + (fv.numpy() * dv.numpy()).sum(
+                axis=1
+            )
+            assert_allclose(lhs, rhs, rtol=2e-8, atol=2e-10)
+        assert_allclose(
+            (gq.numpy() * dq.numpy()).sum(axis=1)
+            + (gv.numpy() * dv.numpy()).sum(axis=1),
+            transpose,
+            atol=0,
+            rtol=0,
+        )
+        for i in range(3):
+            _, ref = dyn.jvp(q, v, dq[i::3].contiguous(), dv[i::3].contiguous())
+            for name in seeds:
+                assert_allclose(
+                    getattr(dots, name).numpy()[i::3],
+                    getattr(ref, name).numpy(),
+                    atol=2e-11,
+                )
+    with pytest.raises(ValueError, match="positive"):
+        dyn.prepare_jvp(directions=0)
+    with pytest.raises(ValueError, match="FP64"):
+        jvp(q, v, q, v)
+    with pytest.raises(ValueError, match="output seed"):
+        vjp(q, v)
+    with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
+        jvp(q, v, dq, dv)
+
+
+def test_pcs_physical_jvp(make_pcs_model, native_warp_device):
+    """Changing a PCS operand updates a prepared plan and preserves its authored defaults."""
+    from soromox.execution.warp import RodJetParameters
+    from soromox.execution.warp.rod.jets import seeded
+
+    model = make_pcs_model("jax")
+    dyn = WarpEvaluator(model, device=native_warp_device).prepare_dynamics_terms()
+    masses = dyn.owner._recorders[0].arrays["weighted_masses"]
+    q = wp.zeros(
+        (1, model.num_coordinates), dtype=wp.float64, device=native_warp_device
+    )
+    v = wp.zeros((1, model.num_velocities), dtype=wp.float64, device=native_warp_device)
+    jvp = dyn.prepare_jvp()
+    values, dots = jvp(
+        q, v, q, v, parameters=RodJetParameters(weighted_masses=seeded(masses, masses))
+    )
+    ref = values.inertia.numpy().copy()
+    assert np.linalg.norm(ref) > 0
+    assert_allclose(dots.inertia.numpy(), ref)
+    mutable = wp.clone(masses)
+    parameters = RodJetParameters(weighted_masses=mutable)
+    for scale in (1.0, 2.0):
+        mutable.assign(masses.numpy() * scale)
+        values, dots = jvp(q, v, q, v, parameters=parameters)
+        assert_allclose(values.inertia.numpy(), scale * ref)
+        assert_allclose(dots.inertia.numpy(), 0)
+    values, _ = jvp(q, v, q, v)
+    assert_allclose(values.inertia.numpy(), ref)
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_planar_jvp_full_inertia_and_samples(
+    make_planar_pcs_model, native_warp_device, floating
+):
+    """Check a straight rod and a full turn with a passive tip and coupled inertia."""
+    original = make_planar_pcs_model("jax")
+    structure = PlanarPCSStructure(
+        strain_components=(("kappa_z", "sigma_x", "sigma_y"), ()),
+        scale_rotational_basis_by_length=True,
+    )
+    model = type(original)(original.params, structure=structure, floating_base=floating)
+    tip = jnp.eye(3).at[0, 2].set(0.1).at[2, 0].set(0.1)
+    model = model.update_link_params(tip_inertia=0.001 * jnp.tile(tip, (2, 1, 1)))
+    ev = WarpEvaluator(model, device=native_warp_device, batch_size=2)
+    dyn = ev.prepare_dynamics_terms()
+    kin = ev.prepare_kinematics(
+        material_points=[0.0, float(model.L[0]), float(model.length), 0.037]
+    )
+    shape = (2, model.num_coordinates)
+    rng = np.random.default_rng(218)
+    values = rng.uniform(-0.1, 0.1, shape)
+    values[:, -3] = [0.0, 2 * np.pi + 0.2]
+    q, v, dq, dv = [
+        wp.array(x, dtype=wp.float64, device=native_warp_device, requires_grad=True)
+        for x in (values, *rng.normal(size=(3, *shape)))
+    ]
+    terms, dterms = dyn.jvp(q, v, dq, dv)
+    samples, dsamples = kin.jvp(q, dq)
+    reference = kin.allocate_outputs()
+    kin.launch(q, reference)
+    with wp.Tape() as tape:
+        rec = dyn.record(q, v, retain_kinematics=True)
+        points = kin.record_from(rec)
+    outputs = (rec.inertia, rec.bias, rec.gravity, *points)
+    for actual, expected in zip(
+        (terms.inertia, terms.bias, terms.gravity, *samples), outputs, strict=True
+    ):
+        assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-9, atol=2e-11)
+    for actual, expected in zip(samples, reference, strict=True):
+        assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-9, atol=2e-11)
+    weights = {
+        x: wp.array(
+            rng.normal(size=x.shape), dtype=wp.float64, device=native_warp_device
+        )
+        for x in outputs
+    }
+    tape.backward(grads=weights)
+    forward = sum(
+        np.vdot(a.numpy(), b.numpy())
+        for a, b in zip(
+            (dterms.inertia, dterms.bias, dterms.gravity, *dsamples),
+            weights.values(),
+            strict=True,
+        )
+    )
+    reverse = np.vdot(q.grad.numpy(), dq.numpy()) + np.vdot(v.grad.numpy(), dv.numpy())
+    assert_allclose(forward, reverse, rtol=2e-8, atol=2e-10)
+    assert "_recorders" not in vars(ev)

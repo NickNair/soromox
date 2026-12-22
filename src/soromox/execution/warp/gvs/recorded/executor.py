@@ -5,21 +5,23 @@ import math
 import numpy as np
 import warp as wp
 
+from soromox.execution.warp.common.buffers import _check_array, _require_forward_mode
 from soromox.execution.warp.common.recorded import (
     RecordedLayout,
     RecordedSchedule,
     recorded_placeholder,
 )
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
+from soromox.execution.warp.rod.jets import physical_operand, seeded
 
 from .actuation import _KERNELS as _ACTUATION_KERNELS
-from .actuation import _RecordedThreadlikeData
+from .actuation import _RecordedThreadlikeData, _threadlike_jvp
 
 
 class DifferentiableGVSThreadlike:
     """Native Warp derivatives for built-in linear threadlike routing and direct effort.
 
-    Construct from ``GVSThreadlikeOperands`` outside a Tape. Each evaluation
+    Construct from ``GVSThreadlikeOperands`` outside a Tape. A recorded evaluation
     retains its strain and quadrature contributions until the Tape is reset.
     """
 
@@ -115,21 +117,75 @@ class DifferentiableGVSThreadlike:
         """
         return self._batch.evaluate([q], [u], parameters=[parameters])[0]
 
-    def _frame(self, q, u, physical, arena):
-        """Build prototype actuation bindings for a cached heterogeneous layout.
+    def jvp(
+        self, q: wp.array, u: wp.array, dq: wp.array, du: wp.array, *, parameters=None
+    ) -> tuple[wp.array, wp.array]:
+        """Evaluate threadlike generalized force and one directional derivative.
 
         Args:
-            q (wp.array): Placeholder one-row configuration.
-            u (wp.array): Placeholder one-row actuation commands.
-            physical (tuple[wp.array, ...]): Placeholder basis, physical points and integration weights.
-            arena (RecordedArena): Prototype storage for strain, contributions and force.
+            q (wp.array): FP64 configuration row including the optional base.
+            u (wp.array): FP64 command row in model actuator order.
+            dq (wp.array): Configuration direction matching q.
+            du (wp.array): Command direction matching u.
+            parameters (PreparedGVSParameters | None): Physical operands from
+                prepare() or prepare_jvp(). Defaults to the authored model.
 
         Returns:
-            result (_RecordedThreadlikeData): Prototype descriptor; no numerical stage runs.
+            result (tuple[wp.array, wp.array]): Fresh force and derivative rows
+                of shape (1, num_internal_dofs), excluding the base.
+
+        Raises:
+            ValueError: If a buffer has an incompatible layout or device.
+            RuntimeError: If a Warp tape is active.
+        """
+        _require_forward_mode()
+        shape = self.shapes["force"]
+        for values in (q, dq):
+            _check_array(values, (1, self.offset + shape[1]), self.device)
+        for values in (u, du):
+            _check_array(values, (1, self.coordinate_scales.shape[0]), self.device)
+        internal_q = seeded(q, dq)
+        if self.offset:
+            internal_q = internal_q[:, self.offset :]
+        force = wp.empty(shape, dtype=wp.float64, device=self.device)
+        d_force = wp.empty_like(force)
+        wp.launch(
+            _threadlike_jvp,
+            dim=shape[1],
+            inputs=[
+                self._routing_frame(),
+                internal_q,
+                seeded(u, du),
+                seeded(
+                    physical_operand(
+                        parameters, "segment_lengths", self.segment_lengths
+                    )
+                ),
+                seeded(physical_operand(parameters, "link_basis", self.link_basis)),
+                seeded(
+                    physical_operand(
+                        parameters, "physical_points", self.physical_points
+                    )
+                ),
+                seeded(
+                    physical_operand(
+                        parameters, "integration_weights", self.integration_weights
+                    )
+                ),
+            ],
+            outputs=[force, d_force],
+            device=self.device,
+        )
+        return force, d_force
+
+    def _routing_frame(self):
+        """Bind the geometry shared by recorded and directional evaluations.
+
+        Returns:
+            result (_RecordedThreadlikeData): Routing constants and coordinate maps.
         """
         data = _RecordedThreadlikeData()
-        data.q, data.u, data.offset = q, u, self.offset
-        data.basis, data.physical, data.weights, data.lengths = physical
+        data.offset = self.offset
         data.field, data.points = self.field, self.normalized_points
         data.local_mapping, data.global_mapping = (
             self.link_local_to_global,
@@ -146,6 +202,23 @@ class DifferentiableGVSThreadlike:
             self.coordinate_scales,
             self.eps,
         )
+        return data
+
+    def _frame(self, q, u, physical, arena):
+        """Build prototype actuation bindings for a cached heterogeneous layout.
+
+        Args:
+            q (wp.array): Placeholder one-row configuration.
+            u (wp.array): Placeholder one-row actuation commands.
+            physical (tuple[wp.array, ...]): Placeholder basis, physical points and integration weights.
+            arena (RecordedArena): Prototype storage for strain, contributions and force.
+
+        Returns:
+            result (_RecordedThreadlikeData): Prototype descriptor; no numerical stage runs.
+        """
+        data = self._routing_frame()
+        data.q, data.u = q, u
+        data.basis, data.physical, data.weights, data.lengths = physical
         for name, shape in self.shapes.items():
             setattr(data, name, arena.empty(shape))
         return data
