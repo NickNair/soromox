@@ -1,4 +1,4 @@
-"""Analytical SE(3) local motion inside the spatial Jet dynamics."""
+"""Analytical SE(2) and SE(3) local motion inside the rod Jet dynamics."""
 
 from __future__ import annotations
 
@@ -13,24 +13,30 @@ from numpy.testing import assert_allclose
 
 from soromox.autodiff import custom_jvp_mode
 from soromox.execution.warp import WarpEvaluator
-from soromox.systems import GVS, PCS
+from soromox.systems import GVS, PCS, PlanarPCS
 
 from ..conftest import ModelFactory
 
 
 def _model(
-    variant: str, make_pcs_model: ModelFactory, make_gvs_model: ModelFactory
-) -> PCS | GVS:
-    """Build one spatial rod case.
+    variant: str,
+    make_planar_pcs_model: ModelFactory,
+    make_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+) -> PlanarPCS | PCS | GVS:
+    """Build one rod case.
 
     Args:
-        variant: Spatial PCS, or the strain field and base of a GVS rod.
+        variant: Planar or spatial PCS, or the strain field and base of a GVS rod.
+        make_planar_pcs_model: Planar PCS model factory.
         make_pcs_model: Spatial PCS model factory.
         make_gvs_model: General-joint GVS model factory.
 
     Returns:
         Model evaluated with JAX for the reference.
     """
+    if variant == "planar":
+        return make_planar_pcs_model("jax")
     if variant == "pcs":
         return make_pcs_model("jax")
     return make_gvs_model(
@@ -42,12 +48,12 @@ def _model(
 
 
 def _states(
-    model: PCS | GVS, variant: str, directions: int
+    model: PlanarPCS | PCS | GVS, variant: str, directions: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Draw states at zero rotation, small angles and a generic pose.
 
     Args:
-        model: Spatial PCS or GVS model.
+        model: Planar PCS, spatial PCS or GVS model.
         variant: Model case, used to keep a sigmoid field observable.
         directions: Directions per state.
 
@@ -75,7 +81,7 @@ def _states(
 
 
 def _effort_jvp(
-    model: PCS | GVS,
+    model: PlanarPCS | PCS | GVS,
     device: wp.context.Device,
     analytical: bool,
     q: np.ndarray,
@@ -88,7 +94,7 @@ def _effort_jvp(
     """Evaluate the inertial effort and its directions with Warp Jets.
 
     Args:
-        model: Spatial PCS or GVS model.
+        model: Planar PCS, spatial PCS or GVS model.
         device: Warp device.
         analytical: Use the analytical local motion rule.
         q: Configurations, one row per state.
@@ -114,9 +120,10 @@ def _effort_jvp(
     return effort.numpy(), d_effort.numpy()
 
 
-@pytest.mark.parametrize("variant", ["pcs", "linear", "sigmoid", "floating"])
+@pytest.mark.parametrize("variant", ["planar", "pcs", "linear", "sigmoid", "floating"])
 def test_analytical_local_motion_matches_jets_and_jax(
     variant: str,
+    make_planar_pcs_model: ModelFactory,
     make_pcs_model: ModelFactory,
     make_gvs_model: ModelFactory,
     native_warp_device: wp.context.Device,
@@ -124,7 +131,8 @@ def test_analytical_local_motion_matches_jets_and_jax(
     """The analytical rule composes with the Jet strain and force stages.
 
     Args:
-        variant: Spatial PCS, or the strain field and base of a GVS rod.
+        variant: Planar or spatial PCS, or the strain field and base of a GVS rod.
+        make_planar_pcs_model: Planar PCS model factory.
         make_pcs_model: Spatial PCS model factory.
         make_gvs_model: General-joint GVS model factory.
         native_warp_device: Warp device selected by the CPU or CUDA fixture.
@@ -134,7 +142,7 @@ def test_analytical_local_motion_matches_jets_and_jax(
         including a configuration direction that enters before the local
         motion and leaves through the force projection.
     """
-    model = _model(variant, make_pcs_model, make_gvs_model)
+    model = _model(variant, make_planar_pcs_model, make_pcs_model, make_gvs_model)
     directions = 3
     q, v, a, dq, dv, da = _states(model, variant, directions)
     effort, d_effort = _effort_jvp(model, native_warp_device, True, q, v, a, dq, dv, da)

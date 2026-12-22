@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -625,14 +625,17 @@ class DynamicsEvaluator:
                 )
                 for _ in range(2)
             )
+        state_data = None
         if self.owner.model.is_planar:
             recorder, kernels = self.owner._planar_recording, planar_jets
-            model_data = kernels.model_data
+            state_data = partial(
+                kernels.state_data, analytical_motion=self._analytical_motion
+            )
         else:
             recorder, kernels = self.owner._recorders[0], spatial_jets
-            model_data = partial(
-                kernels.model_data, analytical_motion=self._analytical_motion
-            )
+        model_data = partial(
+            kernels.model_data, analytical_motion=self._analytical_motion
+        )
         return DynamicsJVP(
             recorder,
             self._q,
@@ -640,7 +643,7 @@ class DynamicsEvaluator:
             results,
             action_only=action_only,
             model_data=model_data,
-            state_data=planar_jets.state_data if self.owner.model.is_planar else None,
+            state_data=state_data,
             schedule=kernels.schedule,
             action=action,
             primal=primal,
