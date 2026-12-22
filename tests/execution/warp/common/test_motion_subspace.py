@@ -13,7 +13,10 @@ jax.config.update("jax_enable_x64", True)
 
 from soromox.execution.warp.common.motion_subspace import se2, se3
 from soromox.execution.warp.common.se3 import Vec6d, _ad_action
-from soromox.execution.warp.rod.cell import magnus_basis_dot, magnus_jacobian_action
+from soromox.execution.warp.rod.cell import (
+    magnus_hessian_action,
+    magnus_jacobian_action,
+)
 from soromox.systems._inertia_derivatives import local_operators
 from soromox.utils.lie_algebra import se3 as lie_se3
 from tests.lie_algebra.references import motion_derivative_cases
@@ -165,15 +168,15 @@ def _local_motion_kernel(
     omega_dot = magnus_jacobian_action(xi1, xi2, rate1, rate2, alpha, coefficient)
     omega_ddot = magnus_jacobian_action(
         xi1, xi2, acceleration1, acceleration2, alpha, coefficient
-    ) + magnus_basis_dot(rate1, rate2, rate1, rate2, coefficient)
+    ) + magnus_hessian_action(rate1, rate2, rate1, rate2, coefficient)
     omega_direction = magnus_jacobian_action(xi1, xi2, dq1, dq2, alpha, coefficient)
     omega_dot_direction = magnus_jacobian_action(
         xi1, xi2, dv1, dv2, alpha, coefficient
-    ) + magnus_basis_dot(rate1, rate2, dq1, dq2, coefficient)
+    ) + magnus_hessian_action(rate1, rate2, dq1, dq2, coefficient)
     omega_ddot_direction = (
         magnus_jacobian_action(xi1, xi2, da1, da2, alpha, coefficient)
-        + magnus_basis_dot(acceleration1, acceleration2, dq1, dq2, coefficient)
-        + wp.float64(2.0) * magnus_basis_dot(rate1, rate2, dv1, dv2, coefficient)
+        + magnus_hessian_action(acceleration1, acceleration2, dq1, dq2, coefficient)
+        + wp.float64(2.0) * magnus_hessian_action(rate1, rate2, dv1, dv2, coefficient)
     )
     pose, velocity, acceleration = se3.local_motion_directional_derivatives(
         omega,

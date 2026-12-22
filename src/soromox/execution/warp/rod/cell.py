@@ -179,24 +179,30 @@ def magnus_jacobian_action(
 
 
 @wp.func
-def magnus_basis_dot(
+def magnus_hessian_action(
     rate1: Vec6d,
     rate2: Vec6d,
     direction1: Vec6d,
     direction2: Vec6d,
     commutator_coefficient: wp.float64,
 ) -> Vec6d:
-    """Contract the Magnus basis derivative with a rate and a direction.
+    """Apply the second derivative of the Magnus map to two pairs of strain directions.
+
+    Pairs with ``magnus_jacobian_action`` and is symmetric in the two pairs. For
+    strain samples affine in the coordinates, such as ``B1 @ rate`` and
+    ``B1 @ dq``, the result is the complete ``D(basis)[rate] @ dq``. For
+    nonlinear samples, the caller must also add ``magnus_jacobian_action``
+    applied to the second variations of the samples.
 
     Args:
-        rate1: Strain rate at the first Magnus node, ``B1 @ rate``.
-        rate2: Strain rate at the second Magnus node, ``B2 @ rate``.
-        direction1: Strain direction at the first node, ``B1 @ dq``.
-        direction2: Strain direction at the second node, ``B2 @ dq``.
+        rate1: First strain direction at the first Magnus node.
+        rate2: First strain direction at the second Magnus node.
+        direction1: Second strain direction at the first Magnus node.
+        direction2: Second strain direction at the second Magnus node.
         commutator_coefficient: Magnus commutator coefficient.
 
     Returns:
-        ``D(basis)[rate] @ dq``.
+        Second-order cell-twist direction.
     """
     return commutator_coefficient * (
         _ad_action(rate1, direction2) - _ad_action(rate2, direction1)
