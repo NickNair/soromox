@@ -31,7 +31,9 @@ Describe the delta from the last release, not intermediate development changes.
 ## [0.8.2] - 2026-12-22
 
 SoRoMoX now supports both forward and reverse mode in Warp for PlanarPCS,
-PCS and GVS. You can differentiate dynamics in several directions at once.
+PCS and GVS. You can differentiate dynamics with respect to the state or
+physical design in several directions at once. If you use the GVS design
+classes, see **Breaking changes** for the new imports.
 **Warp users need `warp-lang>=1.20.0`** (previously 1.16.0).
 See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compare/v0.8.1...v0.8.2).
 
@@ -40,9 +42,20 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
 - Use [`WarpEvaluator`](https://phi-lab-research.github.io/soromox/api/execution/warp/#differentiate-an-evaluation)
   to compute a Jacobian–vector product (`jvp`) for the mass matrix, bias and
   gravity, or for poses and inertial Jacobians at fixed material points.
-  PlanarPCS, PCS and GVS support fixed and floating bases. PCS and GVS also
-  accept directions in physical parameters through `RodJetParameters`
+  PlanarPCS, PCS and GVS support fixed and floating bases
   ([#313](https://github.com/phi-lab-research/soromox/pull/313)).
+- Use [`RodDesignParameters`](https://phi-lab-research.github.io/soromox/api/execution/warp/#vary-geometry-and-material)
+  to vary geometry, density and material properties in PlanarPCS, PCS and GVS.
+  Pass `design.prepare_jvp(...)` to follow a design change or call
+  `design.prepare()` inside a Warp tape to compute design gradients.
+  `WarpEvaluator.prepare_material_response()` evaluates elastic energy,
+  force and damping and supports both derivative modes
+  ([#322](https://github.com/phi-lab-research/soromox/pull/322)).
+- [`WarpEvaluator.from_models`](https://phi-lab-research.github.io/soromox/api/execution/warp/#batch-worlds-and-directions)
+  can now mix PlanarPCS, PCS and GVS in one batch. Use
+  `RodDesignParametersBatch` to supply a design and several directions per
+  robot. When robots share a design, reverse mode sums their gradients
+  ([#322](https://github.com/phi-lab-research/soromox/pull/322)).
 - Use [`prepare_acceleration_jvp`](https://phi-lab-research.github.io/soromox/api/execution/warp/#differentiate-products-and-solves)
   to differentiate forward dynamics. All directions for a state share one
   mass matrix factorization. Warp computes the effect of inertia changes
@@ -79,6 +92,15 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
   subclasses ([#310](https://github.com/phi-lab-research/soromox/pull/310)).
 - Importing SoRoMoX defers JAX backend initialization until first use
   ([#304](https://github.com/phi-lab-research/soromox/pull/304)).
+
+### Breaking changes
+
+- For [Warp design parameters](https://github.com/phi-lab-research/soromox/pull/322),
+  update imports from `soromox.execution.warp.gvs` or
+  `soromox.execution.warp.gvs.parameters` to `soromox.execution.warp`.
+  Replace `GVSDesignParameters` with `RodDesignParameters`,
+  `GVSDesignParametersBatch` with `RodDesignParametersBatch` and
+  `PreparedGVSParameters` with `PreparedRodParameters`.
 
 ### Fixed
 
