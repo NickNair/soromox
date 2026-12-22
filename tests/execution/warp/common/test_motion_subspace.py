@@ -3,16 +3,15 @@
 
 import os
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 wp = pytest.importorskip("warp")
-jax.config.update("jax_enable_x64", True)
 
 from soromox.execution.warp.common.motion_subspace import se2, se3
 from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+from soromox.execution.warp.common.spatial import _load_spatial_vector3d
 from soromox.execution.warp.rod.cell import (
     magnus_hessian_action,
     magnus_jacobian_action,
@@ -108,28 +107,6 @@ def test_motion_directions(dim: int, kernel: wp.Kernel, vector: type) -> None:
     np.testing.assert_allclose(slope, expected_slope, atol=3e-12, rtol=3e-12)
 
 
-@wp.func
-def _load(inputs: wp.array3d[wp.float64], i: int, row: int) -> Vec6d:
-    """Load one spatial vector from the test inputs.
-
-    Args:
-        inputs: Input array of shape ``(N, rows, 6)``.
-        i: Input set index.
-        row: Row index within the set.
-
-    Returns:
-        The spatial vector ``inputs[i, row]``.
-    """
-    return Vec6d(
-        inputs[i, row, 0],
-        inputs[i, row, 1],
-        inputs[i, row, 2],
-        inputs[i, row, 3],
-        inputs[i, row, 4],
-        inputs[i, row, 5],
-    )
-
-
 @wp.kernel
 def _local_motion_kernel(
     strains: wp.array3d[wp.float64],
@@ -152,18 +129,18 @@ def _local_motion_kernel(
     i = wp.tid()
     alpha = scalars[i, 0]
     coefficient = scalars[i, 1]
-    xi1 = _load(strains, i, 0)
-    xi2 = _load(strains, i, 1)
-    rate1 = _load(strains, i, 2)
-    rate2 = _load(strains, i, 3)
-    acceleration1 = _load(strains, i, 4)
-    acceleration2 = _load(strains, i, 5)
-    dq1 = _load(strains, i, 6)
-    dq2 = _load(strains, i, 7)
-    dv1 = _load(strains, i, 8)
-    dv2 = _load(strains, i, 9)
-    da1 = _load(strains, i, 10)
-    da2 = _load(strains, i, 11)
+    xi1 = _load_spatial_vector3d(strains, i, 0)
+    xi2 = _load_spatial_vector3d(strains, i, 1)
+    rate1 = _load_spatial_vector3d(strains, i, 2)
+    rate2 = _load_spatial_vector3d(strains, i, 3)
+    acceleration1 = _load_spatial_vector3d(strains, i, 4)
+    acceleration2 = _load_spatial_vector3d(strains, i, 5)
+    dq1 = _load_spatial_vector3d(strains, i, 6)
+    dq2 = _load_spatial_vector3d(strains, i, 7)
+    dv1 = _load_spatial_vector3d(strains, i, 8)
+    dv2 = _load_spatial_vector3d(strains, i, 9)
+    da1 = _load_spatial_vector3d(strains, i, 10)
+    da2 = _load_spatial_vector3d(strains, i, 11)
     omega = alpha * (xi1 + xi2) + coefficient * _ad_action(xi1, xi2)
     omega_dot = magnus_jacobian_action(xi1, xi2, rate1, rate2, alpha, coefficient)
     omega_ddot = magnus_jacobian_action(
