@@ -186,13 +186,17 @@ def magnus_hessian_action(
     direction2: Vec6d,
     commutator_coefficient: wp.float64,
 ) -> Vec6d:
-    """Apply the second derivative of the Magnus map to two pairs of strain directions.
+    """Apply the mixed second derivative of the Magnus map in its two strain samples.
 
-    Pairs with ``magnus_jacobian_action`` and is symmetric in the two pairs. For
-    strain samples affine in the coordinates, such as ``B1 @ rate`` and
-    ``B1 @ dq``, the result is the complete ``D(basis)[rate] @ dq``. For
-    nonlinear samples, the caller must also add ``magnus_jacobian_action``
-    applied to the second variations of the samples.
+    Pairs with ``magnus_jacobian_action``. Only the commutator term contributes,
+    so the result is independent of the samples and symmetric in the two
+    direction pairs.
+
+    A caller differentiating the cell basis in the coordinates passes the strain
+    directions along ``rate`` and ``dq``. That gives ``D(basis)[rate] @ dq``
+    only for strain samples affine in the coordinates. For nonlinear samples,
+    the caller must also add ``magnus_jacobian_action`` applied to the second
+    variations of the samples along ``rate`` and ``dq``.
 
     Args:
         rate1: First strain direction at the first Magnus node.
