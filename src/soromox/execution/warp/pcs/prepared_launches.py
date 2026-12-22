@@ -4,6 +4,7 @@ import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
+from ..rod.inertia_derivatives import prepared_inertial_force_and_jvp
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -27,6 +28,7 @@ from .operands import (
     PCSKinematicsShapes,
     PCSPipelineShapes,
     dynamics_operands,
+    recorded_dynamics_operands,
 )
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
@@ -151,6 +153,30 @@ def dynamics(model, batch_size, device):
             chain(*prefix, v, *suffix, *outputs)
 
     return launch
+
+
+def inertial_force_and_jvp(model, batch_size, device):
+    """Prepare the analytical inertial force JVP of a fixed-base spatial PCS.
+
+    Args:
+        model: Spatial PCS model with a fixed base.
+        batch_size: Number of worlds, one direction each.
+        device: Target Warp device.
+
+    Returns:
+        Callable writing the inertial force and its variation into supplied
+        arrays.
+
+    Raises:
+        NotImplementedError: For planar PCS or a floating base.
+    """
+    if model.is_planar or model.floating_base:
+        raise NotImplementedError(
+            "The analytical inertial force JVP supports fixed-base spatial PCS"
+        )
+    return prepared_inertial_force_and_jvp(
+        recorded_dynamics_operands(model, device), batch_size, device
+    )
 
 
 def kinematics(model, batch_size, device, count, operation):

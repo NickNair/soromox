@@ -12,6 +12,9 @@ from soromox.execution.warp.common.floating_kinematics import (
     prepare_floating_kinematics,
 )
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
+from soromox.execution.warp.rod.inertia_derivatives import (
+    prepared_inertial_force_and_jvp,
+)
 
 from ..config import gvs_block_dim
 from . import (
@@ -265,6 +268,34 @@ def dynamics(model, batch_size, device):
             launch_homogeneous_persistent_chain(v, *args, *outputs)
 
     return launch
+
+
+def inertial_force_and_jvp(model, batch_size, device):
+    """Prepare the analytical inertial force JVP of a fixed-base GVS rod.
+
+    Args:
+        model: GVS model with a fixed base and a fixed strain basis.
+        batch_size: Number of worlds, one direction each.
+        device: Target Warp device.
+
+    Returns:
+        Callable writing the inertial force and its variation into supplied
+        arrays.
+
+    Raises:
+        NotImplementedError: For a floating base or a configuration-dependent
+            strain field.
+    """
+    if model.floating_base:
+        raise NotImplementedError(
+            "The analytical inertial force JVP requires a fixed base"
+        )
+    op = dynamics_operands(model, device)
+    if op.strain_parameterization is not None:
+        raise NotImplementedError(
+            "The analytical inertial force JVP requires a fixed strain basis"
+        )
+    return prepared_inertial_force_and_jvp(op, batch_size, device)
 
 
 def kinematics(model, batch_size, device, count, operation):

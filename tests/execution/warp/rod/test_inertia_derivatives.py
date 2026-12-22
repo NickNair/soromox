@@ -1,0 +1,290 @@
+"""Analytical rod inertial force and its JVP against JAX."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import warp as wp
+from numpy.testing import assert_allclose
+
+from soromox.autodiff import custom_jvp_mode
+from soromox.execution.warp.gvs import prepared_launches as gvs_launches
+from soromox.execution.warp.gvs.operands import dynamics_operands
+from soromox.execution.warp.pcs import prepared_launches as pcs_launches
+from soromox.systems import (
+    GVS,
+    PCS,
+    FixedBasisStrainParameterization,
+    GVSSegment,
+    JointSpec,
+)
+from soromox.systems._inertia_derivatives import inertial_force_with_directions
+
+from ..conftest import ModelFactory, _spatial_link
+
+_PCS_STRAINS = ("kappa_x", "kappa_z", "sigma_x", "sigma_z")
+
+
+def _full_inertia(model: GVS) -> GVS:
+    """Give every link an anisotropic full sectional inertia and a tip inertia.
+
+    Args:
+        model: GVS model with diagonal inertias.
+
+    Returns:
+        Model whose weighted inertias use full row-major storage.
+    """
+    sectional = np.asarray(model.inner_mass_matrices).copy()
+    rotational = np.random.default_rng(5).normal(size=sectional[..., :3, :3].shape)
+    sectional[..., :3, :3] += (
+        0.3
+        * np.abs(sectional[..., :3, :3]).max()
+        * np.einsum("...ij,...kj->...ik", rotational, rotational)
+    )
+    tip = np.tile(
+        np.diag([1e-5, 2e-5, 3e-5, 0.01, 0.01, 0.01]), (model.num_segments, 1, 1)
+    )
+    return model.update_link_params(
+        sectional_inertia=jnp.asarray(sectional), tip_inertia=jnp.asarray(tip)
+    )
+
+
+def _constant_strain_gvs() -> GVS:
+    """Build the GVS counterpart of the spatial PCS test model.
+
+    Returns:
+        GVS model with fixed joints and order zero strain on the PCS
+        components, with the links, quadrature, base pose and gravity of
+        ``make_pcs_model``.
+    """
+    return GVS.from_segments(
+        tuple(
+            GVSSegment(
+                link=_spatial_link(length),
+                joint=JointSpec.fixed(),
+                strain_parameterization=FixedBasisStrainParameterization(
+                    family="legendre", strain_components=_PCS_STRAINS, order=0
+                ),
+                num_gauss_points=5,
+            )
+            for length in (0.12, 0.09)
+        ),
+        base_pose=jnp.asarray(
+            [0.0, 2**-0.5, 0.0, 2**-0.5, 0.03, -0.02, 0.01], dtype=jnp.float64
+        ),
+        gravity=jnp.asarray([0.2, -0.1, -9.81], dtype=jnp.float64),
+        scale_rotational_basis_by_length=True,
+        backend="jax",
+    )
+
+
+def _launch(
+    model: PCS | GVS,
+    device: wp.context.Device,
+    q: np.ndarray,
+    v: np.ndarray,
+    a: np.ndarray,
+    dq: np.ndarray,
+    dv: np.ndarray,
+    da: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate the inertial force and one direction per world with Warp.
+
+    Args:
+        model: Fixed-base spatial PCS or GVS model.
+        device: Warp device.
+        q: Configurations, shape ``(E, N)``.
+        v: Velocities, shape ``(E, N)``.
+        a: Accelerations, shape ``(E, N)``.
+        dq: Configuration directions, shape ``(E, N)``.
+        dv: Velocity directions, shape ``(E, N)``.
+        da: Acceleration directions, shape ``(E, N)``.
+
+    Returns:
+        Inertial force and its variation, each of shape ``(E, N)``.
+    """
+    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    launch = family.inertial_force_and_jvp(model, q.shape[0], device)
+    outputs = tuple(
+        wp.empty(q.shape, dtype=wp.float64, device=device) for _ in range(2)
+    )
+    with wp.ScopedDevice(device):
+        launch(*(wp.array(x, dtype=wp.float64) for x in (q, v, a, dq, dv, da)), outputs)
+    return tuple(output.numpy() for output in outputs)
+
+
+def _directions(
+    n: int, seed: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Draw one state and its isolated and mixed directions.
+
+    Args:
+        n: Number of velocities.
+        seed: Random seed.
+
+    Returns:
+        ``q, v, a`` of shape ``(N,)`` and ``dq, dv, da`` of shape
+        ``(3 N + 2, N)``, one direction per row. The first ``3 N`` rows move
+        one of q, v and a along one coordinate; the last two move all of them.
+    """
+    rng = np.random.default_rng(seed)
+    q = rng.uniform(-0.3, 0.3, n)
+    v, a = rng.normal(size=(2, n))
+    eye, zero = np.eye(n), np.zeros((n, n))
+    dq, dv, da = (
+        np.concatenate((first, second, third, rng.normal(size=(2, n))))
+        for first, second, third in (
+            (eye, zero, zero),
+            (zero, eye, zero),
+            (zero, zero, eye),
+        )
+    )
+    return q, v, a, dq, dv, da
+
+
+def _per_world(*state: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Repeat one state for every direction row, one direction per world.
+
+    Args:
+        state: ``q, v, a`` of shape ``(N,)`` and ``dq, dv, da`` of shape
+            ``(E, N)``.
+
+    Returns:
+        ``q, v, a, dq, dv, da``, each of shape ``(E, N)``.
+    """
+    q, v, a, dq, dv, da = state
+    worlds = dq.shape[0]
+    return (*(np.repeat(x[None], worlds, axis=0) for x in (q, v, a)), dq, dv, da)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["pcs", "linear", "alternate_orders", "constant_segment", "full_inertia"],
+)
+def test_inertial_force_and_jvp_match_jax(
+    variant: str,
+    make_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+    native_warp_device: wp.context.Device,
+) -> None:
+    """Isolated and mixed directions match the analytical JAX recurrence and autodiff.
+
+    Args:
+        variant: Spatial PCS, or the strain basis or inertia layout of a GVS rod.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. The force and every direction column match both JAX references,
+        and acceleration directions reproduce the mass matrix.
+    """
+    if variant == "pcs":
+        model = make_pcs_model("jax")
+    else:
+        model = make_gvs_model(
+            "jax",
+            alternate_orders=variant == "alternate_orders",
+            constant_segments=(1,) if variant == "constant_segment" else (),
+        )
+        if variant == "full_inertia":
+            model = _full_inertia(model)
+    if variant != "pcs":
+        # Order one strain varies within a cell, so D(B)[dq] is nonzero there.
+        operands = dynamics_operands(model, native_warp_device)
+        flags = np.asarray(operands.link_constant_strain)
+        assert not flags.all()
+
+    def effort(q: Any, v: Any, a: Any) -> Any:
+        m, c, g = model._assemble_dynamics_terms(q, v)
+        return m @ a + c + g
+
+    n = model.num_velocities
+    for seed in (3, 4):
+        q, v, a, dq, dv, da = _directions(n, seed)
+        force, force_jvp = _launch(
+            model, native_warp_device, *_per_world(q, v, a, dq, dv, da)
+        )
+        x = tuple(jnp.asarray(value) for value in (q, v, a))
+        value, directions = inertial_force_with_directions(
+            model, *x, *(jnp.asarray(d.T) for d in (dq, dv, da))
+        )
+        assert_allclose(
+            force, np.repeat(value[None], dq.shape[0], 0), rtol=1e-12, atol=1e-14
+        )
+        assert_allclose(force_jvp, directions.T, rtol=1e-12, atol=1e-14)
+
+        with custom_jvp_mode(False):
+            mass = model._assemble_dynamics_terms(x[0], x[1])[0]
+            autodiff = jax.vmap(lambda d, e, f, x=x: jax.jvp(effort, x, (d, e, f))[1])(
+                *(jnp.asarray(d) for d in (dq, dv, da))
+            )
+        assert_allclose(force_jvp, autodiff, rtol=1e-10, atol=1e-12)
+        # DI[0, 0, da] = M da along the acceleration unit directions.
+        assert_allclose(force_jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+
+
+def test_pcs_matches_constant_strain_gvs_on_identical_grids(
+    make_pcs_model: ModelFactory, native_warp_device: wp.context.Device
+) -> None:
+    """Spatial PCS equals GVS with fixed joints and order zero strain.
+
+    Args:
+        make_pcs_model: Spatial PCS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. Both families give the same force and directions.
+    """
+    pcs = make_pcs_model("jax")
+    gvs = _constant_strain_gvs()
+    assert gvs.num_velocities == pcs.num_velocities
+    states = _per_world(*_directions(pcs.num_velocities, seed=5))
+    expected = _launch(pcs, native_warp_device, *states)
+    actual = _launch(gvs, native_warp_device, *states)
+    for left, right in zip(actual, expected, strict=True):
+        assert_allclose(left, right, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        (
+            lambda pcs, planar, gvs: gvs("jax", strain="sigmoid"),
+            "fixed strain basis",
+        ),
+        (lambda pcs, planar, gvs: gvs("jax", floating_base=True), "fixed base"),
+        (lambda pcs, planar, gvs: planar("jax"), "fixed-base spatial PCS"),
+    ],
+    ids=["strain_parameterization", "floating_gvs", "planar_pcs"],
+)
+def test_inertial_force_and_jvp_reject_unsupported_models(
+    build: Callable[..., PCS | GVS],
+    message: str,
+    make_pcs_model: ModelFactory,
+    make_planar_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+    native_warp_device: wp.context.Device,
+) -> None:
+    """Strain fields, floating bases and planar rods are reported as unsupported.
+
+    Args:
+        build: Constructs the unsupported model from the factories.
+        message: Expected part of the error message.
+        make_pcs_model: Spatial PCS model factory.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. Preparation raises before allocating workspace.
+    """
+    model = build(make_pcs_model, make_planar_pcs_model, make_gvs_model)
+    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    with pytest.raises(NotImplementedError, match=message):
+        family.inertial_force_and_jvp(model, 1, native_warp_device)
