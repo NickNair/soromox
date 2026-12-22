@@ -87,3 +87,73 @@ def _basis_slot_value(
             c = wp.float64(2.0) * wp.sqrt(wp.float64(3.0)) * wp.float64(order_safe)
             value = wp.float64(1.0) / wp.sqrt(wp.float64(1.0) + delta * delta * c * c)
     return value
+
+
+@wp.func
+def _basis_width(
+    basis_family: int,
+    active_params: wp.array2d[wp.float64],
+    order_params: wp.array2d[wp.float64],
+    segment: int,
+    row: int,
+) -> int:
+    """Return the padded coordinate width of one strain row.
+
+    Args:
+        basis_family: Integer basis-family identifier.
+        active_params: Per-segment row activation parameters.
+        order_params: Per-segment row basis orders.
+        segment: Selected segment index.
+        row: Selected spatial strain row.
+
+    Returns:
+        Number of local basis columns occupied by the row.
+    """
+
+    active = int(active_params[segment, row])
+    order = int(order_params[segment, row])
+    if basis_family == BASIS_FAMILY_FOURIER:
+        return active * (2 * order + 1)
+    return active * (order + 1)
+
+
+@wp.func
+def _unscaled_column(
+    basis_type_index: wp.array[wp.int32],
+    active_params: wp.array2d[wp.float64],
+    order_params: wp.array2d[wp.float64],
+    basis_rows: wp.array2d[wp.int32],
+    segment: int,
+    column: int,
+    s_normalized: wp.float64,
+) -> wp.float64:
+    """Resolve the basis slot before applying any physical length scale.
+
+    Args:
+        basis_type_index: Basis family for each segment.
+        active_params: Active strain components per segment.
+        order_params: Basis orders for each strain component.
+        basis_rows: Spatial component occupied by each local column.
+        segment: Selected segment index.
+        column: Padded local basis column.
+        s_normalized: Normalized segment coordinate.
+
+    Returns:
+        Unscaled basis value or zero for a padding column.
+    """
+    row = basis_rows[segment, column]
+    if row < 0:
+        return wp.float64(0.0)
+    basis_family = basis_type_index[segment]
+    offset = int(0)
+    previous_row = int(0)
+    while previous_row < row:
+        offset += _basis_width(
+            basis_family, active_params, order_params, segment, previous_row
+        )
+        previous_row += 1
+    slot = column - offset
+    value = _basis_slot_value(
+        basis_family, s_normalized, int(order_params[segment, row]), slot
+    )
+    return value

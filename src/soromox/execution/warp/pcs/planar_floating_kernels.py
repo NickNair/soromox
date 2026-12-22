@@ -8,6 +8,8 @@ import warp as wp
 from soromox.execution.warp.common.planar_inertia import (
     _mass_jacobian_action,
     _mass_vector_action,
+    planar_mass_action,
+    planar_momentum_wrench,
 )
 from soromox.execution.warp.common.so2 import _rotation_transpose_entry
 from soromox.execution.warp.common.storage import (
@@ -16,6 +18,8 @@ from soromox.execution.warp.common.storage import (
     _write_matrix_value,
     _write_vector_value,
 )
+
+from .planar_kernels import _add_motion_bias
 
 wp.set_module_options({"enable_backward": False})
 
@@ -302,41 +306,21 @@ def planar_floating_persistent_chain_kernel(
             wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
 
             if lane == 0:
-                local_omega = local_velocity[operator_base_row + 0, 0]
-                local_x = local_velocity[operator_base_row + 1, 0]
-                local_y = local_velocity[operator_base_row + 2, 0]
-                source_omega = transported_velocity_shared[0]
-                source_x = transported_velocity_shared[1]
-                source_y = transported_velocity_shared[2]
-                _write_vector_value(
+                _add_motion_bias(
                     derivative_first,
                     derivative_second,
                     destination_is_first,
                     state_base_row,
-                    1,
-                    _vector_value(
-                        derivative_first,
-                        derivative_second,
-                        destination_is_first,
-                        state_base_row,
-                        1,
-                    )
-                    - (local_y * source_omega - local_omega * source_y),
-                )
-                _write_vector_value(
-                    derivative_first,
-                    derivative_second,
-                    destination_is_first,
-                    state_base_row,
-                    2,
-                    _vector_value(
-                        derivative_first,
-                        derivative_second,
-                        destination_is_first,
-                        state_base_row,
-                        2,
-                    )
-                    - (-local_x * source_omega + local_omega * source_x),
+                    wp.vec3d(
+                        transported_velocity_shared[0],
+                        transported_velocity_shared[1],
+                        transported_velocity_shared[2],
+                    ),
+                    wp.vec3d(
+                        local_velocity[operator_base_row, 0],
+                        local_velocity[operator_base_row + 1, 0],
+                        local_velocity[operator_base_row + 2, 0],
+                    ),
                 )
             wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
 
@@ -375,22 +359,12 @@ def planar_floating_persistent_chain_kernel(
             column = lane
             while column < active_end:
                 mass_item = segment * num_quadrature + quadrature
-                omega = velocity_shared[0]
-                velocity_x = velocity_shared[1]
-                velocity_y = velocity_shared[2]
-                momentum = wp.vec3d()
+                velocity = wp.vec3d(
+                    velocity_shared[0], velocity_shared[1], velocity_shared[2]
+                )
+                momentum = planar_mass_action(weighted_masses, mass_item, velocity)
                 acceleration = wp.vec3d()
                 for row in range(SPATIAL_DIM):
-                    if weighted_masses.shape[1] == SPATIAL_DIM:
-                        momentum[row] = (
-                            weighted_masses[mass_item, row] * velocity_shared[row]
-                        )
-                    else:
-                        for k in range(SPATIAL_DIM):
-                            momentum[row] += (
-                                weighted_masses[mass_item, row * SPATIAL_DIM + k]
-                                * velocity_shared[k]
-                            )
                     acceleration[row] = _mass_vector_action(
                         weighted_masses,
                         mass_item,
@@ -400,13 +374,7 @@ def planar_floating_persistent_chain_kernel(
                         destination_is_first,
                         state_base_row,
                     )
-                force_x = momentum[1]
-                force_y = momentum[2]
-                wrench = acceleration + wp.vec3d(
-                    velocity_x * force_y - velocity_y * force_x,
-                    -omega * force_y,
-                    omega * force_x,
-                )
+                wrench = acceleration + planar_momentum_wrench(velocity, momentum)
                 coriolis_value = wp.float64(0.0)
                 gravity_value = wp.float64(0.0)
                 spatial = int(0)
@@ -536,41 +504,21 @@ def planar_floating_persistent_chain_kernel(
             )
             wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
             if lane == 0:
-                local_omega = local_velocity[operator_base_row + 0, 0]
-                local_x = local_velocity[operator_base_row + 1, 0]
-                local_y = local_velocity[operator_base_row + 2, 0]
-                source_omega = transported_velocity_shared[0]
-                source_x = transported_velocity_shared[1]
-                source_y = transported_velocity_shared[2]
-                _write_vector_value(
+                _add_motion_bias(
                     derivative_first,
                     derivative_second,
                     destination_is_first,
                     state_base_row,
-                    1,
-                    _vector_value(
-                        derivative_first,
-                        derivative_second,
-                        destination_is_first,
-                        state_base_row,
-                        1,
-                    )
-                    - (local_y * source_omega - local_omega * source_y),
-                )
-                _write_vector_value(
-                    derivative_first,
-                    derivative_second,
-                    destination_is_first,
-                    state_base_row,
-                    2,
-                    _vector_value(
-                        derivative_first,
-                        derivative_second,
-                        destination_is_first,
-                        state_base_row,
-                        2,
-                    )
-                    - (-local_x * source_omega + local_omega * source_x),
+                    wp.vec3d(
+                        transported_velocity_shared[0],
+                        transported_velocity_shared[1],
+                        transported_velocity_shared[2],
+                    ),
+                    wp.vec3d(
+                        local_velocity[operator_base_row, 0],
+                        local_velocity[operator_base_row + 1, 0],
+                        local_velocity[operator_base_row + 2, 0],
+                    ),
                 )
             wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
         current_is_first = destination_is_first

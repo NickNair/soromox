@@ -1,0 +1,188 @@
+"""Planar poses and inertial Jacobians at fixed material points."""
+
+import warp as wp
+
+from .common import J, seeded
+from .planar import PlanarRodJetData, model_data, rotate, segment_step, segment_strain
+
+wp.set_module_options({"enable_backward": False, "max_unroll": 1})
+
+
+@wp.func
+def _endpoint(
+    model: PlanarRodJetData,
+    q: wp.array2d[J.scalar],
+    environment: int,
+    segment: int,
+    length: wp.float64,
+    start: J.vec3,
+):
+    """Accumulate an unwrapped world pose and local body tangent.
+
+    Args:
+        model: Planar coordinate maps and segment constants.
+        q: Configuration Jets, one row per state and direction.
+        environment: Row of the state and direction batch.
+        segment: Segment index.
+        length: Distance from the segment entrance.
+        start: World pose at the segment entrance.
+
+    Returns:
+        World pose with a continuous angle and the local body tangent.
+    """
+    x = length * (
+        segment_strain(model, q, environment, segment)
+        + J.constant_vec3(model.reference[segment])
+    )
+    delta, tangent, _values, _slopes, _tanc = segment_step(
+        x, length, length * model.eps[0]
+    )
+    return start + rotate(wp.cos(start[0]), wp.sin(start[0]), delta), tangent
+
+
+@wp.kernel
+def _boundaries(
+    model: PlanarRodJetData,
+    q: wp.array2d[J.scalar],
+    poses: wp.array2d[J.vec3],
+    tangents: wp.array2d[J.mat33],
+):
+    """Share all complete segment contributions across samples in one row.
+
+    Args:
+        model: Planar coordinate maps and segment constants.
+        q: Configuration Jets, one row per state and direction.
+        poses: Output boundary poses, starting with the base.
+        tangents: Output body tangents at segment ends.
+
+    Returns:
+        None. Writes the poses and tangents shared by all material samples.
+    """
+    environment = wp.tid()
+    if model.floating:
+        pose = J.make_vec3(q[environment, 0], q[environment, 1], q[environment, 2])
+    else:
+        pose = J.constant_vec3(model.base[0])
+    poses[environment, 0] = pose
+    for i in range(model.indices.shape[0]):
+        pose, tangent = _endpoint(
+            model, q, environment, i, model.points[i, model.points.shape[1] - 1], pose
+        )
+        poses[environment, i + 1] = pose
+        tangents[environment, i] = tangent
+
+
+@wp.func
+def _lever(origin: J.vec3, sample: J.vec3, twist: J.vec3):
+    """Shift a world velocity from a segment end to a downstream point.
+
+    Args:
+        origin: World pose where the velocity is known.
+        sample: World pose of the target point.
+        twist: Twist at the origin expressed in world axes.
+
+    Returns:
+        Twist at the sample expressed in world axes.
+    """
+    return J.make_vec3(
+        twist[0],
+        twist[1] - twist[0] * (sample[2] - origin[2]),
+        twist[2] + twist[0] * (sample[1] - origin[1]),
+    )
+
+
+@wp.kernel
+def _samples(
+    model: PlanarRodJetData,
+    q: wp.array2d[J.scalar],
+    boundaries: wp.array2d[J.vec3],
+    tangents: wp.array2d[J.mat33],
+    segments: wp.array[wp.int32],
+    distances: wp.array[wp.float64],
+    poses: wp.array3d[wp.float64],
+    jacobians: wp.array4d[wp.float64],
+    d_poses: wp.array3d[wp.float64],
+    d_jacobians: wp.array4d[wp.float64],
+):
+    """Write planar poses and inertial Jacobian columns in public coordinates.
+
+    Args:
+        model: Planar coordinate maps and segment constants.
+        q: Configuration Jets, one row per state and direction.
+        boundaries: World poses at segment boundaries.
+        tangents: Body tangents at segment ends.
+        segments: Segment containing each sample.
+        distances: Distance of each sample from its segment entrance.
+        poses: Output poses in world coordinates.
+        jacobians: Output inertial Jacobians.
+        d_poses: Directional poses.
+        d_jacobians: Directional inertial Jacobians.
+
+    Returns:
+        None. Writes poses, Jacobians and both derivatives at the requested points.
+    """
+    environment, sample = wp.tid()
+    end = segments[sample]
+    point, partial = _endpoint(
+        model, q, environment, end, distances[sample], boundaries[environment, end]
+    )
+    for r in range(3):
+        poses[environment, sample, r] = point.value[r]
+        d_poses[environment, sample, r] = point.grad[r, 0]
+    if model.floating:
+        for k in range(3):
+            basis = wp.vec3d()
+            basis[k] = wp.float64(1.0)
+            base = _lever(boundaries[environment, 0], point, J.constant_vec3(basis))
+            for r in range(3):
+                jacobians[environment, sample, r, k] = base.value[r]
+                d_jacobians[environment, sample, r, k] = base.grad[r, 0]
+    for segment in range(model.indices.shape[0]):
+        origin = boundaries[environment, segment + 1]
+        tangent = tangents[environment, segment]
+        if segment == end:
+            origin = point
+            tangent = partial
+        cosine, sine = wp.cos(origin[0]), wp.sin(origin[0])
+        for k in range(3):
+            index = model.indices[segment, k]
+            if index >= 0:
+                column = J.vec3()
+                if segment <= end:
+                    basis = wp.vec3d()
+                    basis[k] = model.scales[segment, k]
+                    twist = rotate(cosine, sine, tangent * basis)
+                    column = _lever(origin, point, twist)
+                for r in range(3):
+                    jacobians[environment, sample, r, index] = column.value[r]
+                    d_jacobians[environment, sample, r, index] = column.grad[r, 0]
+
+
+def launch_kinematics_jvp(recorder, locations, q, dq, outputs, tangents, parameters):
+    """Evaluate planar poses and Jacobians at fixed material points.
+
+    Args:
+        recorder: Planar recorder holding the segment constants.
+        locations: Segment indices and local distances of the fixed samples.
+        q: FP64 configurations.
+        dq: Configuration directions.
+        outputs: Destination poses and Jacobians.
+        tangents: Destination variations of the same arrays.
+        parameters: Must be None for planar state derivatives.
+
+    Returns:
+        None. Writes both result bundles.
+    """
+    model = model_data(recorder, parameters)
+    rows = q.shape[0]
+    state = seeded(q, dq)
+    poses = wp.empty((rows, recorder.count + 1), dtype=J.vec3, device=q.device)
+    columns = wp.empty((rows, recorder.count), dtype=J.mat33, device=q.device)
+    args = [model, state, poses, columns]
+    wp.launch(_boundaries, rows, args, device=q.device)
+    wp.launch(
+        _samples,
+        (rows, locations[0].size),
+        [*args, *locations, *outputs, *tangents],
+        device=q.device,
+    )

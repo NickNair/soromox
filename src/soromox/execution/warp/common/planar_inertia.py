@@ -1,5 +1,7 @@
 """Diagonal and full planar inertia actions for constant-strain kernels."""
 
+from typing import Any
+
 import warp as wp
 
 from soromox.execution.warp.common.storage import _matrix_value, _vector_value
@@ -81,3 +83,84 @@ def _mass_jacobian_action(
             first, second, use_first, base_row, k, column
         )
     return value
+
+
+@wp.func
+def planar_mass_action(masses: wp.array2d[wp.float64], item: int, value: wp.vec3d):
+    """Apply the weighted inertia of one sample.
+
+    Args:
+        masses: Rows of three diagonal or nine row-major entries.
+        item: Row of the quadrature point or tip.
+        value: Planar velocity or acceleration.
+
+    Returns:
+        Angular and linear components of the momentum or wrench.
+    """
+    result = wp.vec3d()
+    for i in range(3):
+        if masses.shape[1] == 3:
+            result[i] = masses[item, i] * value[i]
+        else:
+            for j in range(3):
+                result[i] += masses[item, 3 * i + j] * value[j]
+    return result
+
+
+@wp.func
+def planar_momentum_components(velocity: Any, momentum: Any):
+    """Compute the convective wrench for ordinary vectors or vector Jets.
+
+    Args:
+        velocity: Planar body twist in angular, x, y order.
+        momentum: Weighted momentum in the same frame.
+
+    Returns:
+        Moment and the two linear force components.
+    """
+    return (
+        velocity[1] * momentum[2] - velocity[2] * momentum[1],
+        -velocity[0] * momentum[2],
+        velocity[0] * momentum[1],
+    )
+
+
+@wp.func
+def planar_momentum_wrench(velocity: wp.vec3d, momentum: wp.vec3d):
+    """Compute the planar velocity product in body coordinates.
+
+    Args:
+        velocity: Body twist in angular, x, y order.
+        momentum: Weighted body momentum.
+
+    Returns:
+        The negative transpose of the twist bracket applied to momentum.
+    """
+    moment, x, y = planar_momentum_components(velocity, momentum)
+    return wp.vec3d(moment, x, y)
+
+
+@wp.func_grad(planar_momentum_wrench)
+def planar_momentum_wrench_grad(
+    velocity: wp.vec3d, momentum: wp.vec3d, adj_result: wp.vec3d
+):
+    """Apply the transpose of the planar velocity product derivative.
+
+    Args:
+        velocity: Body twist.
+        momentum: Weighted body momentum.
+        adj_result: Incoming wrench cotangent.
+
+    Returns:
+        None. Adds the twist and momentum cotangents to Warp's adjoints.
+    """
+    wp.adjoint[velocity] += wp.vec3d(
+        adj_result[2] * momentum[1] - adj_result[1] * momentum[2],
+        adj_result[0] * momentum[2],
+        -adj_result[0] * momentum[1],
+    )
+    wp.adjoint[momentum] += wp.vec3d(
+        wp.float64(0.0),
+        adj_result[2] * velocity[0] - adj_result[0] * velocity[2],
+        adj_result[0] * velocity[1] - adj_result[1] * velocity[0],
+    )

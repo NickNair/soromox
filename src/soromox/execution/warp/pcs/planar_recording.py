@@ -6,53 +6,12 @@ import numpy as np
 import warp as wp
 
 from ..common.buffers import array
+from ..common.planar_inertia import planar_momentum_wrench
 from ..common.recorded import RecordedArena, RecordedLayout, recorded_placeholder
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
 from .operands import dynamics_operands
 from .serial_chain import _planar_point_motion
-
-
-@wp.func
-def _momentum_bias(velocity: wp.vec3d, momentum: wp.vec3d):
-    """Compute the planar velocity product in body coordinates.
-
-    Args:
-        velocity: Body twist in angular, x, y order.
-        momentum: Weighted body momentum.
-
-    Returns:
-        The negative transpose of the twist bracket applied to momentum.
-    """
-    return wp.vec3d(
-        velocity[1] * momentum[2] - velocity[2] * momentum[1],
-        -velocity[0] * momentum[2],
-        velocity[0] * momentum[1],
-    )
-
-
-@wp.func_grad(_momentum_bias)
-def _momentum_bias_grad(velocity: wp.vec3d, momentum: wp.vec3d, adj_result: wp.vec3d):
-    """Apply the transpose of the planar velocity product derivative.
-
-    Args:
-        velocity: Body twist.
-        momentum: Weighted body momentum.
-        adj_result: Incoming wrench cotangent.
-
-    Returns:
-        None. Adds the twist and momentum cotangents to Warp's adjoints.
-    """
-    wp.adjoint[velocity] += wp.vec3d(
-        adj_result[2] * momentum[1] - adj_result[1] * momentum[2],
-        adj_result[0] * momentum[2],
-        -adj_result[0] * momentum[1],
-    )
-    wp.adjoint[momentum] += wp.vec3d(
-        wp.float64(0.0),
-        adj_result[2] * velocity[0] - adj_result[0] * velocity[2],
-        adj_result[0] * velocity[1] - adj_result[1] * velocity[0],
-    )
 
 
 @wp.struct
@@ -303,7 +262,7 @@ def _integrate(frames: wp.array[_PlanarFrame]):
         )
         m = d.masses[i, p]
         mt = m * transform
-        wrench = m * acc + _momentum_bias(vel, m * vel)
+        wrench = m * acc + planar_momentum_wrench(vel, m * vel)
         weight = mt * d.weights[e, i]
         if d.inertia:
             ms = m * tangent

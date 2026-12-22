@@ -10,12 +10,12 @@ from typing import Any
 
 import warp as wp
 
-from ..common.buffers import _check_array, _require_forward_mode
-from .basis import _basis_slot_value
-from .strain import RodStrainData, profile
+from ...common.spatial import spatial_momentum_components
+from ..basis import _basis_slot_value
+from ..strain import RodStrainData, profile
+from .common import J, seeded, write_projection
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
-J = wp.JetSpace(1, dtype=wp.float64)
 
 
 @wp.struct
@@ -440,29 +440,6 @@ def transport(
     return result, bias
 
 
-@wp.kernel
-def seed(
-    values: wp.array[wp.float64],
-    directions: wp.array[wp.float64],
-    output: wp.array[J.scalar],
-):
-    """Pack one FP64 direction with each scalar.
-
-    Args:
-        values: Flattened primal array.
-        directions: Flattened direction or a null array for zero direction.
-        output: Destination scalar Jets.
-
-    Returns:
-        None. Writes one Jet per input element.
-    """
-    i = wp.tid()
-    if directions:
-        output[i] = J.directional(values[i], directions[i])
-    else:
-        output[i] = J.constant(values[i])
-
-
 @wp.func
 def initial_column(
     model: RodJetData,
@@ -471,7 +448,18 @@ def initial_column(
     environment: int,
     column: int,
 ):
-    """Initialize a velocity, motion or gravity column in the base frame."""
+    """Initialize a velocity, motion or gravity column in the base frame.
+
+    Args:
+        model: Spatial rod geometry, strain data and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        environment: Row of the state and direction batch.
+        column: Velocity column, or Nv for motion and Nv + 1 for gravity.
+
+    Returns:
+        Base column and its convective acceleration in body coordinates.
+    """
     velocity_count = v.shape[1]
     motion = column == velocity_count
     y, a = SpatialVectorJet(), SpatialVectorJet()
@@ -508,7 +496,20 @@ def transform_cell(
     item: int,
     slot: int,
 ):
-    """Integrate a single column of the affine cell map for dense or packed rods."""
+    """Integrate a single column of the affine cell map for dense or packed rods.
+
+    Args:
+        model: Spatial rod geometry, strain data and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        transforms: Output maps shared by the velocity columns.
+        environment: Row of the state and direction batch.
+        item: Flattened joint or cell index, with the joint first in each segment.
+        slot: Transform column, motion source or local basis index offset by four.
+
+    Returns:
+        None. Writes the selected map entries for an active slot.
+    """
     segment = item // (model.cells + 1)
     cell = item % (model.cells + 1) - 1
     column = wp.int32(-1)
@@ -551,6 +552,15 @@ def cell_transforms(
     The spatial map has blocks [R, 0; P, R]. Its first three columns store
     both R and P. Slot 3 holds the motion source. Slots 4 through 7 store
     their time derivatives. The remaining slots hold local velocity sources.
+
+    Args:
+        model: Spatial rod geometry, strain data and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        transforms: Output maps indexed by row, item and slot.
+
+    Returns:
+        None. Stores the transform, time derivative and local sources.
     """
     environment, item, slot = wp.tid()
     transform_cell(model, q, v, transforms, environment, item, slot)
@@ -563,7 +573,17 @@ def apply_transform(
     z: SpatialVectorJet,
     vector: SpatialVectorJet,
 ):
-    """Apply the shared rotation and translation blocks to a spatial vector."""
+    """Apply the shared rotation and translation blocks to a spatial vector.
+
+    Args:
+        x: First block column of the transform.
+        y: Second block column.
+        z: Third block column.
+        vector: Spatial quantity in the parent frame.
+
+    Returns:
+        Spatial quantity in the child frame.
+    """
     w, u = vector.w, vector.u
     return SpatialVectorJet(
         x.w * w[0] + y.w * w[1] + z.w * w[2],
@@ -581,7 +601,21 @@ def propagate_column(
     environment: int,
     column: int,
 ):
-    """Transport one body column with the shared cell maps."""
+    """Transport one body column with the shared cell maps.
+
+    Args:
+        model: Spatial rod geometry, strain data and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        transforms: Joint and cell maps indexed by row, item and slot.
+        history: Body Jacobian columns, velocity, gravity and bias acceleration at
+            each mass point.
+        environment: Row of the state and direction batch.
+        column: Velocity column, or Nv for motion and Nv + 1 for gravity.
+
+    Returns:
+        None. Writes one column and, for motion, the bias acceleration.
+    """
     n = v.shape[1]
     y, a = initial_column(model, q, v, environment, column)
     base = 6 if model.floating else 0
@@ -631,7 +665,19 @@ def propagate(
     transforms: wp.array3d[SpatialVectorJet],
     history: wp.array3d[SpatialVectorJet],
 ):
-    """Compose the cell maps, including the product rule for acceleration."""
+    """Compose the cell maps, including the product rule for acceleration.
+
+    Args:
+        model: Spatial rod geometry, strain data and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        transforms: Joint and cell maps indexed by row, item and slot.
+        history: Body Jacobian columns, velocity, gravity and bias acceleration at
+            each mass point.
+
+    Returns:
+        None. Writes the body quantities at every mass point.
+    """
     environment, column = wp.tid()
     propagate_column(model, q, v, transforms, history, environment, column)
 
@@ -643,7 +689,18 @@ def chain(
     v: wp.array2d[J.scalar],
     history: wp.array3d[SpatialVectorJet],
 ):
-    """Integrate columns directly for small CPU models."""
+    """Integrate columns directly for small CPU models.
+
+    Args:
+        model: Spatial rod geometry, strain data and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        history: Body Jacobian columns, velocity, gravity and bias acceleration at
+            each mass point.
+
+    Returns:
+        None. Writes the body quantities at every mass point.
+    """
     environment, column = wp.tid()
     velocity_count = v.shape[1]
     motion = column == velocity_count
@@ -690,18 +747,28 @@ def _local_wrench(
     model: RodJetData,
     history: wp.array3d[SpatialVectorJet],
     environment: int,
-    k: int,
-    j: int,
+    point: int,
+    column: int,
 ):
-    """Apply inertia and add the convective wrench for the velocity column."""
+    """Apply inertia and add the convective wrench for the velocity column.
+
+    Args:
+        model: Spatial rod data with weighted inertias.
+        history: Body Jacobian, velocity, gravity and bias acceleration.
+        environment: Row of the state and direction batch.
+        point: Flattened mass point index.
+        column: Inertia column, or Nv for bias and Nv + 1 for gravity.
+
+    Returns:
+        Body wrench and its direction before projection.
+    """
     n = history.shape[2] - 3
-    v = history[environment, k, j]
-    force = mass(model, k, v)
-    if j == n:
-        convective = SpatialVectorJet(
-            wp.cross(v.w, force.w) + wp.cross(v.u, force.u), wp.cross(v.w, force.u)
-        )
-        force = add(mass(model, k, history[environment, k, n + 2]), convective)
+    v = history[environment, point, column]
+    force = mass(model, point, v)
+    if column == n:
+        moment, linear = spatial_momentum_components(v.w, v.u, force.w, force.u)
+        convective = SpatialVectorJet(moment, linear)
+        force = add(mass(model, point, history[environment, point, n + 2]), convective)
     return force
 
 
@@ -711,10 +778,19 @@ def _prepare_forces(model: RodJetData, history: wp.array3d[SpatialVectorJet]):
 
     Transport has finished. Each thread reads only its own column and, for
     bias, the separate acceleration column. The Jacobian stays intact.
+
+    Args:
+        model: Spatial rod data with weighted inertias.
+        history: Body quantities indexed by row, mass point and column.
+
+    Returns:
+        None. Stores the two wrenches for reuse by every projection row.
     """
-    e, k, component = wp.tid()
-    j = history.shape[2] - 3 + component
-    history[e, k, j] = _local_wrench(model, history, e, k, j)
+    environment, point, component = wp.tid()
+    column = history.shape[2] - 3 + component
+    history[environment, point, column] = _local_wrench(
+        model, history, environment, point, column
+    )
 
 
 @wp.func
@@ -726,7 +802,19 @@ def project_entry(
     j: int,
     forces_ready: bool = False,
 ):
-    """Project one column, optionally using wrenches shared across rows."""
+    """Project one spatial inertia or force column onto a body Jacobian row.
+
+    Args:
+        model: Spatial rod data with weighted inertias.
+        history: Jacobian columns and either motion or prepared wrenches.
+        environment: Row of the state and direction batch.
+        i: Generalized velocity row for projection.
+        j: Mass matrix column, or Nv for bias and Nv + 1 for gravity.
+        forces_ready: Whether the selected column already holds local wrenches.
+
+    Returns:
+        Projected scalar Jet before applying the gravity sign.
+    """
     total = J.constant(wp.float64(0.0))
     for k in range(history.shape[1]):
         y = history[environment, k, i]
@@ -735,31 +823,6 @@ def project_entry(
             force = _local_wrench(model, history, environment, k, j)
         total += wp.dot(y.w, force.w) + wp.dot(y.u, force.u)
     return total
-
-
-@wp.func
-def write_projection(
-    e: int,
-    i: int,
-    col: int,
-    value: J.scalar,
-    inertia: wp.array3d[wp.float64],
-    bias: wp.array2d[wp.float64],
-    gravity: wp.array2d[wp.float64],
-    di: wp.array3d[wp.float64],
-    db: wp.array2d[wp.float64],
-    dg: wp.array2d[wp.float64],
-):
-    """Store one matrix or force entry and its direction for either rod dimension."""
-    if col == bias.shape[1]:
-        bias[e, i] = value.value
-        db[e, i] = value.grad[0]
-    elif col > bias.shape[1]:
-        gravity[e, i] = -value.value
-        dg[e, i] = -value.grad[0]
-    else:
-        inertia[e, i, col] = value.value
-        di[e, i, col] = value.grad[0]
 
 
 @wp.kernel
@@ -777,7 +840,7 @@ def project(
 
     Args:
         model: Weighted inertias and geometry.
-        history: Body columns and motion at mass samples.
+        history: Body columns and prepared bias and gravity wrenches.
         inertia: Destination mass matrices.
         bias: Destination velocity bias vectors.
         gravity: Destination gravity vectors.
@@ -856,131 +919,6 @@ def model_data(recorder, parameters):
     return m
 
 
-@wp.kernel
-def seed_rows(
-    values: wp.array2d[wp.float64],
-    directions: wp.array2d[wp.float64],
-    output: wp.array2d[J.scalar],
-):
-    """Broadcast each state row over its consecutive direction rows."""
-    row, i = wp.tid()
-    output[row, i] = J.directional(
-        values[row // (output.shape[0] // values.shape[0]), i], directions[row, i]
-    )
-
-
-class DynamicsJVP:
-    """Reusable state and dynamics buffers for one homogeneous rod batch.
-
-    Each call overwrites the returned arrays. Use independent plans for
-    overlapping calls. Physical operands supplied at call time are refreshed.
-    """
-
-    def __init__(self, recorder, q_shape, v_shape, results):
-        self.recorder = recorder
-        self.results = results
-        self.model = self._model_data(recorder, None)
-        device = recorder.device
-        batch = results[0].bias.shape[0]
-        self.inputs = []
-        for shape in (q_shape, v_shape):
-            jets = wp.empty((batch, shape[1]), dtype=J.scalar, device=device)
-            cmd = wp.launch(
-                seed_rows,
-                jets.shape,
-                [None, None, jets],
-                device=device,
-                record_cmd=True,
-            )
-            self.inputs.append((shape, jets, cmd))
-        qs, vs = (x[1] for x in self.inputs)
-
-        self.commands = []
-
-        def record(kernel, dim, *args):
-            """Retain fixed inputs and workspace storage with the launch."""
-            self.commands.append(
-                wp.launch(
-                    kernel,
-                    dim,
-                    [self.model, *args],
-                    device=device,
-                    record_cmd=True,
-                    block_dim=32 if device.is_cuda else None,
-                )
-            )
-
-        args = [a for t in results for a in (t.inertia, t.bias, t.gravity)]
-        self._schedule(record, qs, vs, args)
-        self.bound = self.model
-
-    _model_data = staticmethod(model_data)
-
-    def _schedule(self, record, qs, vs, args):
-        """Prepare the spatial transport and projection commands."""
-        recorder = self.recorder
-        batch, n = vs.shape
-        device = recorder.device
-        history = wp.empty(
-            (batch, self.model.weighted_masses.shape[0], n + 3),
-            dtype=SpatialVectorJet,
-            device=device,
-        )
-        local = self.model.link_local_to_global.shape[1]
-        if device.is_cpu and n <= local + 2:
-            record(chain, (batch, n + 2), qs, vs, history)
-        else:
-            cells = recorder.segments * (recorder.cells + 1)
-            transforms = wp.empty(
-                (batch, cells, 8 + local), dtype=SpatialVectorJet, device=device
-            )
-            record(cell_transforms, (batch, cells, 4 + local), qs, vs, transforms)
-            record(propagate, (batch, n + 2), qs, vs, transforms, history)
-        record(_prepare_forces, (batch, history.shape[1], 2), history)
-        record(
-            project,
-            (batch, n, n + 2 if args[0] is not None else 2),
-            history,
-            *args,
-        )
-
-    def __call__(self, q, v, dq, dv, *, parameters=None):
-        """Evaluate directions ordered by state row and then direction index.
-
-        Args:
-            q: Configuration rows (E, Nq).
-            v: Velocity rows (E, Nv).
-            dq: Configuration seeds (E * directions, Nq).
-            dv: Velocity seeds (E * directions, Nv).
-            parameters: Optional physical operands shared by the batch.
-
-        Returns:
-            Reusable value and tangent buffers, each with E * directions rows.
-        """
-        _require_forward_mode()
-        device = self.recorder.device
-        model = (
-            self.model
-            if parameters is None
-            else self._model_data(self.recorder, parameters)
-        )
-        if model is not self.bound:
-            for cmd in self.commands:
-                cmd.set_param_at_index(0, model)
-            self.bound = model
-        for (shape, jets, cmd), values, seeds in zip(
-            self.inputs, (q, v), (dq, dv), strict=True
-        ):
-            _check_array(values, shape, device)
-            _check_array(seeds, jets.shape, device)
-            cmd.set_param_at_index(0, values)
-            cmd.set_param_at_index(1, seeds)
-            cmd.launch()
-        for cmd in self.commands:
-            cmd.launch()
-        return self.results
-
-
 @wp.func
 def strain_pair(
     strain: RodStrainData,
@@ -1033,35 +971,40 @@ def strain_pair(
     return x, b
 
 
-def seeded(values, directions=None):
-    """Pack an FP64 array with a tangent, or reuse an existing jet array.
+def schedule(record, model, q, v, outputs):
+    """Prepare the spatial dynamics kernels for a batch of directions.
 
     Args:
-        values: FP64 values or an array already carrying a direction.
-        directions: Matching FP64 direction, defaulting to zero.
+        record: Append a kernel launch with its bound model.
+        model: Rod constants and coordinate maps.
+        q: Configuration Jets, one row per state and direction.
+        v: Generalized velocity Jets in the same row order.
+        outputs: Inertia, bias and gravity buffers followed by their derivatives.
 
     Returns:
-        Jet array with the original shape and device.
+        None. Binds the workspaces to the prepared launches.
     """
-    if values.dtype == J.scalar:
-        return values
-    out = wp.empty(values.size, dtype=J.scalar, device=values.device)
-    if values.size:
-        wp.launch(
-            seed,
-            values.size,
-            [
-                values.flatten(),
-                None if directions is None else directions.flatten(),
-                out,
-            ],
-            device=values.device,
+    batch, n = v.shape
+    device = v.device
+    history = wp.empty(
+        (batch, model.weighted_masses.shape[0], n + 3),
+        dtype=SpatialVectorJet,
+        device=device,
+    )
+    local = model.link_local_to_global.shape[1]
+    if device.is_cpu and n <= local + 2:
+        record(chain, (batch, n + 2), q, v, history)
+    else:
+        cells = model.segment_lengths.shape[0] * (model.cells + 1)
+        transforms = wp.empty(
+            (batch, cells, 8 + local), dtype=SpatialVectorJet, device=device
         )
-    return out.reshape(values.shape)
-
-
-@wp.kernel
-def repeat_state(values: wp.array2d[wp.float64], output: wp.array2d[wp.float64]):
-    """Expand a state into independent differentiable rows before recording."""
-    row, i = wp.tid()
-    output[row, i] = values[row // (output.shape[0] // values.shape[0]), i]
+        record(cell_transforms, (batch, cells, 4 + local), q, v, transforms)
+        record(propagate, (batch, n + 2), q, v, transforms, history)
+    record(_prepare_forces, (batch, history.shape[1], 2), history)
+    record(
+        project,
+        (batch, n, n + 2 if outputs[0] is not None else 2),
+        history,
+        *outputs,
+    )

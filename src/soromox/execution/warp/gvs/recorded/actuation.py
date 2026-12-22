@@ -206,7 +206,22 @@ def threadlike_effort_jet(
     environment: int,
     coordinate: int,
 ):
-    """Return one generalized force Jet for a row of internal states and commands."""
+    """Project threadlike actuator forces onto one internal coordinate.
+
+    Args:
+        frame: Routing, strain and coordinate maps for a spatial rod.
+        q: Internal configuration Jets.
+        u: Actuator command Jets.
+        segment_lengths: Physical length and direction per segment.
+        link_basis: Basis values and directions at quadrature points.
+        physical_points: Local quadrature distances and their directions.
+        integration_weights: Quadrature weights including the physical length scale.
+        environment: Row of the state and direction batch.
+        coordinate: Internal generalized velocity index.
+
+    Returns:
+        Generalized actuator force and its directional derivative.
+    """
     total = J.constant(wp.float64(0.0))
     for segment in range(physical_points.shape[0]):
         local = frame.global_mapping[segment, coordinate]

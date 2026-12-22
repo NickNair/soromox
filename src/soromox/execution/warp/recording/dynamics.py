@@ -453,11 +453,12 @@ def _mass_action(frame: _RecordedDynamicsData, index: int):
 
     Args:
         frame: Rod inputs and retained node and projection workspace.
-        index: Flattened (inertia item, velocity column) index.
+        index: Flattened mass point and column index, or just the mass point
+            when computing forces alone.
 
     Returns:
-        result (None): Writes weighted Jacobian columns; column zero also writes
-            velocity-bias and gravity wrenches for reuse by every projection row.
+        None. Writes the requested inertia columns. The first thread for each
+        mass point also stores the bias and gravity wrenches.
     """
     # With no inertia columns, launch just one thread per mass point.
     columns = frame.weighted_jac.shape[2]
@@ -760,6 +761,42 @@ class RecordedDynamics:
             )
         self._batch = RecordedDynamicsBatch([self])
 
+    def _recording_layout(self, include_inertia):
+        """Size the workspace and kernel launches for one spatial rod.
+
+        Args:
+            include_inertia: Whether to project mass matrix columns in addition
+                to the two force columns.
+
+        Returns:
+            Buffer shapes and work counts in the order of the recording kernels.
+        """
+        columns = self.velocities if include_inertia else 0
+        points = self.masses.shape[0]
+        shapes = self.shapes
+        if not include_inertia:
+            # Only the floating root needs a Jacobian for force projection.
+            shapes = dict(
+                shapes,
+                jac=(1, 6, 6 if self.floating else 0),
+                weighted_jac=(points, 6, 0),
+                inertia=(1, 0, 0),
+                composite_wrenches=(*shapes["composite_wrenches"][:2], 2),
+            )
+        counts = (
+            self.internal if self.floating else 0,
+            self.segments * self.local,
+            self.segments,
+            self.segments * self.cells * self.cell_lanes,
+            1,
+            columns,
+            1,
+            points * max(1, columns),
+            columns + 2,
+            self.projection_count if include_inertia else 2 * self.velocities,
+        )
+        return shapes, counts
+
     def evaluate(self, q, v, *, parameters=None):
         """Evaluate inertia, velocity bias and gravity with native Warp gradients.
 
@@ -894,10 +931,11 @@ class RecordedDynamicsBatch:
                 recordings can omit them when no samples are requested.
 
         Returns:
-            result (None): Stores evaluator order, per-stage work maps and total workspace size.
+            None. Stores the evaluator order, launch schedule and workspace layout.
 
         Raises:
-            ValueError: If evaluators is empty or devices differ.
+            ValueError: If evaluators is empty, devices differ or a recording
+                without inertia requests samples or a heterogeneous batch.
         """
         self.evaluators = tuple(evaluators)
         if not self.evaluators:
@@ -908,33 +946,11 @@ class RecordedDynamicsBatch:
         if not include_inertia and (retain_kinematics or not self._dense):
             raise ValueError("Force recordings require a dense batch without samples")
         self.include_inertia = include_inertia
-        shapes = [e.shapes for e in self.evaluators]
-        if not include_inertia:
-            shapes = [
-                dict(
-                    e.shapes,
-                    jac=(1, 6, 6 if e.floating else 0),
-                    weighted_jac=(e.masses.shape[0], 6, 0),
-                    inertia=(1, 0, 0),
-                    composite_wrenches=(e.shapes["composite_wrenches"][0], 6, 2),
-                )
-                for e in self.evaluators
-            ]
-        counts = [
-            (
-                e.internal if e.floating else 0,
-                e.segments * e.local,
-                e.segments,
-                e.segments * e.cells * e.cell_lanes,
-                1,
-                e.velocities if include_inertia else 0,
-                1,
-                e.masses.shape[0] * (e.velocities if include_inertia else 1),
-                e.velocities + 2 if include_inertia else 2,
-                e.projection_count if include_inertia else 2 * e.velocities,
-            )
-            for e in self.evaluators
-        ]
+        shapes, counts = [], []
+        for evaluator in self.evaluators:
+            buffers, work = evaluator._recording_layout(include_inertia)
+            shapes.append(buffers)
+            counts.append(work)
         self.schedule = RecordedSchedule(
             _RecordedDynamicsData,
             _CPU_KERNELS if self.device.is_cpu else _KERNELS,
@@ -983,7 +999,7 @@ class RecordedDynamicsBatch:
         self.layout = RecordedLayout(frames, inputs, arena, outputs)
 
     def evaluate(self, q, v, *, parameters=None, output_references=False):
-        """Evaluate heterogeneous rods in shared recorded launches.
+        """Record spatial dynamics with a shared launch schedule.
 
         Args:
             q (Sequence[wp.array]): Sequence of one-row configuration arrays, in evaluator order.
@@ -994,12 +1010,11 @@ class RecordedDynamicsBatch:
                 The default returns Warp arrays.
 
         Returns:
-            result (list[tuple[wp.array, wp.array, wp.array]]): List of (M, C @ v, g) tuples in
-                evaluator order. Each tuple has that rod's velocity dimensions and owns
-                views into this call's workspace. With retain_kinematics,
-                each tuple additionally contains node body Jacobians, joint inverse
-                adjoints, and cell inverse adjoints. With output_references, entries are
-                bindings. Call array() to access a Warp array for inspection or seeding.
+            A heterogeneous batch returns one (inertia, bias, gravity) tuple
+            per rod, followed within each tuple by any retained node arrays.
+            With output_references, entries are bindings to the recorded arrays.
+            A dense batch returns a tuple of batched terms and the retained
+            histories. Its inertia entry is None when omitted.
 
         Raises:
             ValueError: If sequence lengths or any rod's input shape, precision or

@@ -709,3 +709,35 @@ def test_warp_model_import_boundaries() -> None:
                                 f"{relative}:{node.lineno} imports {name}"
                             )
     assert not violations, "\n".join(violations)
+
+
+def test_rod_derivative_docstrings() -> None:
+    """Check the argument and result descriptions on Warp rod derivatives.
+
+    Returns:
+        None. Reports the function and any undocumented arguments.
+    """
+    pytest.importorskip("warp")
+    from soromox.execution.warp.recording import vjp
+    from soromox.execution.warp.rod.jets import (
+        common,
+        planar,
+        planar_samples,
+        spatial,
+        spatial_samples,
+    )
+
+    functions = [common.DynamicsJVP.__call__, vjp.DynamicsVJP.__call__]
+    for module in (common, planar, planar_samples, spatial, spatial_samples, vjp):
+        for member in vars(module).values():
+            # Warp kernels and device functions wrap the original Python function.
+            function = getattr(member, "func", member)
+            if inspect.isfunction(function) and function.__module__ == module.__name__:
+                functions.append(function)
+
+    for function in functions:
+        doc = inspect.getdoc(function) or ""
+        assert "Args:" in doc and "Returns:" in doc, function.__qualname__
+        for name in inspect.signature(function).parameters:
+            if name != "self":
+                assert f"\n    {name}:" in doc, (function.__qualname__, name)

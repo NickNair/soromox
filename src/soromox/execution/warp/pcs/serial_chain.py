@@ -12,8 +12,9 @@ from ..common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
     spatial_left_jacobian_derivatives,
 )
+from ..common.planar_inertia import planar_mass_action, planar_momentum_wrench
 from ..common.relative_kinematics import _transport
-from ..common.se2 import _constant_strain_operators
+from ..common.se2 import _constant_strain_operators, planar_bracket_linear
 from ..common.se3 import (
     Vec6d,
     _ad_action,
@@ -24,28 +25,6 @@ from ..common.se3 import (
 from ..common.so2 import _rotation_matrix
 from ..common.spatial import _column_vector, momentum_wrench
 from ..common.spatial_inertia import spatial_mass_action
-
-
-@wp.func
-def _planar_mass_action(masses: wp.array2d[wp.float64], item: int, value: wp.vec3d):
-    """Apply the weighted inertia of one sample.
-
-    Args:
-        masses: Rows of three diagonal or nine row-major entries.
-        item: Row of the quadrature point or tip.
-        value: Planar velocity or acceleration.
-
-    Returns:
-        Angular and linear components of the momentum or wrench.
-    """
-    result = wp.vec3d()
-    for i in range(3):
-        if masses.shape[1] == 3:
-            result[i] = masses[item, i] * value[i]
-        else:
-            for j in range(3):
-                result[i] += masses[item, 3 * i + j] * value[j]
-    return result
 
 
 @wp.func
@@ -114,8 +93,9 @@ def _planar_point_motion(
     )
     transported = transform * velocity
     bias = transform * acceleration + local_bias
-    bias[1] += local[0] * transported[2] - local[2] * transported[0]
-    bias[2] += local[1] * transported[0] - local[0] * transported[1]
+    x, y = planar_bracket_linear(transported, local)
+    bias[1] += x
+    bias[2] += y
     return transform, tangent, transported + local, bias
 
 
@@ -170,7 +150,7 @@ def _make_serial_chain(planar: bool) -> wp.Kernel:
     """
     d = 3 if planar else 6
     vector = wp.vec3d if planar else Vec6d
-    mass_action = _planar_mass_action if planar else spatial_mass_action
+    mass_action = planar_mass_action if planar else spatial_mass_action
 
     @wp.kernel(enable_backward=False, module="unique")
     def serial_chain(
@@ -312,12 +292,7 @@ def _make_serial_chain(planar: bool) -> wp.Kernel:
                     wrench = mass_action(masses, item, point_acceleration)
                     weight = mass_action(masses, item, gravity_body)
                     if wp.static(planar):
-                        wrench += wp.vec3d(
-                            point_velocity[1] * momentum[2]
-                            - point_velocity[2] * momentum[1],
-                            -point_velocity[0] * momentum[2],
-                            point_velocity[0] * momentum[1],
-                        )
+                        wrench += planar_momentum_wrench(point_velocity, momentum)
                     else:
                         wrench += momentum_wrench(point_velocity, momentum)
                     for col in range(active):

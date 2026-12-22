@@ -1,1 +1,1 @@
-"""Spatial rod operators shared by forward kernels and native tape recordings."""
+"""Rod operators shared by forward evaluations and native differentiation."""

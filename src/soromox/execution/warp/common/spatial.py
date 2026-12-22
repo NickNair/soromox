@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import warp as wp
 
 from soromox.execution.warp.common.se3 import Vec6d, _ad_action
@@ -165,6 +167,22 @@ def _rotate_spatial_from_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
 
 
 @wp.func
+def spatial_momentum_components(omega: Any, linear: Any, moment: Any, force: Any):
+    """Compute the convective wrench for ordinary vectors or vector Jets.
+
+    Args:
+        omega: Body angular velocity.
+        linear: Body linear velocity.
+        moment: Angular momentum in the same frame.
+        force: Linear momentum in the same frame.
+
+    Returns:
+        Angular and linear components of the convective wrench.
+    """
+    return wp.cross(omega, moment) + wp.cross(linear, force), wp.cross(omega, force)
+
+
+@wp.func
 def _coadjoint_wrench(
     velocity_first: wp.array2d[wp.float64],
     velocity_second: wp.array2d[wp.float64],
@@ -223,8 +241,7 @@ def _coadjoint_wrench(
         )
     moment = wp.vec3d(momentum[0], momentum[1], momentum[2])
     force = wp.vec3d(momentum[3], momentum[4], momentum[5])
-    angular = wp.cross(omega, moment) + wp.cross(linear_velocity, force)
-    linear = wp.cross(omega, force)
+    angular, linear = spatial_momentum_components(omega, linear_velocity, moment, force)
     return acceleration + Vec6d(
         angular[0], angular[1], angular[2], linear[0], linear[1], linear[2]
     )
@@ -276,8 +293,7 @@ def _diagonal_coadjoint_wrench(
         masses[quadrature, 4] * linear_velocity[1],
         masses[quadrature, 5] * linear_velocity[2],
     )
-    angular = wp.cross(omega, moment) + wp.cross(linear_velocity, force)
-    linear = wp.cross(omega, force)
+    angular, linear = spatial_momentum_components(omega, linear_velocity, moment, force)
     return Vec6d(
         masses[quadrature, 0]
         * _vector_value(derivative_first, derivative_second, use_first, base_row, 0)
@@ -378,8 +394,9 @@ def momentum_wrench(velocity: Vec6d, momentum: Vec6d) -> Vec6d:
     linear = wp.vec3d(velocity[3], velocity[4], velocity[5])
     angular_momentum = wp.vec3d(momentum[0], momentum[1], momentum[2])
     linear_momentum = wp.vec3d(momentum[3], momentum[4], momentum[5])
-    moment = wp.cross(omega, angular_momentum) + wp.cross(linear, linear_momentum)
-    force = wp.cross(omega, linear_momentum)
+    moment, force = spatial_momentum_components(
+        omega, linear, angular_momentum, linear_momentum
+    )
     return Vec6d(moment[0], moment[1], moment[2], force[0], force[1], force[2])
 
 

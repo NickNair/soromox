@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import warp as wp
 
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
@@ -11,6 +13,22 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
 )
 
 wp.set_module_options({"enable_backward": False})
+
+
+@wp.func
+def planar_bracket_linear(left: Any, right: Any):
+    """Compute the linear part of the planar Lie bracket.
+
+    Args:
+        left: First body twist, an FP64 vector or a vector Jet.
+        right: Second body twist in the same representation.
+
+    Returns:
+        The x and y components of the bracket. Its angular component is zero.
+    """
+    return left[2] * right[0] - left[0] * right[2], left[0] * right[1] - left[
+        1
+    ] * right[0]
 
 
 @wp.func
