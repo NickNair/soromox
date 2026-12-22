@@ -14,24 +14,7 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
-- Added Warp forward mode for PlanarPCS, PCS and GVS dynamics and material
-  samples, plus batched state derivatives in both modes. PlanarPCS uses SE(2)
-  for dense batches with fixed and floating bases
-  ([PR #313](https://github.com/phi-lab-research/soromox/pull/313)).
-
-- Added analytical derivatives of planar and spatial motion subspaces and
-  projected wrenches in JAX and Warp, and of local motion for planar PCS
-  segments, spatial joints and Magnus cells in Warp
-  ([PR #308](https://github.com/phi-lab-research/soromox/pull/308),
-  [PR #311](https://github.com/phi-lab-research/soromox/pull/311),
-  [PR #316](https://github.com/phi-lab-research/soromox/pull/316)).
-
 ### Changed
-
-- GVS subclasses that inherit the relevant equations can use analytical
-  dynamics and tendon derivatives, combined passive forces and explicit
-  spatial inertia solves. Automatic solves stay dense for subclasses
-  ([PR #310](https://github.com/phi-lab-research/soromox/pull/310)).
 
 ### Performance
 
@@ -41,16 +24,83 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Fixed
 
-- Enabled Warp forward kinematics and inertial Jacobians at single or batched
-  backbone coordinates for Helicoidal arms and other GVS subclasses ([PR #310](https://github.com/phi-lab-research/soromox/pull/310)).
-- Preserved float32 precision in batched JAX motion subspace and wrench
-  derivatives on CUDA ([PR #308](https://github.com/phi-lab-research/soromox/pull/308)).
-- Improved the accuracy of SE(2) and SE(3) left Jacobians and their derivatives
-  near zero rotation in JAX and Warp ([PR #307](https://github.com/phi-lab-research/soromox/pull/307)).
-
 ### Documentation
 
 ### Contributors
+
+## [0.8.2] - 2026-12-22
+
+SoRoMoX now supports both forward and reverse mode in Warp for PlanarPCS,
+PCS and GVS. You can differentiate dynamics in several directions at once.
+**Warp users need `warp-lang>=1.20.0`** (previously 1.16.0).
+See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compare/v0.8.1...v0.8.2).
+
+### Added
+
+- Use [`WarpEvaluator`](https://phi-lab-research.github.io/soromox/api/execution/warp/#differentiate-an-evaluation)
+  to compute a Jacobian–vector product (`jvp`) for the mass matrix, bias and
+  gravity, or for poses and inertial Jacobians at fixed material points.
+  PlanarPCS, PCS and GVS support fixed and floating bases. PCS and GVS also
+  accept directions in physical parameters through `RodJetParameters`
+  ([#313](https://github.com/phi-lab-research/soromox/pull/313)).
+- Use [`prepare_acceleration_jvp`](https://phi-lab-research.github.io/soromox/api/execution/warp/#differentiate-products-and-solves)
+  to differentiate forward dynamics. All directions for a state share one
+  mass matrix factorization. Warp computes the effect of inertia changes
+  on acceleration directly. You can also differentiate inverse dynamics,
+  kinetic energy and mass matrix products
+  ([#320](https://github.com/phi-lab-research/soromox/pull/320)).
+- Use `prepare_jvp` or `prepare_vjp` to batch state directions or output
+  seeds for dynamics. Repeated reverse calls reuse the recorded graph.
+  When only bias and gravity matter, both modes can skip the mass matrix
+  ([#317](https://github.com/phi-lab-research/soromox/pull/317),
+  [#318](https://github.com/phi-lab-research/soromox/pull/318)).
+- The JAX functions `motion_subspace_with_derivatives` and
+  `motion_subspace_wrench_jacobian` now accept planar SE(2) twists in
+  addition to the spatial SE(3) twists supported in v0.8.1. PlanarPCS
+  still uses autodiff for JAX dynamics
+  ([#308](https://github.com/phi-lab-research/soromox/pull/308)).
+- Warp adds directional derivatives of planar and spatial motion subspaces
+  and projected wrenches, as well as local motion for planar segments,
+  spatial joints and Magnus cells
+  ([#308](https://github.com/phi-lab-research/soromox/pull/308),
+  [#311](https://github.com/phi-lab-research/soromox/pull/311),
+  [#316](https://github.com/phi-lab-research/soromox/pull/316)).
+
+### Changed
+
+- Warp reuses rotation and segment calculations across forward derivatives
+  and distributes planar quadrature across GPU threads
+  ([#319](https://github.com/phi-lab-research/soromox/pull/319)).
+- With `custom_jvp_mode(True)`, Helicoidal arms and other GVS subclasses
+  that inherit the relevant equations can use the existing GVS analytical
+  rules for dynamics and tendon derivatives. Compatible subclasses also
+  support combined passive forces and explicit selection of the spatial
+  inertia solver. Automatic selection still uses the dense solver for
+  subclasses ([#310](https://github.com/phi-lab-research/soromox/pull/310)).
+- Importing SoRoMoX defers JAX backend initialization until first use
+  ([#304](https://github.com/phi-lab-research/soromox/pull/304)).
+
+### Fixed
+
+- Warp now evaluates forward kinematics and inertial Jacobians for GVS
+  subclasses at one or several backbone coordinates
+  ([#310](https://github.com/phi-lab-research/soromox/pull/310)).
+- SE(2) and SE(3) left Jacobians and their derivatives are more accurate near
+  zero rotation in JAX and Warp. Batched JAX motion subspace and wrench
+  derivatives preserve float32 precision on CUDA
+  ([#307](https://github.com/phi-lab-research/soromox/pull/307),
+  [#308](https://github.com/phi-lab-research/soromox/pull/308)).
+
+### Contributors
+
+- [@Dejian0](https://github.com/Dejian0) deferred JAX initialization and
+  preserved quadrature precision with omitted interval bounds
+  ([#304](https://github.com/phi-lab-research/soromox/pull/304),
+  [#305](https://github.com/phi-lab-research/soromox/pull/305)).
+- [@NickNair](https://github.com/NickNair) contributed Warp directional
+  derivatives for spatial motion subspaces, joints and Magnus cells
+  ([#308](https://github.com/phi-lab-research/soromox/pull/308),
+  [#311](https://github.com/phi-lab-research/soromox/pull/311)).
 
 ## [0.8.1] - 2026-12-16
 

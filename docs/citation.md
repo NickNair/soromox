@@ -35,12 +35,12 @@ If reproducibility depends materially on a particular release, we encourage an
 additional software citation for that release:
 
 ```bibtex
-@software{soromox_v0_8_1,
+@software{soromox_v0_8_2,
   title = {{SoRoMoX}: Soft Robot Models in {JAX}},
   author = {Maximilian St{\"o}lzle and Solange Gribonval and Daniel {Feliu-Talegon} and Vito Daniele Perfetta and Michele Martini and Chuhan Zhang and Johanna Probst and Kiwan Wong and Mohammed Tarnini and Anup Teejo Mathew and Federico Renda and Daniela Rus and Cosimo {Della Santina}},
   year = {2026},
-  version = {0.8.1},
-  url = {https://github.com/phi-lab-research/soromox/releases/tag/v0.8.1},
+  version = {0.8.2},
+  url = {https://github.com/phi-lab-research/soromox/releases/tag/v0.8.2},
 }
 ```
 
