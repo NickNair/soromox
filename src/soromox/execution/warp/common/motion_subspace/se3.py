@@ -24,6 +24,8 @@ from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
     _angular_dot,
+    _left_action,
+    _left_total_derivative_action,
 )
 from soromox.execution.warp.common.spatial import momentum_wrench
 
@@ -140,3 +142,60 @@ def wrench_projection_directional_derivative(
         power = -momentum_wrench(omega, power)
         result += c[r] * power_direction + cx[r] * angle_sq_direction * power
     return result
+
+
+@wp.func
+def local_motion_directional_derivatives(
+    omega: Vec6d,
+    omega_dot: Vec6d,
+    omega_ddot: Vec6d,
+    omega_direction: Vec6d,
+    omega_dot_direction: Vec6d,
+    omega_ddot_direction: Vec6d,
+) -> tuple[Vec6d, Vec6d, Vec6d]:
+    """Differentiate the local motion of one node along a twist variation.
+
+    Matrix-free counterpart of ``motion_subspace_with_derivatives`` in
+    :mod:`soromox.utils.motion_subspace`. With ``T`` the tangent map of
+    ``omega``, the local velocity is ``T @ omega_dot`` and the local
+    acceleration ``T @ omega_ddot + Td @ omega_dot``. The caller assembles the
+    variations from its coordinate map. For a coordinate Jacobian ``B`` and
+    state directions ``(dq, dv, da)``, they are ``B @ dq``,
+    ``B @ dv + D(B)[v] @ dq`` and
+    ``B @ da + D(B)[a] @ dq + 2 D(B)[v] @ dv + D²(B)[v, v] @ dq``.
+
+    Args:
+        omega: Integrated twist.
+        omega_dot: Integrated-twist velocity.
+        omega_ddot: Integrated-twist acceleration.
+        omega_direction: Variation of ``omega``.
+        omega_dot_direction: Variation of ``omega_dot``.
+        omega_ddot_direction: Variation of ``omega_ddot``.
+
+    Returns:
+        Tuple ``(pose, velocity, acceleration)``: ``T @ omega_direction`` and
+        the variations of the local velocity and acceleration in the proximal
+        frame.
+    """
+    angle_sq = _angular_dot(omega, omega)
+    angle_sq_rate = wp.float64(2.0) * _angular_dot(omega, omega_dot)
+    c = spatial_left_jacobian_coefficients(angle_sq)
+    c_rate = angle_sq_rate * spatial_left_jacobian_derivatives(angle_sq)
+    velocity_q, acceleration_q, convective_q = integrated_twist_directional_derivatives(
+        omega, omega_dot, omega_ddot, omega_direction
+    )
+    velocity_rate, _, _ = integrated_twist_directional_derivatives(
+        omega, omega_dot, omega_ddot, omega_dot_direction
+    )
+    pose = _left_action(omega, omega_direction, c)
+    velocity = velocity_q + _left_action(omega, omega_dot_direction, c)
+    acceleration = (
+        acceleration_q
+        + convective_q
+        + velocity_rate
+        + _left_total_derivative_action(
+            omega, omega_dot, omega_dot_direction, Vec6d(), c, c_rate
+        )
+        + _left_action(omega, omega_ddot_direction, c)
+    )
+    return pose, velocity, acceleration

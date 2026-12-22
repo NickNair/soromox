@@ -150,6 +150,70 @@ CellKinematics = wp.types.matrix(shape=(16, 6), dtype=wp.float64)
 
 
 @wp.func
+def magnus_jacobian_action(
+    xi1: Vec6d,
+    xi2: Vec6d,
+    direction1: Vec6d,
+    direction2: Vec6d,
+    alpha: wp.float64,
+    commutator_coefficient: wp.float64,
+) -> Vec6d:
+    """Apply the Jacobian of the Magnus map to strain directions at both nodes.
+
+    The directions may come from a velocity, a perturbation or a basis column.
+
+    Args:
+        xi1: Physical strain at the first Magnus node.
+        xi2: Physical strain at the second Magnus node.
+        direction1: Strain direction at the first node.
+        direction2: Strain direction at the second node.
+        alpha: Half the physical cell length.
+        commutator_coefficient: Magnus commutator coefficient.
+
+    Returns:
+        Cell-twist direction.
+    """
+    return alpha * (direction1 + direction2) + commutator_coefficient * (
+        _ad_action(direction1, xi2) + _ad_action(xi1, direction2)
+    )
+
+
+@wp.func
+def magnus_hessian_action(
+    rate1: Vec6d,
+    rate2: Vec6d,
+    direction1: Vec6d,
+    direction2: Vec6d,
+    commutator_coefficient: wp.float64,
+) -> Vec6d:
+    """Apply the mixed second derivative of the Magnus map in its two strain samples.
+
+    Pairs with ``magnus_jacobian_action``. Only the commutator term contributes,
+    so the result is independent of the samples and symmetric in the two
+    direction pairs.
+
+    A caller differentiating the cell basis in the coordinates passes the strain
+    directions along ``rate`` and ``dq``. That gives ``D(basis)[rate] @ dq``
+    only for strain samples affine in the coordinates. For nonlinear samples,
+    the caller must also add ``magnus_jacobian_action`` applied to the second
+    variations of the samples along ``rate`` and ``dq``.
+
+    Args:
+        rate1: First strain direction at the first Magnus node.
+        rate2: First strain direction at the second Magnus node.
+        direction1: Second strain direction at the first Magnus node.
+        direction2: Second strain direction at the second Magnus node.
+        commutator_coefficient: Magnus commutator coefficient.
+
+    Returns:
+        Second-order cell-twist direction.
+    """
+    return commutator_coefficient * (
+        _ad_action(rate1, direction2) - _ad_action(rate2, direction1)
+    )
+
+
+@wp.func
 def cell_kinematics_from_samples(
     xi1: Vec6d,
     xid1: Vec6d,
@@ -181,8 +245,8 @@ def cell_kinematics_from_samples(
     magnus_dot = length * width * xid1
     if constant_strain == 0:
         magnus = alpha * (xi1 + xi2) + commutator_coefficient * _ad_action(xi1, xi2)
-        magnus_dot = alpha * (xid1 + xid2) + commutator_coefficient * (
-            _ad_action(xid1, xi2) + _ad_action(xi1, xid2)
+        magnus_dot = magnus_jacobian_action(
+            xi1, xi2, xid1, xid2, alpha, commutator_coefficient
         )
     angle_sq = magnus[0] * magnus[0] + magnus[1] * magnus[1] + magnus[2] * magnus[2]
     coefficients = spatial_left_jacobian_coefficients(angle_sq)
@@ -350,8 +414,13 @@ def cell_tangent_column(
         basis2 = _load_sparse_column(
             basis_z2, basis_rows, cell_item, segment, local_column
         )
-        magnus_basis = state[_ALPHA, 0] * (basis1 + basis2) + state[_COMMUTATOR, 0] * (
-            _ad_action(state[_XI1], basis2) - _ad_action(state[_XI2], basis1)
+        magnus_basis = magnus_jacobian_action(
+            state[_XI1],
+            state[_XI2],
+            basis1,
+            basis2,
+            state[_ALPHA, 0],
+            state[_COMMUTATOR, 0],
         )
     return _left_action(
         state[_MAGNUS],
@@ -737,7 +806,7 @@ def _project_parameterized_cell_tangent(
     Returns:
         One cell motion-subspace column in the tangent-map frame.
     """
-    basis = alpha * (g1 + g2) + commutator * (_ad_action(xi1, g2) - _ad_action(xi2, g1))
+    basis = magnus_jacobian_action(xi1, xi2, g1, g2, alpha, commutator)
     return _left_action(magnus, basis, coefficients)
 
 
