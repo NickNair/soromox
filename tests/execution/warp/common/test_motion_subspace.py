@@ -9,13 +9,13 @@ import pytest
 
 wp = pytest.importorskip("warp")
 
-from soromox.execution.warp.common.motion_subspace import se2, se3
-from soromox.execution.warp.common.se3 import Vec6d, _ad_action
-from soromox.execution.warp.common.spatial import _load_spatial_vector3d
-from soromox.execution.warp.rod.cell import (
+from soromox.execution.warp.common.magnus import (
     magnus_hessian_action,
     magnus_jacobian_action,
 )
+from soromox.execution.warp.common.motion_subspace import se2, se3
+from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+from soromox.execution.warp.common.spatial import _load_spatial_vector3d
 from soromox.systems._inertia_derivatives import local_operators
 from soromox.utils.lie_algebra import se3 as lie_se3
 from tests.lie_algebra.references import motion_derivative_cases

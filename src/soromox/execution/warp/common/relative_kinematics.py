@@ -13,6 +13,7 @@ import warp as wp
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
 )
+from soromox.execution.warp.common.magnus import magnus_jacobian_action
 from soromox.execution.warp.common.rotations import _quaternion_rotation_matrix
 from soromox.execution.warp.common.se3 import (
     Vec6d,
@@ -225,9 +226,7 @@ def relative_kinematics_kernel(
         if lane == 0:
             pose = pose @ step
         else:
-            variation = alpha * (b1 + b2) + beta * (
-                _ad_action(xi1, b2) - _ad_action(xi2, b1)
-            )
+            variation = magnus_jacobian_action(xi1, xi2, b1, b2, alpha, beta)
             angle_sq = (
                 increment[0] * increment[0]
                 + increment[1] * increment[1]
