@@ -104,7 +104,7 @@ class DifferentiableGVSThreadlike:
         Args:
             q (wp.array): FP64 configuration array (1, num_coordinates) on the evaluator device.
             u (wp.array): FP64 direct-effort commands (1, num_actuators), in model actuator order.
-            parameters (PreparedGVSParameters | None): Prepared GVSDesignParameters bundle supplying current bases,
+            parameters (PreparedRodParameters | None): Prepared RodDesignParameters bundle supplying current bases,
                 physical points and weights, or None for authored operands.
 
         Returns:
@@ -127,7 +127,7 @@ class DifferentiableGVSThreadlike:
             u (wp.array): FP64 command row in model actuator order.
             dq (wp.array): Configuration direction matching q.
             du (wp.array): Command direction matching u.
-            parameters (PreparedGVSParameters | None): Physical operands from
+            parameters (PreparedRodParameters | None): Physical operands from
                 prepare() or prepare_jvp(). Defaults to the authored model.
 
         Returns:
@@ -290,7 +290,7 @@ class DifferentiableGVSThreadlikeBatch:
         Args:
             q (Sequence[wp.array]): One-row configuration arrays in evaluator order.
             u (Sequence[wp.array]): One-row command arrays in evaluator order.
-            parameters (Sequence[PreparedGVSParameters | None] | None): Prepared per-rod bundles or None entries; None for the
+            parameters (Sequence[PreparedRodParameters | None] | None): Prepared per-rod bundles or None entries; None for the
                 sequence uses authored operands.
 
         Returns:

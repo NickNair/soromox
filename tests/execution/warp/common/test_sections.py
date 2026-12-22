@@ -545,7 +545,7 @@ def test_hollow_ellipse_native_gvs_preparation_and_geometry_gradients(
         model,
     )
 
-    from soromox.execution.warp.gvs import GVSDesignParameters
+    from soromox.execution.warp import RodDesignParameters
     from soromox.systems import LinearProfile
 
     wall = LinearProfile(0.012, 0.008) if tapered else 0.012
@@ -560,7 +560,7 @@ def test_hollow_ellipse_native_gvs_preparation_and_geometry_gradients(
         robot = model(explicit_ellipse(inner_semiaxes=inner, tapered=tapered))
     else:
         robot = model(link_spec("elliptical", wall=wall, tapered=tapered))
-    design = GVSDesignParameters(
+    design = RodDesignParameters(
         robot,
         young_modulus=YOUNG,
         shear_modulus=SHEAR,
@@ -630,7 +630,7 @@ def test_native_ellipse_rejects_nonpositive_auxetic_reduction():
 
     from systems.test_gvs_hollow_links import link_spec, model
 
-    from soromox.execution.warp.gvs import GVSDesignParameters
+    from soromox.execution.warp import RodDesignParameters
 
     spec = replace(
         link_spec("elliptical", wall=None),
@@ -638,7 +638,7 @@ def test_native_ellipse_rejects_nonpositive_auxetic_reduction():
         constitutive_law=RodConstitutiveLaw(Shear.EFFECTIVE_AREA, Torsion.SAINT_VENANT),
     )
     robot = model(spec)
-    design = GVSDesignParameters(
+    design = RodDesignParameters(
         robot, young_modulus=1e6, shear_modulus=4e5, device=device()
     )
     design.shear_modulus.assign(np.full(design.shear_modulus.shape, 1e6))

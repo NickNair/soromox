@@ -1268,9 +1268,9 @@ def test_gvs_field_actuation_physical_gradient(make_gvs_model, native_gvs_device
         None.
     """
     wp = pytest.importorskip("warp")
+    from soromox.execution.warp import RodDesignParameters
     from soromox.execution.warp.gvs import (
         DifferentiableGVSThreadlike,
-        GVSDesignParameters,
     )
 
     model = make_gvs_model(
@@ -1281,7 +1281,7 @@ def test_gvs_field_actuation_physical_gradient(make_gvs_model, native_gvs_device
     runner = DifferentiableGVSThreadlike(
         GVSThreadlikeOperands.from_model(model), device=native_gvs_device
     )
-    design = GVSDesignParameters(
+    design = RodDesignParameters(
         model, young_modulus=2.5e5, shear_modulus=9.0e4, device=native_gvs_device
     )
     q = wp.array(

@@ -489,7 +489,7 @@ class DifferentiableGVSMaterial:
         Args:
             q_internal (wp.array): Internal coordinates of shape (E, N) in FP64.
                 Exclude the floating base coordinates.
-            parameters (PreparedGVSParameters | None): Optional physical parameters
+            parameters (PreparedRodParameters | None): Optional physical parameters
                 for this evaluation.
 
         Returns:

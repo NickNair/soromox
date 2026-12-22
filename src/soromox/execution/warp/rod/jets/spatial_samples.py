@@ -5,7 +5,7 @@ import warp as wp
 from ...common.magnus import magnus_weights
 from ..basis import _unscaled_column
 from . import spatial
-from .common import J, seeded
+from .common import J, model_at, model_rows, seed_states
 
 
 @wp.struct
@@ -288,7 +288,7 @@ def sample_column_jvp(
 
 @wp.kernel(enable_backward=False, module="unique", module_options={"max_unroll": 1})
 def _sample_jvp(
-    model: spatial.RodJetData,
+    models: wp.array[spatial.RodJetData],
     samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     poses: wp.array4d[wp.float64],
@@ -299,7 +299,7 @@ def _sample_jvp(
     """Transport a body column to a sample, rotating the result into world axes.
 
     Args:
-        model: Geometry and strain data.
+        models: Geometry and strain data.
         samples: Material locations and basis metadata.
         q: Configuration Jets by environment.
         poses: Destination world transforms.
@@ -311,6 +311,7 @@ def _sample_jvp(
         None. Writes each world transform and Jacobian and its variation.
     """
     environment, sample, coordinate = wp.tid()
+    model = model_at(models, environment)
     sample_column_jvp(
         model,
         samples,
@@ -360,11 +361,13 @@ def launch_kinematics_jvp(sampler, q, dq, outputs, tangents, parameters):
     Returns:
         None. Writes both result bundles.
     """
-    model = spatial.model_data(sampler.dynamics, parameters)
+    model = model_rows(
+        spatial.model_data, sampler.dynamics, parameters, q.shape[0], dq.shape[0]
+    )
     samples = directional_samples(sampler)
     wp.launch(
         _sample_jvp,
-        (q.shape[0], sampler.num_samples, sampler.dynamics.velocities),
-        [model, samples, seeded(q, dq), *outputs, *tangents],
+        (dq.shape[0], sampler.num_samples, sampler.dynamics.velocities),
+        [model, samples, seed_states(q, dq), *outputs, *tangents],
         device=q.device,
     )

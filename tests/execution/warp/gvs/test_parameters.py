@@ -7,8 +7,11 @@ import pytest
 import warp as wp
 from numpy.testing import assert_allclose
 
-from soromox.execution.warp import WarpEvaluator
-from soromox.execution.warp.gvs import GVSDesignParameters, GVSDesignParametersBatch
+from soromox.execution.warp import (
+    RodDesignParameters,
+    RodDesignParametersBatch,
+    WarpEvaluator,
+)
 from soromox.systems import (
     GVS,
     FixedBasisStrainParameterization,
@@ -162,7 +165,7 @@ def test_physical_parameter_gradients(geometry, scale, native_warp_device):
             geometry/material leaves.
     """
     model = make_design_model(geometry, scale)
-    parameters = GVSDesignParameters(
+    parameters = RodDesignParameters(
         model,
         young_modulus=2.5e5,
         shear_modulus=9e4,
@@ -226,7 +229,7 @@ def test_material_direction(geometry, native_warp_device):
             tip_inertia=jnp.tile(jnp.eye(6) * 0.01, (model.num_segments, 1, 1)),
         )
     device = native_warp_device
-    parameters = GVSDesignParameters(
+    parameters = RodDesignParameters(
         model,
         device=device,
         young_modulus=2.5e5,
@@ -257,7 +260,7 @@ def test_material_direction(geometry, native_warp_device):
         )
         for name in (
             parameters.parameter_names
-            if parameters.full
+            if parameters.has_full_inertia
             else parameters.parameter_names[:6]
         )
     }
@@ -298,7 +301,7 @@ def test_invalid_physical_dimensions_are_rejected():
         result (None): Asserts that physical validation raises ValueError.
     """
     model = make_design_model("circular_hollow", False)
-    parameters = GVSDesignParameters(
+    parameters = RodDesignParameters(
         model, young_modulus=2.5e5, shear_modulus=9e4, material_damping=0.02
     )
     coefficients = parameters.cross_section_coefficients.numpy().copy()
@@ -326,14 +329,14 @@ def test_full_inertia_inputs(native_warp_device):
     model = model.update_link_params(
         sectional_inertia=jnp.asarray(custom), tip_inertia=jnp.asarray(tip)
     )
-    parameters = GVSDesignParameters(
+    parameters = RodDesignParameters(
         model,
         young_modulus=2.5e5,
         shear_modulus=9e4,
         material_damping=0.02,
         device=native_warp_device,
     )
-    batch = GVSDesignParametersBatch([parameters])
+    batch = RodDesignParametersBatch([parameters])
     with wp.Tape() as tape:
         retained, forward = batch.prepare_and_refresh()
         prepared = retained[0]
@@ -378,7 +381,7 @@ def validation_parameters(native_warp_device):
         Pair of independent circular and rectangular hollow parameter objects.
     """
     return tuple(
-        GVSDesignParameters(
+        RodDesignParameters(
             make_design_model(geometry, True),
             young_modulus=2.5e5,
             shear_modulus=9e4,
@@ -399,7 +402,7 @@ def test_batched_validation_checks_current_leaves(validation_parameters):
         None. Checks every leaf family, cavity/Poisson constraints, replacements and None/shared entries.
     """
     first, second = validation_parameters
-    batch = GVSDesignParametersBatch([first, None, second, first])
+    batch = RodDesignParametersBatch([first, None, second, first])
     batch.validate()
     for parameter in (first, second):
         for name in parameter.parameter_names:
@@ -463,13 +466,13 @@ def test_batched_validation_checks_current_leaves(validation_parameters):
     with pytest.raises(ValueError, match="shape and device"):
         batch.validate()
     with pytest.raises(ValueError, match="shape and device"):
-        GVSDesignParametersBatch([first, second]).prepare()
+        RodDesignParametersBatch([first, second]).prepare()
     second.length = original
     with pytest.raises(ValueError, match="density must be finite"):
         batch.validate()
     first.density = saved_density
     batch.validate()
-    GVSDesignParametersBatch([None]).validate()
+    RodDesignParametersBatch([None]).validate()
 
 
 def test_persistent_parameter_refresh(validation_parameters):
@@ -482,7 +485,7 @@ def test_persistent_parameter_refresh(validation_parameters):
         None. Checks shared ownership, fresh-preparation parity, stable addresses and Tape rejection.
     """
     first, second = validation_parameters
-    batch = GVSDesignParametersBatch([first, None, second, first])
+    batch = RodDesignParametersBatch([first, None, second, first])
     original = [
         {name: getattr(p, name) for name in p.parameter_names} for p in (first, second)
     ]
@@ -522,7 +525,7 @@ def test_persistent_parameter_refresh(validation_parameters):
         for p, leaves in zip((first, second), original, strict=True):
             for name, value in leaves.items():
                 setattr(p, name, value)
-    assert GVSDesignParametersBatch([None]).refresh() == [None]
+    assert RodDesignParametersBatch([None]).refresh() == [None]
 
 
 def test_prepared_views_are_lazy_and_keep_storage_alive(validation_parameters):
@@ -573,7 +576,7 @@ def test_packed_preparation_falls_back_for_replaced_leaves(validation_parameters
         None. Checks packed/general layout parity, shared accumulation and fresh reset.
     """
     first, second = validation_parameters
-    batch = GVSDesignParametersBatch([first, None, second, first])
+    batch = RodDesignParametersBatch([first, None, second, first])
     original = first.density
     gradient = original.grad
     expected = None
@@ -626,7 +629,7 @@ def test_combined_preparation_preserves_tapes_and_forward_addresses(
         stable forward storage and restoration of the active Tape after validation failure.
     """
     first, second = validation_parameters
-    batch = GVSDesignParametersBatch([None, first, second, first])
+    batch = RodDesignParametersBatch([None, first, second, first])
     forward = batch.refresh()
     addresses = {name: value.ptr for name, value in forward[1].as_operands().items()}
     with wp.Tape() as tape:
@@ -698,7 +701,7 @@ def test_combined_preparation_preserves_tapes_and_forward_addresses(
             assert wp._src.context.runtime.tape is failed
     finally:
         first.density = original
-    assert GVSDesignParametersBatch([None]).prepare_and_refresh() == ([None], [None])
+    assert RodDesignParametersBatch([None]).prepare_and_refresh() == ([None], [None])
 
 
 def test_recorded_gvs_physical_parameters_and_heterogeneous_fields(
@@ -726,7 +729,7 @@ def test_recorded_gvs_physical_parameters_and_heterogeneous_fields(
         for kind in ("linear", "sigmoid", "gaussian", "mixed")
     ]
     designs = [
-        GVSDesignParameters(
+        RodDesignParameters(
             m,
             young_modulus=2.5e5,
             shear_modulus=9.0e4,
@@ -735,7 +738,7 @@ def test_recorded_gvs_physical_parameters_and_heterogeneous_fields(
         )
         for m in models
     ]
-    prepare = GVSDesignParametersBatch(designs)
+    prepare = RodDesignParametersBatch(designs)
     runners = [gvs_recording.dynamics(m, native_gvs_device) for m in models]
     batch = RecordedDynamicsBatch(runners)
     materials = [
@@ -870,12 +873,12 @@ def test_design_reuses_length_independent_basis(make_gvs_model, native_gvs_devic
         backend="jax",
     )
     designs = [
-        GVSDesignParameters(
+        RodDesignParameters(
             model, young_modulus=2.5e5, shear_modulus=9e4, device=native_gvs_device
         )
         for model in (moving, make_gvs_model("jax"))
     ]
-    batch = GVSDesignParametersBatch(designs)
+    batch = RodDesignParametersBatch(designs)
     first, fixed = batch.prepare()
     assert first.link_basis is designs[0].raw_basis
     assert first.link_basis_z1_values is designs[0].raw_z1

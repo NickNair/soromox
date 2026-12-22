@@ -7,8 +7,8 @@ import pytest
 import warp as wp
 from numpy.testing import assert_allclose
 
+from soromox.execution.warp import RodDesignParameters
 from soromox.execution.warp.gvs import (
-    GVSDesignParameters,
     GVSFloatingOperands,
     GVSOperands,
 )
@@ -138,7 +138,7 @@ def test_full_inertia_projection_gradients(make_gvs_model, native_gvs_device):
         tip_inertia=jnp.tile(jnp.eye(6) * 0.01, (model.num_segments, 1, 1)),
     )
     device = native_gvs_device
-    design = GVSDesignParameters(
+    design = RodDesignParameters(
         model, device=device, young_modulus=2.5e5, shear_modulus=9e4
     )
     evaluator = gvs_recording.dynamics(model, device)
@@ -207,7 +207,7 @@ def test_recorded_samples(make_gvs_model, floating, strain, rest, native_gvs_dev
         [lengths.sum(), 0.37 * lengths.sum(), lengths[0], 0.0, 0.81 * lengths.sum()]
     )
     kinematics = gvs_recording.kinematics(model, samples, evaluator)
-    parameters = GVSDesignParameters(
+    parameters = RodDesignParameters(
         model,
         device=device,
         young_modulus=2.5e5,
@@ -277,7 +277,7 @@ def test_heterogeneous_recorded_samples(make_gvs_model, shared, native_gvs_devic
         parameters.append(
             parameters[i - 2]
             if shared and i >= 2
-            else GVSDesignParameters(
+            else RodDesignParameters(
                 model,
                 device=device,
                 young_modulus=2.5e5,

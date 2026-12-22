@@ -1,5 +1,6 @@
 """Record PlanarPCS rods with SE(2) motion and composite body inertia."""
 
+from functools import cache
 from math import prod
 
 import numpy as np
@@ -10,6 +11,7 @@ from ..common.planar_inertia import planar_momentum_wrench
 from ..common.recorded import RecordedArena, RecordedLayout, recorded_placeholder
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
+from ..rod.jets import J, seeded
 from .operands import dynamics_operands
 from .serial_chain import _planar_point_motion
 
@@ -103,8 +105,8 @@ def _segment_motion(frames: wp.array[_PlanarFrame]):
     Returns:
         None. Writes one set of boundary data for each batch row.
     """
-    d = frames[0]
     e = wp.tid()
+    d = frames[wp.min(e, frames.shape[0] - 1)]
     if d.base:
         if d.poses:
             d.poses[e, 0] = d.base[0]
@@ -213,8 +215,8 @@ def _boundary_columns(frames: wp.array[_PlanarFrame]):
     Returns:
         None. Writes one column at all segment entrances.
     """
-    d = frames[0]
     e, col = wp.tid()
+    d = frames[wp.min(e, frames.shape[0] - 1)]
     if not d.base and col < 3:
         d.columns[e, 0, col] = _base_column(d.q[e, 0], col)
     else:
@@ -241,8 +243,8 @@ def _integrate(frames: wp.array[_PlanarFrame]):
     Returns:
         None. Stores three inertia blocks and two pairs of generalized forces.
     """
-    d = frames[0]
     e, i = wp.tid()
+    d = frames[wp.min(e, frames.shape[0] - 1)]
     entrance_inertia = wp.mat33d()
     coupling = wp.mat33d()
     strain_inertia = wp.mat33d()
@@ -293,8 +295,8 @@ def _composite(frames: wp.array[_PlanarFrame]):
     Returns:
         None. Writes the composite quantities and projects both force vectors.
     """
-    d = frames[0]
     e = wp.tid()
+    d = frames[wp.min(e, frames.shape[0] - 1)]
     count = d.indices.shape[0]
     if d.inertia:
         d.composite_mass[e, count] = wp.mat33d()
@@ -348,8 +350,8 @@ def _project(frames: wp.array[_PlanarFrame]):
     Returns:
         None. Each unordered pair is written once.
     """
-    d = frames[0]
     e, row, col = wp.tid()
+    d = frames[wp.min(e, frames.shape[0] - 1)]
     if row <= col:
         left = d.active[row]
         right = d.active[col]
@@ -385,24 +387,25 @@ def _samples(
     Args:
         frames: Packed inputs and workspace shared by all rows of the dense batch.
         segments: Segment index for each sample.
-        s: Segment distances in meters.
+        s: Fractions of the segment length.
         poses: Output poses in angle, x, y order.
         jacobians: Optional output inertial Jacobians.
 
     Returns:
         None. Writes one pose and its requested velocity columns.
     """
-    d = frames[0]
     e, sample = wp.tid()
+    d = frames[wp.min(e, frames.shape[0] - 1)]
     i = segments[sample]
+    distance = d.points[i, d.points.shape[1] - 1] * s[sample]
     start = d.poses[e, i]
     xi = d.strain[e, i]
-    pose = planar_pose_step(start[0], start[1], start[2], xi, s[sample], d.eps[0])
+    pose = planar_pose_step(start[0], start[1], start[2], xi, distance, d.eps[0])
     for k in range(3):
         poses[e, sample, k] = pose[k]
     if jacobians.shape[3] > 0:
         transform, tangent, _, _ = _constant_strain_operators(
-            xi, wp.vec3d(), s[sample], d.eps[0], d.eps[1]
+            xi, wp.vec3d(), distance, d.eps[0], d.eps[1]
         )
         rotation = _rotation_matrix(pose[0])
         for col in range(d.columns.shape[2]):
@@ -413,6 +416,83 @@ def _samples(
             jacobians[e, sample, 0, col] = body[0]
             jacobians[e, sample, 1, col] = linear[0]
             jacobians[e, sample, 2, col] = linear[1]
+
+
+@cache
+def _physical_operands(jets):
+    """Specialize the planar layout conversion for primal values or Jets.
+
+    Args:
+        jets: Whether physical inputs include directional derivatives.
+
+    Returns:
+        Kernel mapping segment lengths and weighted inertias to SE(2) operands.
+    """
+    scalar = J.scalar if jets else wp.float64
+    matrix = J.mat33 if jets else wp.mat33d
+
+    @wp.kernel(module="unique", enable_backward=not jets)
+    def convert(
+        length: wp.array[scalar],
+        weighted: wp.array2d[scalar],
+        normalized: wp.array2d[wp.float64],
+        scale_rotation: bool,
+        scales: wp.array2d[scalar],
+        points: wp.array2d[scalar],
+        masses: wp.array2d[matrix],
+    ):
+        """Bind physical lengths, curvature normalization and planar inertia.
+
+        Args:
+            length: Segment lengths in meters.
+            weighted: Weighted diagonal or full sectional and tip inertias.
+            normalized: Segment fractions at quadrature points and tips.
+            scale_rotation: Divide angular basis entries by length.
+            scales: Destination strain scales.
+            points: Destination local distances.
+            masses: Destination body inertias.
+
+        Returns:
+            None. Writes the planar recursion inputs.
+        """
+        i, j = wp.tid()
+        points[i, j] = length[i] * normalized[i, j]
+        if j == 0:
+            if wp.static(jets):
+                one = J.constant(wp.float64(1.0))
+            else:
+                one = wp.float64(1.0)
+            if scale_rotation:
+                scales[i, 0] = one / length[i]
+            else:
+                scales[i, 0] = one
+            scales[i, 1] = one
+            scales[i, 2] = one
+        if j < masses.shape[1]:
+            item = i * masses.shape[1] + j
+            if wp.static(jets):
+                a, b, c = J.vec3(), J.vec3(), J.vec3()
+                if weighted.shape[1] == 3:
+                    a[0] = weighted[item, 0]
+                    b[1] = weighted[item, 1]
+                    c[2] = weighted[item, 2]
+                else:
+                    for k in range(3):
+                        a[k] = weighted[item, 3 * k]
+                        b[k] = weighted[item, 3 * k + 1]
+                        c[k] = weighted[item, 3 * k + 2]
+                masses[i, j] = J.make_mat33(a, b, c)
+            else:
+                m = wp.mat33d()
+                for k in range(3):
+                    if weighted.shape[1] == 3:
+                        m[k, k] = weighted[item, k]
+                    else:
+                        for r in range(3):
+                            m[k, r] = weighted[item, 3 * k + r]
+                masses[i, j] = m
+
+    return convert
 
 
 class PlanarRecording:
@@ -433,6 +513,11 @@ class PlanarRecording:
         self.floating = model.floating_base
         self.count = op.num_segments
         self._layouts = {}
+        self.scale_rotation = model.scale_rotational_basis_by_length
+        self.normalized = array(
+            np.asarray(op.local_points) / np.asarray(model.L)[:, None], device
+        )
+        self.lengths = array(model.L, device)
         self.ends = np.cumsum(np.asarray(model.L))
         indices = np.asarray(op.active_strain_indices)
         if self.floating:
@@ -466,11 +551,58 @@ class PlanarRecording:
             )
         )
         masses = np.asarray(op.weighted_inertias)
+        self.weighted = array(masses.reshape(-1, masses.shape[-1]), device)
         if masses.shape[-1] == 3:
             masses = masses[..., None] * np.eye(3)
         self.masses = wp.array(
             masses.reshape(self.count, -1, 3, 3), dtype=wp.mat33d, device=device
         )
+
+    def prepare_physical_operands(self, parameters, *, jets):
+        """Resolve planar operands for one design or the authored rod.
+
+        Args:
+            parameters: Physical operands with segment lengths and weighted masses.
+            jets: Include a direction for each physical value.
+
+        Returns:
+            Strain scales, sample distances and SE(2) inertia matrices.
+        """
+        if parameters is None and not jets:
+            return self.scales, self.points, self.masses
+        inputs = []
+        for name, default in (
+            ("segment_lengths", self.lengths),
+            ("weighted_masses", self.weighted),
+        ):
+            x = default if parameters is None else getattr(parameters, name)
+            if (
+                not isinstance(x, wp.array)
+                or x.shape != default.shape
+                or x.device != self.device
+                or not x.is_contiguous
+                or (x.dtype != wp.float64 and not (jets and x.dtype == J.scalar))
+            ):
+                raise ValueError(f"Incompatible {name} for PlanarPCS")
+            inputs.append(seeded(x) if jets else x)
+        scalar = J.scalar if jets else wp.float64
+        matrix = J.mat33 if jets else wp.mat33d
+        outputs = [
+            wp.empty(x.shape, dtype=dtype, device=self.device, requires_grad=not jets)
+            for x, dtype in (
+                (self.scales, scalar),
+                (self.points, scalar),
+                (self.masses, matrix),
+            )
+        ]
+        wp.launch(
+            _physical_operands(jets),
+            self.points.shape,
+            [*inputs, self.normalized, self.scale_rotation],
+            outputs,
+            device=self.device,
+        )
+        return outputs
 
     def _empty(self, shape, dtype=wp.float64):
         """Allocate an output with independent primal and adjoint storage.
@@ -484,12 +616,13 @@ class PlanarRecording:
         """
         return wp.empty(shape, dtype=dtype, device=self.device, requires_grad=True)
 
-    def _layout(self, q, v, include_inertia, retain_kinematics):
+    def _layout(self, q, v, include_inertia, retain_kinematics, designs):
         """Compile one dense descriptor with disjoint primal and adjoint views.
 
         Args:
             q: Configuration array defining the input contract.
             v: Velocity array with the same packed shape.
+            designs: Number of separately bound physical operand sets.
             include_inertia: Reserve the inertia matrix and its composite blocks.
             retain_kinematics: Store world poses for subsequent sampling.
 
@@ -554,14 +687,36 @@ class PlanarRecording:
                 # RecordedLayout identifies workspace pointers by their FP64 owner.
                 view._ref = arena.values
             setattr(frame, name, view)
-        return RecordedLayout([frame], [frame.q, frame.v], arena, outputs)
+        inputs = [frame.q, frame.v]
+        frames = []
+        for _ in range(designs):
+            row = _PlanarFrame()
+            for name in _PlanarFrame.vars:
+                setattr(row, name, getattr(frame, name))
+            for name in ("scales", "points", "masses"):
+                value = recorded_placeholder(getattr(frame, name))
+                inputs.append(value)
+                setattr(row, name, value)
+            frames.append(row)
+        return RecordedLayout(frames or [frame], inputs, arena, outputs)
 
-    def record(self, q, v, *, include_inertia=True, retain_kinematics=False):
+    def record(
+        self,
+        q,
+        v,
+        *,
+        include_inertia=True,
+        retain_kinematics=False,
+        parameters=(),
+        nodes_only=False,
+    ):
         """Record body motion and generalized forces with optional inertia.
 
         Args:
             q: Dense generalized configurations.
             v: Dense generalized velocities.
+            parameters: Optional physical operands per world.
+            nodes_only: Stop at the segment entrances for standalone sampling.
             include_inertia: Compute the full operator for ordinary recordings
                 and for VJPs with an inertia seed.
             retain_kinematics: Store boundary poses for record_from().
@@ -571,13 +726,23 @@ class PlanarRecording:
             sample history. Each call owns fresh storage.
         """
         batch, width = q.shape
-        key = (batch, include_inertia, retain_kinematics)
+        if parameters and all(p is parameters[0] for p in parameters):
+            parameters = parameters[:1] if parameters[0] is not None else ()
+        designs = len(parameters)
+        key = (batch, include_inertia, retain_kinematics, designs)
         if key not in self._layouts:
-            self._layouts[key] = self._layout(q, v, include_inertia, retain_kinematics)
-        frames, outputs = self._layouts[key].bind([q, v])
+            self._layouts[key] = self._layout(
+                q, v, include_inertia, retain_kinematics, designs
+            )
+        inputs = [q, v]
+        for design in parameters:
+            inputs.extend(self.prepare_physical_operands(design, jets=False))
+        frames, outputs = self._layouts[key].bind(inputs)
         wp.launch(_segment_motion, batch, [frames], device=self.device)
         if include_inertia or retain_kinematics:
             wp.launch(_boundary_columns, (batch, width), [frames], device=self.device)
+        if nodes_only:
+            return None, (frames, q.shape)
         wp.launch(_integrate, (batch, self.count), [frames], device=self.device)
         wp.launch(_composite, batch, [frames], device=self.device)
         terms = outputs[0]
@@ -594,18 +759,20 @@ class PlanarRecording:
             s: Reference distances from the base in meters.
 
         Returns:
-            Device arrays of segment indices and distances from their entrances.
+            Device arrays of segment indices and fractions of segment length.
         """
         indices = np.minimum(np.searchsorted(self.ends, s, side="left"), self.count - 1)
         local = np.asarray(s) - np.r_[0.0, self.ends[:-1]][indices]
-        return array(indices, self.device), array(local, self.device)
+        return array(indices, self.device), array(
+            local / np.diff(np.r_[0.0, self.ends])[indices], self.device
+        )
 
     def sample(self, nodes, locations, *, pose_only):
         """Record planar samples on the same tape as their boundary states.
 
         Args:
             nodes: Packed recording and state shape from a call retaining kinematics.
-            locations: Segment indices and physical distances within those segments.
+            locations: Segment indices and fractions of segment length.
             pose_only: Omit Jacobian storage and evaluation.
 
         Returns:

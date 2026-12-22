@@ -5,7 +5,6 @@ transports one column of the body Jacobian through the same Magnus increments
 as the ordinary evaluator. Two additional columns carry motion and gravity.
 """
 
-from dataclasses import dataclass
 from typing import Any
 
 import warp as wp
@@ -24,6 +23,8 @@ from .common import (
     J,
     RotationJacobianCoefficients,
     action_entry,
+    as_jet,
+    model_at,
     rotation_coefficient_jets,
     rotation_slope_jets,
     seeded,
@@ -44,27 +45,6 @@ class SpatialVectorJet:
 
     w: J.vec3
     u: J.vec3
-
-
-@dataclass(frozen=True, slots=True)
-class RodJetParameters:
-    """Optional physical operands shared by spatial PCS and GVS calls.
-
-    Supply contiguous FP64 values or directional Jets in the recorder layout.
-    Omitted operands use the authored rod values. If length changes, supply
-    consistent length-scaled basis values and integrated masses as needed.
-
-    Attributes:
-        segment_lengths: Physical lengths, one per segment.
-        link_basis_z1_values: Sparse basis values at the first Magnus nodes.
-        link_basis_z2_values: Sparse basis values at the second Magnus nodes.
-        weighted_masses: Integrated sectional inertias, six or 36 entries per point.
-    """
-
-    segment_lengths: wp.array | None = None
-    link_basis_z1_values: wp.array | None = None
-    link_basis_z2_values: wp.array | None = None
-    weighted_masses: wp.array | None = None
 
 
 @wp.struct
@@ -390,15 +370,15 @@ def _sample_strain(
             if i >= 0:
                 if node == 0:
                     for row in range(6):
-                        value = J.constant(model.joint_basis[segment * 6 + row, local])
+                        value = as_jet(model.joint_basis[segment * 6 + row, local])
                         x = accumulate(x, row, q[environment, i + offset] * value)
                         xd = accumulate(xd, row, v[environment, i + base] * value)
                 else:
                     row = model.link_basis_rows[segment, local]
                     if row >= 0:
-                        value = model.link_basis_z1_values[item, local]
+                        value = as_jet(model.link_basis_z1_values[item, local])
                         if node == 2:
-                            value = model.link_basis_z2_values[item, local]
+                            value = as_jet(model.link_basis_z2_values[item, local])
                         x = accumulate(x, row, q[environment, i + offset] * value)
                         xd = accumulate(xd, row, v[environment, i + base] * value)
     return x, xd, xdd
@@ -800,7 +780,7 @@ def transform_cell(
 
 @wp.kernel
 def cell_transforms(
-    model: RodJetData,
+    models: Any,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     transforms: wp.array3d[SpatialVectorJet],
@@ -812,7 +792,7 @@ def cell_transforms(
     their time derivatives. The remaining slots hold local velocity sources.
 
     Args:
-        model: Spatial rod geometry, strain data and coordinate maps.
+        models: Spatial rod geometry, strain data and coordinate maps.
         q: Configuration Jets, one row per state and direction.
         v: Generalized velocity Jets in the same row order.
         transforms: Output maps indexed by row, item and slot.
@@ -821,6 +801,7 @@ def cell_transforms(
         None. Stores the transform, time derivative and local sources.
     """
     environment, item = wp.tid()
+    model = model_at(models, environment)
     transform_cell(model, q, v, transforms, environment, item)
 
 
@@ -917,7 +898,7 @@ def propagate_column(
 
 @wp.kernel
 def propagate(
-    model: RodJetData,
+    models: Any,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     transforms: wp.array3d[SpatialVectorJet],
@@ -927,7 +908,7 @@ def propagate(
     """Compose the cell maps, including the product rule for acceleration.
 
     Args:
-        model: Spatial rod geometry, strain data and coordinate maps.
+        models: Spatial rod geometry, strain data and coordinate maps.
         q: Configuration Jets, one row per state and direction.
         v: Generalized velocity Jets in the same row order.
         transforms: Joint and cell maps indexed by row, item and slot.
@@ -952,6 +933,7 @@ def propagate(
         environment = lane - v.shape[0] * (n + 1)
     elif column == n:
         column = n + 1
+    model = model_at(models, environment)
     propagate_column(model, q, v, transforms, history, environment, column)
 
 
@@ -1059,7 +1041,7 @@ def _inertia_column(
 
 @wp.kernel
 def _apply_inertia_action(
-    model: RodJetData,
+    models: Any,
     history: wp.array3d[SpatialVectorJet],
     action: InertiaAction,
     include_gravity: bool,
@@ -1067,7 +1049,7 @@ def _apply_inertia_action(
     """Prepare the signed inertia column before local wrench evaluation.
 
     Args:
-        model: Spatial rod data used for the mass point layout.
+        models: Shared or per-direction rod data for this projection.
         history: Body columns by direction and mass point.
         action: Generalized vector and its optional directions.
         include_gravity: Add gravity for inverse dynamics.
@@ -1106,16 +1088,14 @@ def _acceleration_wrench(
 
 
 @wp.kernel
-def _prepare_forces(
-    model: RodJetData, history: wp.array3d[SpatialVectorJet], columns: int
-):
+def _prepare_forces(models: Any, history: wp.array3d[SpatialVectorJet], columns: int):
     """Replace velocity and gravity at each mass point with their local wrenches.
 
     Transport has finished. Each thread reads only its own column and, for
     bias, the separate acceleration column. The Jacobian stays intact.
 
     Args:
-        model: Spatial rod data with weighted inertias.
+        models: Spatial rod data with weighted inertias.
         history: Body quantities indexed by row, mass point and column.
         columns: One for inertia action alone, two to include velocity bias.
 
@@ -1123,6 +1103,7 @@ def _prepare_forces(
         None. Stores the two wrenches for reuse by every projection row.
     """
     component, environment, point = wp.tid()
+    model = model_at(models, environment)
     column = history.shape[2] - 1 - columns + component
     history[environment, point, column] = _local_wrench(
         model, history, environment, point, column
@@ -1197,7 +1178,7 @@ def _primal_terms(
 
 @wp.kernel
 def project(
-    model: RodJetData,
+    models: Any,
     history: wp.array3d[SpatialVectorJet],
     inertia: wp.array3d[wp.float64],
     bias: wp.array2d[wp.float64],
@@ -1209,7 +1190,7 @@ def project(
     """Project inertia, convective wrench and signed gravity onto each column.
 
     Args:
-        model: Weighted inertias and geometry.
+        models: Weighted inertias and geometry.
         history: Body columns and prepared bias and gravity wrenches.
         inertia: Destination mass matrices.
         bias: Destination velocity bias vectors.
@@ -1222,6 +1203,7 @@ def project(
         None. Writes each value and its directional derivative.
     """
     environment, i, j = wp.tid()
+    model = model_at(models, environment)
     velocity_count = gravity.shape[1]
     if not bias:
         j = velocity_count + 1
@@ -1247,8 +1229,6 @@ def physical_operand(parameters, name, default):
     if parameters is None:
         return default
     x = getattr(parameters, name)
-    if x is None and isinstance(parameters, RodJetParameters):
-        return default
     if (
         not isinstance(x, wp.array)
         or x.dtype not in (wp.float64, J.scalar)
@@ -1359,3 +1339,14 @@ def schedule(record, model, q, v, outputs, states, *, action, primal=None):
         history,
         *outputs,
     )
+
+
+for _stage in (
+    cell_transforms,
+    propagate,
+    _apply_inertia_action,
+    _prepare_forces,
+    project,
+):
+    wp.overload(_stage, {"models": RodJetData})
+    wp.overload(_stage, {"models": wp.array[RodJetData]})

@@ -5,11 +5,8 @@ native Warp arrays. The kernels below also support custom launch schedules.
 
 ## Native recorded differentiation
 
-To differentiate physical parameters, call `validate()` on
-`GVSDesignParameters` or `GVSDesignParametersBatch` after edits and pass
-`parameters=design.prepare()` to `dynamics.record` inside the tape.
-Shared parameters accumulate gradients across rods. Material points stay
-at the same fraction of each segment as its length changes.
+See [Vary geometry and material](index.md#vary-geometry-and-material) for
+physical inputs, material response and gradients shared by the rod families.
 
 Use `DifferentiableGVSMaterial.evaluate(q_internal=...)` for material response.
 For a floating base, omit the base pose from this input. For repeated gradients,
@@ -69,12 +66,6 @@ to apply controls directly. The two operations can share the strain
 workspace when their launches do not overlap.
 
 ## API reference
-
-::: soromox.execution.warp.gvs.parameters
-    options:
-      show_root_heading: false
-      heading_level: 3
-      members: [GVSDesignParameters, GVSDesignParametersBatch]
 
 ::: soromox.execution.warp.gvs.material
     options:

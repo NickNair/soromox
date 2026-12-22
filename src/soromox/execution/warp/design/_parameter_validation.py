@@ -35,12 +35,12 @@ def _validate(
         if not wp.isfinite(d.cross_section_coefficients[s, j]):
             result = result | (1 << 2)
     for q in range(d.sectional_inertia.shape[1]):
-        for a in range(6):
-            for b in range(6):
+        for a in range(d.tip_inertia.shape[1]):
+            for b in range(d.tip_inertia.shape[1]):
                 if not wp.isfinite(d.sectional_inertia[s, q, a, b]):
                     result = result | (1 << 6)
-    for a in range(6):
-        for b in range(6):
+    for a in range(d.tip_inertia.shape[1]):
+        for b in range(d.tip_inertia.shape[1]):
             if not wp.isfinite(d.tip_inertia[s, a, b]):
                 result = result | (1 << 7)
     # Constant and linear profiles attain their extrema at the endpoints.
@@ -110,7 +110,7 @@ def _validate(
     status[i] = result
 
 
-class GVSParameterValidation:
+class RodParameterValidation:
     """Reuse descriptors while checking current physical values on their device."""
 
     def __init__(self, parameters):
@@ -124,7 +124,7 @@ class GVSParameterValidation:
         """
         self.parameters = tuple(parameters)
         self.device = self.parameters[0].device
-        self.frames = []
+        self.designs = []
         self.bindings = ParameterBindings(
             self.parameters,
             self.parameters[0].parameter_names,
@@ -133,7 +133,7 @@ class GVSParameterValidation:
         )
         work = []
         for i, p in enumerate(self.parameters):
-            frame = _DesignData()
+            design = _DesignData()
             for name in (
                 *p.parameter_names,
                 "profile_starts",
@@ -144,12 +144,12 @@ class GVSParameterValidation:
                 "torsion_law",
                 "normalized_points",
             ):
-                setattr(frame, name, getattr(p, name))
-            self.frames.append(frame)
+                setattr(design, name, getattr(p, name))
+            self.designs.append(design)
             work.extend((i, s) for s in range(p.segments))
         self.work = wp.array(work, dtype=wp.vec2i, device=self.device)
         self.status = wp.empty(len(work), dtype=wp.int32, device=self.device)
-        self.descriptors = wp.array(self.frames, dtype=_DesignData, device=self.device)
+        self.descriptors = wp.array(self.designs, dtype=_DesignData, device=self.device)
 
     def validate(self):
         """Check contracts and all current physical values with one status readback.
@@ -160,7 +160,7 @@ class GVSParameterValidation:
         Raises:
             ValueError: If a leaf changes its contract or violates a physical domain.
         """
-        self.bindings.update(self.frames, self.descriptors)
+        self.bindings.update(self.designs, self.descriptors)
         wp.launch(
             _validate,
             self.work.size,

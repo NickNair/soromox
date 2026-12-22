@@ -919,12 +919,20 @@ class RecordedDynamicsBatch:
 
     _dense = False
 
-    def __init__(self, evaluators, *, retain_kinematics=False, include_inertia=True):
+    def __init__(
+        self,
+        evaluators,
+        *,
+        retain_kinematics=False,
+        include_inertia=True,
+        nodes_only=False,
+    ):
         """Cache a packed schedule for heterogeneous dynamics evaluators.
 
         Args:
             evaluators (Sequence[RecordedDynamics]): Single-rod evaluators on
                 one Warp device. Sizes and base types may differ.
+            nodes_only: Stop at the node Jacobians for standalone kinematics.
             retain_kinematics (bool): Return node Jacobians and inverse adjoints
                 for evaluating poses and Jacobians at material points.
             include_inertia: Compute and retain inertia columns. Dense force
@@ -950,6 +958,11 @@ class RecordedDynamicsBatch:
         for evaluator in self.evaluators:
             buffers, work = evaluator._recording_layout(include_inertia)
             shapes.append(buffers)
+            if nodes_only:
+                # Sampling requires the node Jacobians, but no acceleration,
+                # mass action or generalized force projection.
+                last = _STAGES.index(_transport_chain) + 1
+                work = (*work[:last], *((0,) * (len(work) - last)))
             counts.append(work)
         self.schedule = RecordedSchedule(
             _RecordedDynamicsData,

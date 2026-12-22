@@ -1,8 +1,9 @@
-"""Physical GVS leaves, validation and prepared operand ownership."""
+"""Physical rod leaves, validation and prepared operand ownership."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 
 import numpy as np
@@ -15,25 +16,28 @@ from soromox.execution.warp.common.recorded import (
     RecordedGradientGroup,
     RecordedLayout,
     RecordedSchedule,
+    recorded_descriptors,
     recorded_placeholder,
     recorded_view,
 )
-from soromox.execution.warp.rod.jets import J, seeded
+from soromox.execution.warp.pcs.operands import recorded_dynamics_operands
+from soromox.execution.warp.rod.jets import J
 
 from ._parameter_kernels import (
     _KERNELS,
     _DesignData,
+    _DesignJVPData,
     _geometry_jvp,
     _inertias_jvp,
     _passive_jvp,
     _refresh_forward_inputs,
     _sections_jvp,
 )
-from ._parameter_validation import GVSParameterValidation
+from ._parameter_validation import RodParameterValidation
 
 
 @dataclass(frozen=True)
-class PreparedGVSParameters:
+class PreparedRodParameters:
     """References to derived FP64 physical operands.
 
     prepare() computes fresh derived values and shares constant bases.
@@ -45,7 +49,8 @@ class PreparedGVSParameters:
         segment_lengths: Physical lengths (S,) [m]. Recorded bundles alias the length input.
         link_basis_z1_values: Length-scaled sparse basis samples at first cell nodes.
         link_basis_z2_values: Length-scaled sparse basis samples at second cell nodes.
-        weighted_masses: Integrated sectional inertia, (mass points, 6 or 36).
+        weighted_masses: Diagonal or full sectional inertia with 3 or 9 entries
+            per planar point and 6 or 36 per spatial point.
         stiffness: Projected elastic operator (N, N).
         damping: Projected viscous operator (N, N).
         link_basis: Dense quadrature strain bases in the model's canonical layout.
@@ -94,7 +99,7 @@ class PreparedGVSParameters:
             object.__setattr__(result, "link_basis", parameter.raw_basis)
         return result
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> wp.array:
         """Materialize and cache an accessed physical workspace operand.
 
         Args:
@@ -112,7 +117,7 @@ class PreparedGVSParameters:
         object.__setattr__(self, name, value)
         return value
 
-    def binding(self, name):
+    def binding(self, name: str) -> wp.array | RecordedArray:
         """Expose a prepared operand to a packed stage without unnecessary wrappers.
 
         Args:
@@ -127,7 +132,7 @@ class PreparedGVSParameters:
         """
         return self.bindings((name,))[0]
 
-    def bindings(self, names):
+    def bindings(self, names: Sequence[str]) -> tuple[wp.array | RecordedArray, ...]:
         """Resolve several physical operands from the same recording.
 
         Args:
@@ -179,19 +184,21 @@ class PreparedGVSParameters:
         return {field.name: getattr(self, field.name) for field in fields(self)}
 
 
-class GVSDesignParameters:
-    """Physical GVS parameters with native Warp gradients and reusable topology.
+class RodDesignParameters:
+    """Physical rod parameters with native Warp gradients and reusable topology.
 
-    Supports constant/linear profiles for solid and hollow circles, rectangles
-    and ellipses with the model's supported shear/torsion law.
+    PlanarPCS and PCS use circular sections of constant radius. GVS also
+    supports linear profiles, hollow sections, rectangles and ellipses with
+    the model's shear and torsion law.
     Profile dimensions are radius, rectangle height/width, or ellipse semi-axes,
     followed by wall thickness or the inner semiaxes of a hollow ellipse.
     Supply material constants explicitly because the projected matrices do not
     determine the original moduli. The joint matrices stay fixed. S is the
-    segment count and Q the padded interior quadrature count.
+    segment count, Q the padded interior quadrature count and D the twist
+    dimension (3 for planar and 6 for spatial rods).
 
     Attributes:
-        model: Canonical GVS model supplying fixed topology, basis, quadrature and
+        model: Canonical rod model supplying fixed topology, basis, quadrature and
             profile layouts.
         device: Warp device owning all parameter arrays and derived operands.
         length: FP64 segment lengths (S,) [m].
@@ -202,9 +209,10 @@ class GVSDesignParameters:
         young_modulus: FP64 Young's moduli (S,) [Pa].
         shear_modulus: FP64 shear moduli (S,) [Pa].
         material_damping: FP64 Kelvin–Voigt viscosities (S,) [Pa s].
-        sectional_inertia: FP64 explicit sectional spatial inertias (S, Q, 6, 6),
+        has_full_inertia: Whether to store full inertia matrices and include tip entries.
+        sectional_inertia: FP64 explicit sectional inertias (S, Q, D, D),
             differentiable in full layouts where the authored mask selects them.
-        tip_inertia: FP64 attached tip spatial inertias (S, 6, 6), differentiable in
+        tip_inertia: FP64 attached tip inertias (S, D, D), differentiable in
             full layouts.
     """
 
@@ -218,7 +226,7 @@ class GVSDesignParameters:
         and validation use host values.
 
         Args:
-            model (GVS): Canonical GVS model defining topology, profile layout, basis
+            model (PlanarPCS | PCS | GVS): Canonical rod model defining topology, profile layout, basis
                 and quadrature.
             young_modulus (float | array_like): Young's modulus [Pa], positive scalar or one value per
                 segment.
@@ -237,14 +245,21 @@ class GVSDesignParameters:
             NotImplementedError: If a section profile is neither constant nor linear.
         """
         self.model = model
-        packed = model.params._pack(model.structure)
+        gvs = hasattr(model, "_supports_warp_strain")
+        if not gvs and not hasattr(model, "active_strain_indices"):
+            raise TypeError("Expected PlanarPCS, PCS or GVS")
+        packed = model.params._pack(model.structure) if gvs else model.params
         self.device = wp.get_device(device)
         self.segments = int(model.num_segments)
-        self.points = int(model.max_num_integration_points) - 2
+        self.points = (
+            int(model.max_num_integration_points) - 2
+            if gvs
+            else int(model.num_gauss_points)
+        )
         self.cells = self.points + 1
         self.internal = int(model.num_internal_dofs)
         self.scale_rotations = bool(model.scale_rotational_basis_by_length)
-        self.full = model.weighted_inertias.shape[-1] == 36
+        self.has_full_inertia = model.weighted_inertias.shape[-1] in (9, 36)
 
         def array(value, *, grad=False, integer=False):
             """Stage physical values or upload fixed model metadata.
@@ -281,63 +296,96 @@ class GVSDesignParameters:
                 name,
                 array(np.broadcast_to(np.asarray(value), (self.segments,)), grad=True),
             )
-        self.normalized_points = array(model.integration_points[:, 1:-1])
-        self.normalized_weights = array(model.integration_weights[:, 1:-1])
-        self.raw_basis = array(model.B_Xs[:, 1:-1])
-        self.rows = array(model.link_basis_rows, integer=True)
-        # Only fixed bases contribute to the constant material projection.
-        # General fields project the prepared physical diagonals at run time.
-        mapping = np.asarray(model.link_global_to_local).copy()
-        for i, segment in enumerate(model.structure.segments):
-            if segment.basis is None:
-                mapping[i] = -1
-        self.mapping = array(mapping, integer=True)
-        raw = []
-        for values in (model.scaled_B_Z1_values, model.scaled_B_Z2_values):
-            values = np.asarray(values).copy()
-            if self.scale_rotations:
-                for s in range(self.segments):
-                    for j, row in enumerate(np.asarray(model.link_basis_rows)[s]):
-                        if 0 <= row < 3:
-                            values[s, :, j] *= np.asarray(model.segment_lengths)[s]
-            raw.append(array(values.reshape(self.segments * self.cells, -1)))
-        self.raw_z1, self.raw_z2 = raw
-        starts = np.full((self.segments, 4), -1, dtype=np.int32)
-        counts = np.zeros_like(starts)
-        geometries, hollows, shears, torsions = [], [], [], []
-        for s, segment in enumerate(model.structure.segments):
-            link = segment.link
-            geometry = int(link.cross_section_geometry)
-            geometries.append(geometry)
-            explicit_inner = (
-                geometry == 2
-                and link.hollow
-                and len(link.cross_section_profile_types) == 4
-            )
-            hollows.append(2 if explicit_inner else int(link.hollow))
-            shears.append(
-                int(link.constitutive_law.transverse_shear.value == "effective_area")
-            )
-            torsions.append(int(link.constitutive_law.torsion.value == "saint_venant"))
-            offset = 0
-            for dim, (kind, count) in enumerate(
-                zip(
-                    link.cross_section_profile_types,
-                    link.cross_section_profile_parameter_counts,
-                    strict=True,
+        if gvs:
+            self.normalized_points = array(model.integration_points[:, 1:-1])
+            self.normalized_weights = array(model.integration_weights[:, 1:-1])
+            self.raw_basis = array(model.B_Xs[:, 1:-1])
+            rows = np.asarray(model.link_basis_rows)
+            # Only fixed bases contribute to the constant material projection.
+            # General fields project the prepared physical diagonals at run time.
+            mapping = np.asarray(model.link_global_to_local).copy()
+            for i, segment in enumerate(model.structure.segments):
+                if segment.basis is None:
+                    mapping[i] = -1
+            self.mapping = array(mapping, integer=True)
+            raw = []
+            for values in (model.scaled_B_Z1_values, model.scaled_B_Z2_values):
+                values = np.asarray(values).copy()
+                if self.scale_rotations:
+                    for s in range(self.segments):
+                        for j, row in enumerate(rows[s]):
+                            if 0 <= row < 3:
+                                values[s, :, j] *= np.asarray(model.segment_lengths)[s]
+                raw.append(array(values.reshape(self.segments * self.cells, -1)))
+            self.raw_z1, self.raw_z2 = raw
+            starts = np.full((self.segments, 4), -1, dtype=np.int32)
+            counts = np.zeros_like(starts)
+            geometries, hollows, shears, torsions = [], [], [], []
+            for s, segment in enumerate(model.structure.segments):
+                link = segment.link
+                geometry = int(link.cross_section_geometry)
+                geometries.append(geometry)
+                explicit_inner = (
+                    geometry == 2
+                    and link.hollow
+                    and len(link.cross_section_profile_types) == 4
                 )
-            ):
-                if kind not in ("constant", "linear") or count != (
-                    1 if kind == "constant" else 2
-                ):
-                    raise NotImplementedError(
-                        "Design gradients require constant or linear section profiles"
+                hollows.append(2 if explicit_inner else int(link.hollow))
+                shears.append(
+                    int(
+                        link.constitutive_law.transverse_shear.value == "effective_area"
                     )
-                target = (
-                    2 if link.hollow and dim == (1 if geometry == 0 else 2) else dim
                 )
-                starts[s, target], counts[s, target] = offset, count
-                offset += count
+                torsions.append(
+                    int(link.constitutive_law.torsion.value == "saint_venant")
+                )
+                offset = 0
+                for dim, (kind, count) in enumerate(
+                    zip(
+                        link.cross_section_profile_types,
+                        link.cross_section_profile_parameter_counts,
+                        strict=True,
+                    )
+                ):
+                    if kind not in ("constant", "linear") or count != (
+                        1 if kind == "constant" else 2
+                    ):
+                        raise NotImplementedError(
+                            "Design gradients require constant or linear section profiles"
+                        )
+                    target = (
+                        2 if link.hollow and dim == (1 if geometry == 0 else 2) else dim
+                    )
+                    starts[s, target], counts[s, target] = offset, count
+                    offset += count
+        else:
+            # Constant strain has one unit basis column per active component.
+            # Use the same local column order as the spatial recorder.
+            op = recorded_dynamics_operands(model, self.device)
+            rows = op.link_basis_rows
+            self.mapping = array(op.link_global_to_local, integer=True)
+            grid = (self.segments, self.points)
+            self.normalized_points = array(
+                np.broadcast_to(np.asarray(model.integration_points)[1:-1], grid)
+            )
+            self.normalized_weights = array(
+                np.broadcast_to(np.asarray(model.integration_weights)[1:-1], grid)
+            )
+            basis = np.zeros((*grid, 6, rows.shape[1]))
+            segment, local = np.nonzero(rows >= 0)
+            basis[segment, :, rows[segment, local], local] = 1.0
+            self.raw_basis = array(basis)
+            samples = np.repeat((rows >= 0)[:, None, :], self.cells, axis=1)
+            self.raw_z1, self.raw_z2 = (
+                array(samples.reshape(-1, rows.shape[1])) for _ in range(2)
+            )
+            starts = np.full((self.segments, 4), -1, dtype=np.int32)
+            counts = np.zeros_like(starts)
+            starts[:, 0], counts[:, 0] = 0, 1
+            geometries, hollows, shears, torsions = (
+                [0] * self.segments for _ in range(4)
+            )
+        self.rows = array(rows, integer=True)
         self.profile_starts, self.profile_counts = (
             array(starts, integer=True),
             array(counts, integer=True),
@@ -347,20 +395,22 @@ class GVSDesignParameters:
         ]
         self._profile_layout = starts, counts, geometries, hollows
         # Joint contributions are independent of link geometry and material.
-        jm = np.asarray(model.joint_local_to_global)
         jk, jd = (
             np.zeros((self.internal, self.internal)),
             np.zeros((self.internal, self.internal)),
         )
-        for s in range(self.segments):
-            for a, i in enumerate(jm[s]):
-                for b, j in enumerate(jm[s]):
-                    if i >= 0 and j >= 0:
-                        jk[i, j] += np.asarray(packed.joint.stiffness)[s, a, b]
-                        jd[i, j] += np.asarray(packed.joint.damping)[s, a, b]
+        if gvs:
+            jm = np.asarray(model.joint_local_to_global)
+            for s in range(self.segments):
+                for a, i in enumerate(jm[s]):
+                    for b, j in enumerate(jm[s]):
+                        if i >= 0 and j >= 0:
+                            jk[i, j] += np.asarray(packed.joint.stiffness)[s, a, b]
+                            jd[i, j] += np.asarray(packed.joint.damping)[s, a, b]
         self.joint_stiffness, self.joint_damping = array(jk), array(jd)
         custom = packed.link.sectional_inertia
-        shape = (self.segments, self.points, 6, 6)
+        dim = 3 if model.is_planar else 6
+        shape = (self.segments, self.points, dim, dim)
         mask = np.zeros(self.segments, dtype=np.int32)
         if custom is not None:
             custom = np.asarray(custom)
@@ -375,14 +425,17 @@ class GVSDesignParameters:
         else:
             custom = np.zeros(shape)
         tip = packed.link.tip_inertia
-        self.sectional_inertia = array(custom, grad=self.full)
+        self.sectional_inertia = array(custom, grad=self.has_full_inertia)
         self.inertia_mask = array(mask, integer=True)
         self.tip_inertia = array(
-            np.zeros((self.segments, 6, 6)) if tip is None else tip, grad=self.full
+            np.zeros((self.segments, dim, dim)) if tip is None else tip,
+            grad=self.has_full_inertia,
         )
         # One owner per physical object lets Tape.reset clear all native leaf
         # adjoints together while each named leaf keeps its own disjoint values.
-        names = self.parameter_names if self.full else self.parameter_names[:6]
+        names = (
+            self.parameter_names if self.has_full_inertia else self.parameter_names[:6]
+        )
         shapes = [getattr(self, name).shape for name in names]
         packed = np.concatenate([getattr(self, name).reshape(-1) for name in names])
         self._leaf_storage = wp.array(
@@ -419,8 +472,8 @@ class GVSDesignParameters:
             "physical": self.normalized_points.shape,
             "integration_weights": self.normalized_points.shape,
             "masses": (
-                self.segments * (self.points + int(self.full)),
-                36 if self.full else 6,
+                self.segments * (self.points + int(self.has_full_inertia)),
+                dim**2 if self.has_full_inertia else dim,
             ),
             "stiffness": (self.internal, self.internal),
             "damping_matrix": (self.internal, self.internal),
@@ -428,7 +481,6 @@ class GVSDesignParameters:
         # Basis samples depend on the design only when an angular column
         # is scaled by length. Otherwise the read-only outputs can alias
         # their original arrays, just as segment_lengths aliases length.
-        rows = np.asarray(model.link_basis_rows)
         self._scale_basis = self.scale_rotations and bool(
             np.any((rows >= 0) & (rows < 3))
         )
@@ -463,7 +515,7 @@ class GVSDesignParameters:
 
         Args:
             validated: Optional leaf tuple whose shape, precision and device were just
-                checked by this query's GVSParameterValidation. Adjoint, alias, stride
+                checked by this query's RodParameterValidation. Adjoint, alias, stride
                 and `retain_grad` checks still run. None checks every contract here.
 
         Returns:
@@ -497,7 +549,7 @@ class GVSDesignParameters:
                 return None
         return (
             (self._leaf_storage,)
-            if self.full
+            if self.has_full_inertia
             else (self._leaf_storage, self.sectional_inertia, self.tip_inertia)
         )
 
@@ -515,120 +567,45 @@ class GVSDesignParameters:
                 values, or violates positive material/dimension and cavity constraints.
         """
         if self._validation is None:
-            self._validation = GVSParameterValidation([self])
+            self._validation = RodParameterValidation([self])
         self._validation.validate()
 
-    def prepare_jvp(self, **directions: wp.array) -> PreparedGVSParameters:
-        """Propagate one physical direction through the derived rod operands.
+    def prepare_jvp(
+        self,
+        *,
+        directions: Sequence[dict[str, wp.array]] | None = None,
+        **seeds: wp.array,
+    ) -> PreparedRodParameters | list[PreparedRodParameters]:
+        """Prepare one or more physical directions for the same design.
 
         Args:
-            **directions: Contiguous FP64 arrays named after active physical
-                leaves, with matching shapes and device. Missing directions
-                default to zero.
+            directions: Sequence of dictionaries of leaf directions. Each dictionary
+                defines one independent seed. Pass this or keyword seeds.
+            **seeds: FP64 arrays named after active leaves for one direction.
 
         Returns:
-            result (PreparedGVSParameters): Fresh operands for jvp calls.
-                Each varying operand carries its value and one derivative.
-
-        Raises:
-            ValueError: If a leaf is invalid or a direction is unknown,
-                inactive or incompatible with its leaf.
-            RuntimeError: If a Warp tape is active.
+            A prepared bundle for keyword seeds, or a list in direction order.
+            Omitted leaves have zero derivative.
         """
         _require_forward_mode()
         self.validate()
-        names = self.parameter_names if self.full else self.parameter_names[:6]
-        if set(directions).difference(names):
-            raise ValueError("Unknown or inactive physical parameter direction")
-        for key, value in directions.items():
-            _check_array(value, getattr(self, key).shape, self.device)
-        frame, direction = _DesignData(), _DesignData()
-        for name in _DesignData.vars:
-            if not hasattr(self, name):
-                continue
-            x = getattr(self, name)
-            setattr(frame, name, x)
-            if name in self.parameter_names:
-                x = (
-                    directions[name]
-                    if name in directions
-                    else wp.zeros_like(x, requires_grad=False)
-                )
-            setattr(direction, name, x)
-
-        def empty(shape):
-            """Allocate a physical operand on the model device.
-
-            Args:
-                shape: Operand dimensions.
-
-            Returns:
-                An uninitialized array of FP64 Jets.
-            """
-            return wp.empty(shape, dtype=J.scalar, device=self.device)
-
-        mass_diag, elastic_diag, viscous_diag = (
-            empty((*self.normalized_points.shape, 6)) for _ in range(3)
-        )
-        wp.launch(
-            _sections_jvp,
-            dim=(*self.normalized_points.shape, 18),
-            inputs=[frame, direction],
-            outputs=[mass_diag, elastic_diag, viscous_diag],
-            device=self.device,
-        )
-        length = seeded(frame.length, direction.length)
-        z1, z2, basis, points, weights = (
-            empty(x.shape)
-            for x in (
-                frame.raw_z1,
-                frame.raw_z2,
-                frame.raw_basis,
-                frame.normalized_points,
-                frame.normalized_weights,
+        if directions is None:
+            return _prepare_design_jvps([(self, seeds)])[0]
+        if seeds or not directions:
+            raise ValueError(
+                "Supply either keyword seeds or a nonempty sequence of directions"
             )
-        )
-        wp.launch(
-            _geometry_jvp,
-            dim=self.segments,
-            inputs=[frame, length],
-            outputs=[z1, z2, basis, points, weights],
-            device=self.device,
-        )
-        masses = empty(self.workspace_shapes["masses"])
-        wp.launch(
-            _inertias_jvp,
-            dim=masses.shape,
-            inputs=[frame, direction, mass_diag, weights],
-            outputs=[masses],
-            device=self.device,
-        )
-        stiffness, damping = (
-            empty(frame.joint_stiffness.shape),
-            empty(frame.joint_damping.shape),
-        )
-        wp.launch(
-            _passive_jvp,
-            dim=stiffness.shape,
-            inputs=[frame, basis, weights, elastic_diag, viscous_diag],
-            outputs=[stiffness, damping],
-            device=self.device,
-        )
-        return PreparedGVSParameters(
-            length,
-            z1,
-            z2,
-            masses,
-            stiffness,
-            damping,
-            basis,
-            points,
-            weights,
-            elastic_diag,
-            viscous_diag,
-            frame.joint_stiffness,
-            frame.joint_damping,
-        )
+        return _prepare_design_jvps([(self, seed) for seed in directions])
+
+    def refresh(self) -> PreparedRodParameters:
+        """Validate edits and update reusable physical operands outside a tape.
+
+        Returns:
+            Persistent physical values overwritten on the next refresh.
+        """
+        if self._batch is None:
+            self._batch = RodDesignParametersBatch([self])
+        return self._batch.refresh()[0]
 
     def prepare(self):
         """Prepare fresh physical operands with native Warp differentiation.
@@ -640,13 +617,13 @@ class GVSDesignParameters:
         backward completes.
 
         Returns:
-            result (PreparedGVSParameters): Physical operands for this evaluation.
+            result (PreparedRodParameters): Physical operands for this evaluation.
         """
         if self._batch is None:
-            self._batch = GVSDesignParametersBatch([self])
+            self._batch = RodDesignParametersBatch([self])
         return self._batch.prepare()[0]
 
-    def _frame(self, arena, leaves):
+    def _design_data(self, arena, leaves):
         """Build prototype physical bindings and derived workspace views.
 
         Args:
@@ -675,6 +652,93 @@ class GVSDesignParameters:
         return data
 
 
+def _prepare_design_jvps(requests):
+    """Prepare physical values and directional derivatives for a batch of rods.
+
+    Args:
+        requests: Pairs of validated designs and dictionaries of physical seeds.
+
+    Returns:
+        One Jet bundle per request in the supplied order.
+    """
+    if not requests:
+        return []
+    device = requests[0][0].device
+    rows, outputs = [], []
+    for design, seeds in requests:
+        names = (
+            design.parameter_names
+            if design.has_full_inertia
+            else design.parameter_names[:6]
+        )
+        if not isinstance(seeds, dict) or set(seeds).difference(names):
+            raise ValueError("Unknown or inactive physical parameter direction")
+        for key, value in seeds.items():
+            _check_array(value, design._shapes[key], device)
+        if not hasattr(design, "_zero_seeds"):
+            design._zero_seeds = {
+                k: wp.zeros_like(getattr(design, k), requires_grad=False)
+                for k in design.parameter_names
+            }
+        data = _DesignJVPData()
+        primal, seed = _DesignData(), _DesignData()
+        for name in _DesignData.vars:
+            if hasattr(design, name):
+                x = getattr(design, name)
+                setattr(primal, name, x)
+                if name in design._zero_seeds:
+                    x = seeds.get(name, design._zero_seeds[name])
+                setattr(seed, name, x)
+        data.primal, data.seed = primal, seed
+        shapes = {
+            "segment_lengths": design.length.shape,
+            "z1": design.raw_z1.shape,
+            "z2": design.raw_z2.shape,
+            "basis": design.raw_basis.shape,
+            "physical_points": design.normalized_points.shape,
+            "integration_weights": design.normalized_points.shape,
+            "masses": design.workspace_shapes["masses"],
+            "mass_diag": design.workspace_shapes["mass_diag"],
+            "elastic_diag": design.workspace_shapes["elastic_diag"],
+            "viscous_diag": design.workspace_shapes["damping_diag"],
+            "stiffness": design.joint_stiffness.shape,
+            "damping": design.joint_damping.shape,
+        }
+        for name, shape in shapes.items():
+            setattr(data, name, wp.empty(shape, dtype=J.scalar, device=device))
+        rows.append(data)
+        outputs.append(
+            PreparedRodParameters(
+                data.segment_lengths,
+                data.z1,
+                data.z2,
+                data.masses,
+                data.stiffness,
+                data.damping,
+                data.basis,
+                data.physical_points,
+                data.integration_weights,
+                data.elastic_diag,
+                data.viscous_diag,
+                primal.joint_stiffness,
+                primal.joint_damping,
+            )
+        )
+    descriptors = recorded_descriptors(rows, _DesignJVPData, device=device)
+    segments = max(d.segments for d, _ in requests)
+    points = max(d.points for d, _ in requests)
+    width = max(d.internal for d, _ in requests)
+    masses = tuple(max(x) for x in zip(*(f.masses.shape for f in rows), strict=True))
+    for kernel, shape in (
+        (_sections_jvp, (segments, points, 18)),
+        (_geometry_jvp, (segments,)),
+        (_inertias_jvp, masses),
+        (_passive_jvp, (width, width)),
+    ):
+        wp.launch(kernel, (len(rows), *shape), [descriptors], device=device)
+    return outputs
+
+
 _PREPARED_FIELDS = (
     "length",
     "z1",
@@ -690,11 +754,11 @@ _PREPARED_FIELDS = (
 )
 
 
-def _prepared_layout(frames, inputs, arena):
+def _prepared_layout(designs, inputs, arena):
     """Compile physical descriptors and direct named output bindings together.
 
     Args:
-        frames: Prototype physical descriptors, one per unique parameter object.
+        designs: Prototype physical descriptors, one per unique parameter object.
         inputs: Placeholder leaves or packed owners referenced by the descriptors.
         arena: Prototype workspace owning all derived physical operands.
 
@@ -705,9 +769,9 @@ def _prepared_layout(frames, inputs, arena):
     Raises:
         ValueError: If a derived operand does not belong to the preparation workspace.
     """
-    layout = RecordedLayout(frames, inputs, arena, _PREPARED_FIELDS[1:])
+    layout = RecordedLayout(designs, inputs, arena, _PREPARED_FIELDS[1:])
     names = tuple(
-        field.name for field in fields(PreparedGVSParameters)[1 : len(_PREPARED_FIELDS)]
+        field.name for field in fields(PreparedRodParameters)[1 : len(_PREPARED_FIELDS)]
     )
     outputs = []
     for row in layout.outputs:
@@ -728,7 +792,7 @@ def _prepared_layout(frames, inputs, arena):
     return layout, tuple(outputs)
 
 
-class GVSDesignParametersBatch:
+class RodDesignParametersBatch:
     """Prepare shared and independent physical parameters in heterogeneous launches.
 
     Repeated parameter objects are prepared once and their gradients accumulate;
@@ -740,7 +804,7 @@ class GVSDesignParametersBatch:
         """Cache a packed preparation schedule with shared-object deduplication.
 
         Args:
-            parameters (Sequence[GVSDesignParameters | None]): Ordered sequence of GVSDesignParameters or None entries. Non-
+            parameters (Sequence[RodDesignParameters | None]): Ordered sequence of RodDesignParameters or None entries. Non-
                 None objects must share a device; their topology and values may differ.
 
         Returns:
@@ -790,6 +854,41 @@ class GVSDesignParametersBatch:
         self._gradient_group = None
         self._gradient_owners = ()
 
+    def prepare_jvp(
+        self,
+        directions: Sequence[
+            dict[str, wp.array] | Sequence[dict[str, wp.array]] | None
+        ],
+    ) -> list[PreparedRodParameters | list[PreparedRodParameters] | None]:
+        """Prepare independent physical directions in world order.
+
+        Args:
+            directions: One dictionary or sequence of dictionaries per world.
+                Use None for authored rods without a design.
+
+        Returns:
+            One prepared bundle or list of bundles per world. A shared design
+            can receive different directions in each world.
+        """
+        _require_forward_mode()
+        self.validate()
+        requests, layout = [], []
+        for design, seeds in zip(self.parameters, directions, strict=True):
+            if design is None:
+                if seeds is not None:
+                    raise ValueError("A physical direction requires a design")
+                layout.append(None)
+            elif isinstance(seeds, dict):
+                layout.append(len(requests))
+                requests.append((design, seeds))
+            elif seeds:
+                layout.append(slice(len(requests), len(requests) + len(seeds)))
+                requests.extend((design, seed) for seed in seeds)
+            else:
+                raise ValueError("Supply at least one direction per design")
+        bundles = _prepare_design_jvps(requests)
+        return [None if index is None else bundles[index] for index in layout]
+
     def _compile_general(self):
         """Compile independent physical inputs when packed leaf views are unavailable.
 
@@ -801,7 +900,7 @@ class GVSDesignParametersBatch:
             ValueError: If an input changes its authored shape, precision or device.
         """
         arena = self.schedule.arena()
-        frames, inputs = [], []
+        designs, inputs = [], []
         for p in self.unique:
             leaves = {
                 name: recorded_placeholder(getattr(p, name))
@@ -815,9 +914,9 @@ class GVSDesignParametersBatch:
                 ):
                     raise ValueError(f"{name} must preserve its FP64 shape and device")
             inputs.extend(leaves.values())
-            frames.append(p._frame(arena, leaves))
+            designs.append(p._design_data(arena, leaves))
         inputs.extend(self._constant_bases)
-        return _prepared_layout(frames, inputs, arena)
+        return _prepared_layout(designs, inputs, arena)
 
     def _compile_packed(self):
         """Compile physical leaf views relative to one input owner per object.
@@ -828,7 +927,7 @@ class GVSDesignParametersBatch:
             Inactive explicit inertia arrays remain separate checked inputs.
         """
         arena = self.schedule.arena()
-        frames, inputs = [], []
+        designs, inputs = [], []
         for p in self.unique:
             owner = recorded_placeholder(p._leaf_storage)
             inputs.append(owner)
@@ -840,9 +939,9 @@ class GVSDesignParametersBatch:
             for name in p.parameter_names[len(p._packed_leaves) :]:
                 leaves[name] = recorded_placeholder(getattr(p, name))
                 inputs.append(leaves[name])
-            frames.append(p._frame(arena, leaves))
+            designs.append(p._design_data(arena, leaves))
         inputs.extend(self._constant_bases)
-        return _prepared_layout(frames, inputs, arena)
+        return _prepared_layout(designs, inputs, arena)
 
     def validate(self):
         """Validate unique physical objects in one launch and one status readback.
@@ -855,7 +954,7 @@ class GVSDesignParametersBatch:
         """
         if self.unique:
             if not hasattr(self, "_validation"):
-                self._validation = GVSParameterValidation(self.unique)
+                self._validation = RodParameterValidation(self.unique)
             self._validation.validate()
 
     def refresh(self):
@@ -866,7 +965,7 @@ class GVSDesignParametersBatch:
         replaced. Recorded derivatives must use prepare() and its independent storage.
 
         Returns:
-            result (list[PreparedGVSParameters | None]): Persistent bundles in input order.
+            result (list[PreparedRodParameters | None]): Persistent bundles in input order.
                 Shared objects and None entries keep their positions.
 
         Raises:
@@ -891,22 +990,22 @@ class GVSDesignParametersBatch:
         Returns:
             None. Initializes persistent primal-only workspace and descriptors once.
         """
-        if hasattr(self, "_forward_frames"):
+        if hasattr(self, "_forward_designs"):
             return
         self._forward_arena = RecordedArena(
             self.schedule.size, device=self.device, requires_grad=False
         )
-        self._forward_frames = []
+        self._forward_designs = []
         for p in self.unique:
             leaves = {name: getattr(p, name) for name in p.parameter_names}
             leaves["length"] = wp.empty_like(p.length, requires_grad=False)
-            self._forward_frames.append(p._frame(self._forward_arena, leaves))
+            self._forward_designs.append(p._design_data(self._forward_arena, leaves))
         self._forward_descriptors = wp.array(
-            self._forward_frames, dtype=_DesignData, device=self.device
+            self._forward_designs, dtype=_DesignData, device=self.device
         )
         rows = [
-            tuple(getattr(frame, name) for name in _PREPARED_FIELDS)
-            for frame in self._forward_frames
+            tuple(getattr(design, name) for name in _PREPARED_FIELDS)
+            for design in self._forward_designs
         ]
         self._forward_bundles = self._bundles(rows)
 
@@ -931,8 +1030,8 @@ class GVSDesignParametersBatch:
         recording. Preparation uses native Warp adjoints and independent storage.
 
         Returns:
-            recorded (list[PreparedGVSParameters | None]): Bundles for this recording.
-            forward (list[PreparedGVSParameters | None]): Reusable forward bundles
+            recorded (list[PreparedRodParameters | None]): Bundles for this recording.
+            forward (list[PreparedRodParameters | None]): Reusable forward bundles
                 in the same order.
 
         Raises:
@@ -978,7 +1077,7 @@ class GVSDesignParametersBatch:
             Prepared bundles with repeated objects aliased and None entries preserved.
         """
         shared = {
-            id(p): PreparedGVSParameters(
+            id(p): PreparedRodParameters(
                 *row, joint_stiffness=p.joint_stiffness, joint_damping=p.joint_damping
             )
             for p, row in zip(self.unique, rows, strict=True)
@@ -994,7 +1093,7 @@ class GVSDesignParametersBatch:
         require no launches.
 
         Returns:
-            result (list[PreparedGVSParameters | None]): List of prepared bundles in input
+            result (list[PreparedRodParameters | None]): List of prepared bundles in input
                 order, with None entries preserved. Repeated parameter objects return
                 the same bundle, so their gradients accumulate into shared leaves.
         """
@@ -1039,7 +1138,7 @@ class GVSDesignParametersBatch:
         descriptors, _ = layout.bind(inputs, arena=arena, materialize_outputs=False)
         self.schedule.launch_descriptors(descriptors)
         shared = {
-            id(p): PreparedGVSParameters._recorded(p, outputs[i], arena.values)
+            id(p): PreparedRodParameters._recorded(p, outputs[i], arena.values)
             for i, p in enumerate(self.unique)
         }
         return [None if p is None else shared[id(p)] for p in self.parameters]

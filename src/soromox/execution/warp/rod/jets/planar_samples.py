@@ -2,7 +2,7 @@
 
 import warp as wp
 
-from .common import J, seeded
+from .common import J, model_at, model_rows, seed_states
 from .planar import (
     PlanarRodJetData,
     model_data,
@@ -21,7 +21,7 @@ def _endpoint(
     q: wp.array2d[J.scalar],
     environment: int,
     segment: int,
-    length: wp.float64,
+    length: J.scalar,
     start: J.vec3,
 ):
     """Accumulate an unwrapped world pose and local body tangent.
@@ -41,14 +41,14 @@ def _endpoint(
         segment_strain(model, q, environment, segment)
         + J.constant_vec3(model.reference[segment])
     )
-    coefficients = rotation_coefficients(x[0].value, length * model.eps[0], False)
+    coefficients = rotation_coefficients(x[0].value, length.value * model.eps[0], False)
     delta, tangent, _tanc = segment_step(x, length, coefficients)
     return start + rotate(wp.cos(start[0]), wp.sin(start[0]), delta), tangent
 
 
 @wp.kernel
 def _boundaries(
-    model: PlanarRodJetData,
+    models: wp.array[PlanarRodJetData],
     q: wp.array2d[J.scalar],
     poses: wp.array2d[J.vec3],
     tangents: wp.array2d[J.mat33],
@@ -56,7 +56,7 @@ def _boundaries(
     """Share all complete segment contributions across samples in one row.
 
     Args:
-        model: Planar coordinate maps and segment constants.
+        models: Planar coordinate maps and segment constants.
         q: Configuration Jets, one row per state and direction.
         poses: Output boundary poses, starting with the base.
         tangents: Output body tangents at segment ends.
@@ -65,6 +65,7 @@ def _boundaries(
         None. Writes the poses and tangents shared by all material samples.
     """
     environment = wp.tid()
+    model = model_at(models, environment)
     if model.floating:
         pose = J.make_vec3(q[environment, 0], q[environment, 1], q[environment, 2])
     else:
@@ -99,7 +100,7 @@ def _lever(origin: J.vec3, sample: J.vec3, twist: J.vec3):
 
 @wp.kernel
 def _samples(
-    model: PlanarRodJetData,
+    models: wp.array[PlanarRodJetData],
     q: wp.array2d[J.scalar],
     boundaries: wp.array2d[J.vec3],
     tangents: wp.array2d[J.mat33],
@@ -113,12 +114,12 @@ def _samples(
     """Write planar poses and inertial Jacobian columns in public coordinates.
 
     Args:
-        model: Planar coordinate maps and segment constants.
+        models: Planar coordinate maps and segment constants.
         q: Configuration Jets, one row per state and direction.
         boundaries: World poses at segment boundaries.
         tangents: Body tangents at segment ends.
         segments: Segment containing each sample.
-        distances: Distance of each sample from its segment entrance.
+        distances: Fraction of each segment at the sample.
         poses: Output poses in world coordinates.
         jacobians: Output inertial Jacobians.
         d_poses: Directional poses.
@@ -128,9 +129,15 @@ def _samples(
         None. Writes poses, Jacobians and both derivatives at the requested points.
     """
     environment, sample = wp.tid()
+    model = model_at(models, environment)
     end = segments[sample]
     point, partial = _endpoint(
-        model, q, environment, end, distances[sample], boundaries[environment, end]
+        model,
+        q,
+        environment,
+        end,
+        model.points[end, model.points.shape[1] - 1] * distances[sample],
+        boundaries[environment, end],
     )
     for r in range(3):
         poses[environment, sample, r] = point.value[r]
@@ -155,9 +162,9 @@ def _samples(
             if index >= 0:
                 column = J.vec3()
                 if segment <= end:
-                    basis = wp.vec3d()
-                    basis[k] = model.scales[segment, k]
-                    twist = rotate(cosine, sine, tangent * basis)
+                    strain_basis = J.vec3()
+                    strain_basis[k] = model.scales[segment, k]
+                    twist = rotate(cosine, sine, tangent * strain_basis)
                     column = _lever(origin, point, twist)
                 for r in range(3):
                     jacobians[environment, sample, r, index] = column.value[r]
@@ -169,19 +176,19 @@ def launch_kinematics_jvp(recorder, locations, q, dq, outputs, tangents, paramet
 
     Args:
         recorder: Planar recorder holding the segment constants.
-        locations: Segment indices and local distances of the fixed samples.
+        locations: Segment indices and segment fractions of the fixed samples.
         q: FP64 configurations.
         dq: Configuration directions.
         outputs: Destination poses and Jacobians.
         tangents: Destination variations of the same arrays.
-        parameters: Must be None for planar state derivatives.
+        parameters: Optional physical operands.
 
     Returns:
         None. Writes both result bundles.
     """
-    model = model_data(recorder, parameters)
-    rows = q.shape[0]
-    state = seeded(q, dq)
+    model = model_rows(model_data, recorder, parameters, q.shape[0], dq.shape[0])
+    rows = dq.shape[0]
+    state = seed_states(q, dq)
     poses = wp.empty((rows, recorder.count + 1), dtype=J.vec3, device=q.device)
     columns = wp.empty((rows, recorder.count), dtype=J.mat33, device=q.device)
     args = [model, state, poses, columns]

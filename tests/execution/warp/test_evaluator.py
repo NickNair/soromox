@@ -11,11 +11,8 @@ try:
 except ImportError:
     pytest.skip("Warp is required for native evaluator tests", allow_module_level=True)
 
-from soromox.execution.warp import WarpEvaluator
+from soromox.execution.warp import RodDesignParameters, WarpEvaluator
 from soromox.execution.warp.common.recorded import RecordedGraph
-from soromox.execution.warp.gvs import (
-    GVSDesignParameters,
-)
 from soromox.execution.warp.gvs import recording as gvs_recording
 from soromox.execution.warp.recording.dynamics import (
     DenseDynamicsBatch,
@@ -577,7 +574,7 @@ def test_launch_contract(make_planar_pcs_model):
         dyn.launch(q, q, dyn.allocate_outputs())
     with pytest.raises(RuntimeError, match="active"):
         dyn.record(q, q)
-    with wp.Tape(), pytest.raises(ValueError, match="requires GVS"):
+    with wp.Tape(), pytest.raises(ValueError, match="PreparedRodParameters"):
         dyn.record(q, q, parameters=object())
 
 
@@ -609,7 +606,7 @@ def test_dense_gvs_recording(make_gvs_model, native_warp_device, strain):
         )
         for _ in range(2)
     )
-    design = GVSDesignParameters(
+    design = RodDesignParameters(
         model,
         device=device,
         young_modulus=2.5e5,
@@ -1461,28 +1458,28 @@ def test_pcs_physical_jvp(make_pcs_model, native_warp_device):
     Returns:
         None. Checks changes to the inertia and its derivative.
     """
-    from soromox.execution.warp import RodJetParameters
-    from soromox.execution.warp.rod.jets import seeded
-
     model = make_pcs_model("jax")
     dyn = WarpEvaluator(model, device=native_warp_device).prepare_dynamics_terms()
-    masses = dyn.owner._recorders[0].arrays["weighted_masses"]
+    design = RodDesignParameters(
+        model, young_modulus=2.5e5, shear_modulus=9e4, device=native_warp_device
+    )
     q = wp.zeros(
         (1, model.num_coordinates), dtype=wp.float64, device=native_warp_device
     )
     v = wp.zeros((1, model.num_velocities), dtype=wp.float64, device=native_warp_device)
     jvp = dyn.prepare_jvp()
     values, dots = jvp(
-        q, v, q, v, parameters=RodJetParameters(weighted_masses=seeded(masses, masses))
+        q, v, q, v, parameters=design.prepare_jvp(density=design.density)
     )
     ref = values.inertia.numpy().copy()
     assert np.linalg.norm(ref) > 0
     assert_allclose(dots.inertia.numpy(), ref)
     assert_allclose(dots.gravity.numpy(), values.gravity.numpy(), atol=1e-12)
-    mutable = wp.clone(masses)
-    parameters = RodJetParameters(weighted_masses=mutable)
+    parameters = design.prepare()
+    mutable = parameters.weighted_masses
+    masses = mutable.numpy().copy()
     for scale in (1.0, 2.0):
-        mutable.assign(masses.numpy() * scale)
+        mutable.assign(masses * scale)
         values, dots = jvp(q, v, q, v, parameters=parameters)
         assert_allclose(values.inertia.numpy(), scale * ref)
         assert_allclose(dots.inertia.numpy(), 0)

@@ -1,17 +1,15 @@
 # Warp Integration
 
-Use [system methods](../../../user-guide/execution-devices-and-backends.md)
-for ordinary SoRoMoX simulations. If your simulation already uses Warp arrays,
-`WarpEvaluator` prepares dynamics and kinematics for `PlanarPCS`, `PCS` and `GVS`.
+Use `WarpEvaluator` to evaluate PlanarPCS, PCS and GVS directly on Warp
+arrays. For simulations with the usual SoRoMoX interface, see
+[execution devices and backends](../../../user-guide/execution-devices-and-backends.md).
 
 ## Evaluate a rod
 
-Pass the full configuration `q` and generalized velocity `v` as contiguous FP64
-Warp arrays on the same device. For a single rod their shapes are
-`(1, model.num_coordinates)` and `(1, model.num_velocities)`. Each row includes
-any floating base, followed by the internal coordinates or velocities. A spatial
-base contributes seven entries to `q` and six to `v`. A planar base contributes
-three to each in angle, x and y order.
+Prepare the operations and allocate their outputs once. Pass configuration
+`q` and velocity `v` as contiguous FP64 Warp arrays on the same device.
+For one rod, use shapes `(1, model.num_coordinates)` and
+`(1, model.num_velocities)`, including any floating base.
 
 ```python
 from soromox.execution.warp import WarpEvaluator
@@ -22,103 +20,129 @@ kinematics = rod.prepare_kinematics(material_points=[0.0, float(model.length)])
 terms = dynamics.allocate_outputs()
 samples = kinematics.allocate_outputs()
 
-# Repeat these calls after updating the state.
+# Repeat after each state update.
 dynamics.launch(q, v, outputs=terms)
 kinematics.launch(q, outputs=samples)
 ```
 
-The first call writes `terms.inertia`, `terms.bias` and `terms.gravity`.
-The second writes the base and tip poses and their inertial Jacobians.
-Specify material points in meters along the reference rod. For distances
-that change at each step, prepare with `num_samples` and pass `s=` to
-`kinematics.launch`.
+`terms` contains inertia, velocity bias and gravity. `samples` contains the
+base and tip poses and their inertial Jacobians. Specify material points in
+meters along the reference rod. For distances that change at each step,
+prepare with `num_samples` and pass `s=` to `kinematics.launch`.
 
-## Evaluate multiple rods
+### Vary geometry and material
 
-For rods that share a model, set `batch_size` to the number of rows in each
-input array. For different models, use `WarpEvaluator.from_models(models)`
-and pass `q` and `v` as sequences of single-row arrays in model order. Each
-rod uses its own `num_coordinates` and `num_velocities`, so a batch can mix
-fixed and floating bases. Group PCS and GVS models separately.
+A design starts with the model’s geometry, density and inertias. Supply
+the link material constants in SI units as scalars or per segment. These
+replace the original link material response. Joint properties stay fixed.
 
-## Capture a CUDA graph
+```python
+from soromox.execution.warp import RodDesignParameters
 
-Before capturing a CUDA graph, run the prepared operation once with the same
-input and output arrays and keep it alive throughout replay.
+design = RodDesignParameters(
+    model, young_modulus=2.5e5, shear_modulus=9e4,
+    material_damping=0.02, device=q.device,
+)
+design.density.fill_(1050.0)
+physical = design.refresh()
+dynamics.launch(q, v, outputs=terms, parameters=physical)
+kinematics.launch(q, outputs=samples, parameters=physical)
+```
+
+Call `refresh()` after edits. With a design, use fixed `material_points`.
+When lengths change, each point stays at the same fraction of its segment.
+
+For elastic energy, force and damping, pass only the internal coordinates
+in `q_internal`, excluding any floating base.
+
+```python
+material = rod.prepare_material_response()
+energy, force, damping = material.evaluate(q_internal, parameters=physical)
+```
 
 ## Differentiate an evaluation
 
-Use the same `dynamics` and `kinematics` operations from [Evaluate a rod](#evaluate-a-rod).
-Both modes support fixed and floating bases. For kinematics, specify fixed
-`material_points` when preparing the operation.
+### Forward mode
 
-### Follow a change in the state
-
-Use forward mode to see how a change in `q` or `v` affects several outputs.
-Pass directions `dq` and `dv` with the same shapes and device as `q` and `v`.
-Each call returns the values and their directional derivatives.
+Use a Jacobian-vector product (JVP) to follow a change in the state or
+design. For one direction, `dq` and `dv` match the shapes of `q` and `v`.
+Call `jvp` outside a tape. For kinematics, use fixed material points and
+the default `outputs="both"`.
 
 ```python
 terms, dterms = dynamics.jvp(q, v, dq, dv)
 samples, dsamples = kinematics.jvp(q, dq)
 ```
 
-By default, `dynamics.jvp` returns the mass matrix, velocity bias and
-gravity with their derivatives. If you only need bias and gravity, pass
-`include_inertia=False` to skip both inertia arrays.
+Pass `include_inertia=False` to `dynamics.jvp` or `dynamics.prepare_jvp` to
+compute only bias and gravity and their derivatives.
 
-For kinematics, `dsamples.poses` gives the change in the base and tip poses. Prepare
-kinematics with the default `outputs="both"` and call `jvp` outside a tape.
-
-For spatial PCS and GVS, pass `parameters=` to either call to vary physical
-properties across the entire batch. Import `RodJetParameters` from
-`soromox.execution.warp` or use [`GVSDesignParameters.prepare_jvp`](gvs.md)
-to derive a direction from changes in geometry or material.
-
-### Compute a loss gradient
-
-Use reverse mode to differentiate a scalar loss with respect to many inputs.
-For a loss on the sampled poses, create `q` with `requires_grad=True` and
-supply the derivative of the loss with respect to `samples.poses` as
-`pose_seed`. Keep the inputs fixed until the backward pass finishes.
+To include a design change, pass a direction to `dynamics.jvp`,
+`kinematics.jvp` or `material.jvp`. Here `dterms` gives the first-order
+effect of increasing density by 1% at fixed state. Omitted directions are zero.
 
 ```python
 import warp as wp
 
+drho = wp.full_like(design.density, 10.5)
+direction = design.prepare_jvp(density=drho)
+terms, dterms = dynamics.jvp(
+    q, v, wp.zeros_like(q), wp.zeros_like(v), parameters=direction
+)
+```
+
+### Reverse mode
+
+Use a Warp tape to differentiate a scalar loss. For a loss on the sampled
+poses, set `requires_grad=True` on `q` and supply the loss gradient with
+respect to `samples.poses` as `pose_seed`. To include design gradients,
+validate edits before recording and call `design.prepare()` inside the tape.
+
+```python
+design.validate()
 with wp.Tape() as tape:
-    terms = dynamics.record(q, v, retain_kinematics=True)
+    terms = dynamics.record(q, v, parameters=design.prepare(), retain_kinematics=True)
     samples = kinematics.record_from(terms)
 
 tape.backward(grads={samples.poses: pose_seed})
-q_grad = q.grad
+q_grad, length_grad = q.grad, design.length.grad
 ```
 
-For a loss on dynamics alone, call `dynamics.record(q, v)` and seed the
-relevant terms directly. Set `requires_grad=True` on `v` as well if you
-need its gradient. If the loss depends only on bias or gravity, use
-`dynamics.record(q, v, include_inertia=False)` for a batch that shares one
-model. This option requires `retain_kinematics=False`.
+For a loss on dynamics alone, call `dynamics.record` and seed the relevant
+terms directly. Omit `parameters` to use the original model.
 
-### Batch dynamics directions
+## Batch worlds and directions
 
-For `E` states that share a model, prepare a callable with the number of
-directions per state. With four directions, each seed array has `4 * E` rows
-grouped by state. For repeated JVPs, update input arrays in place to reuse
-their bindings. Passing replacement arrays also works. The forward calls
-reuse their outputs, so copy any results you need before the next call.
+Use `batch_size=E` for `E` worlds with the same model. For `D` directions
+per world, supply `E` state rows and `E * D` seed rows. Keep the directions
+for each world together. Results follow the same order as the seeds.
+
+One design can serve every world. For independent designs, pass one per
+world to `RodDesignParametersBatch`. Here `first` and `second` are designs
+for the same model. Each has a length direction and a density direction,
+so `q` and `v` have two rows and `dq_batch` and `dv_batch` have four.
 
 ```python
-push = dynamics.prepare_jvp(directions=4, include_inertia=False)
-terms, dterms = push(q, v, dq_batch, dv_batch)
+from soromox.execution.warp import RodDesignParametersBatch
 
-pull = dynamics.prepare_vjp(directions=4)
-q_grad, v_grad = pull(q, v, bias=bias_seeds, gravity=gravity_seeds)
+rods = WarpEvaluator(model, batch_size=2, device=q.device)
+dynamics = rods.prepare_dynamics_terms()
+batch = RodDesignParametersBatch([first, second])
+directions = batch.prepare_jvp([
+    [{"length": d.length}, {"density": d.density}]
+    for d in (first, second)
+])
+push = dynamics.prepare_jvp(directions=2)
+terms, dterms = push(q, v, dq_batch, dv_batch, parameters=directions)
 ```
 
-Here `push` returns bias and gravity per direction. The reverse call returns
-fresh gradients. Pass an `inertia` seed to include the mass matrix in the
-reverse calculation. Use separate callables for concurrent evaluations.
-Before CUDA capture, run the reverse call once with each combination of seeds.
+For repeated state gradients, use `dynamics.prepare_vjp(directions=2)`.
+For design gradients, call `batch.prepare()` inside the tape. Reusing a
+design in multiple worlds sums their gradients into its physical arrays.
+
+For different models, use `WarpEvaluator.from_models(models)`. Pass one
+state array and one seed array per model in the same order. Rod families,
+coordinate counts and base types can differ.
 
 ### Differentiate products and solves
 
@@ -126,7 +150,7 @@ When you need the product `M x`, you can skip forming the matrix derivative.
 Supply `x` per state and optionally `dx` per direction.
 
 ```python
-apply = dynamics.prepare_inertia_action_jvp(directions=4)
+apply = dynamics.prepare_inertia_action_jvp(directions=2)
 Mx, dMx = apply(q, x, dq_batch, dx_batch)
 ```
 
@@ -134,7 +158,7 @@ The derivative is `(dM) x + M dx`. Omit `dx_batch` to hold `x` fixed.
 For kinetic energy, use the velocity as the vector.
 
 ```python
-energy = dynamics.prepare_kinetic_energy_jvp(directions=4)
+energy = dynamics.prepare_kinetic_energy_jvp(directions=2)
 T, dT = energy(q, v, dq_batch, dv_batch)
 ```
 
@@ -143,10 +167,10 @@ force as `force`, and its total derivative as `dforce`. The mass matrix must
 be positive definite.
 
 ```python
-solve = dynamics.prepare_acceleration_jvp(directions=4)
+solve = dynamics.prepare_acceleration_jvp(directions=2)
 a, da = solve(q, v, dq_batch, dv_batch, applied_force=force, d_applied_force=dforce)
 
-inverse = dynamics.prepare_inverse_dynamics_jvp(directions=4)
+inverse = dynamics.prepare_inverse_dynamics_jvp(directions=2)
 force, dforce = inverse(q, v, dq_batch, dv_batch, acceleration=a, d_acceleration=da)
 ```
 
@@ -154,6 +178,13 @@ Both calls include bias and gravity. The inverse call returns `M a + bias + grav
 Supply `passive_force` and `d_passive_force` to include passive effort as in
 `model.inverse_dynamics`. Products, energies, accelerations and forces have
 one value per state and one derivative per direction.
+
+### Reuse prepared calls
+
+Prepared JVPs overwrite their outputs. Copy any values you need to keep.
+Use separate callables for concurrent evaluations. Before CUDA
+graph capture, run each operation once with the arrays and seeds you will
+use during replay.
 
 ## API reference
 
@@ -163,7 +194,13 @@ one value per state and one derivative per direction.
       heading_level: 3
       members: [WarpEvaluator, DynamicsEvaluator, KinematicsEvaluator, DynamicsTerms, Kinematics]
 
-::: soromox.execution.warp.rod.jets.spatial.RodJetParameters
+::: soromox.execution.warp.design.parameters
+    options:
+      show_root_heading: false
+      heading_level: 3
+      members: [RodDesignParameters, RodDesignParametersBatch, PreparedRodParameters]
+
+::: soromox.execution.warp.design.material.MaterialEvaluator
     options:
       heading_level: 3
       show_root_full_path: false

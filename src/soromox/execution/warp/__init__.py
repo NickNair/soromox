@@ -6,7 +6,14 @@ workspace shapes for custom schedules. Importing these operations requires
 the optional ``warp-lang`` package.
 """
 
-__all__ = ["DynamicsTerms", "Kinematics", "RodJetParameters", "WarpEvaluator"]
+__all__ = [
+    "DynamicsTerms",
+    "Kinematics",
+    "RodDesignParameters",
+    "RodDesignParametersBatch",
+    "PreparedRodParameters",
+    "WarpEvaluator",
+]
 
 
 def __getattr__(name):
@@ -20,9 +27,16 @@ def __getattr__(name):
     """
     if name not in __all__:
         raise AttributeError(name)
-    from . import evaluator
+    if name in (
+        "RodDesignParameters",
+        "RodDesignParametersBatch",
+        "PreparedRodParameters",
+    ):
+        from . import design as source
+    else:
+        from . import evaluator as source
 
-    value = getattr(evaluator, name)
+    value = getattr(source, name)
     globals()[name] = value
     return value
 

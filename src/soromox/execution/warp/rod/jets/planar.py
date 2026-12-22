@@ -5,6 +5,8 @@ velocity bias and gravity. Force projections use a sweep back to the mount,
 so a force-only evaluation needs no generalized Jacobian or mass matrix.
 """
 
+from typing import Any
+
 import warp as wp
 
 from ...common.lie_algebra.jacobian_coefficients import (
@@ -20,6 +22,8 @@ from .common import (
     ProjectionOutputs,
     RotationJacobianCoefficients,
     action_entry,
+    as_jet,
+    model_at,
     rotation_coefficient_jets,
     rotation_slope_jets,
     write_projection,
@@ -46,6 +50,21 @@ class PlanarRodJetData:
 
     floating: bool
     indices: wp.array2d[wp.int32]
+    scales: wp.array2d[J.scalar]
+    points: wp.array2d[J.scalar]
+    masses: wp.array2d[J.mat33]
+    reference: wp.array[wp.vec3d]
+    gravity: wp.array[wp.vec3d]
+    base: wp.array[wp.vec3d]
+    eps: wp.array[wp.float64]
+
+
+@wp.struct
+class _PlanarConstants:
+    """Authored geometry for state derivatives, with no physical tangent storage."""
+
+    floating: bool
+    indices: wp.array2d[wp.int32]
     scales: wp.array2d[wp.float64]
     points: wp.array2d[wp.float64]
     masses: wp.array2d[wp.mat33d]
@@ -55,27 +74,44 @@ class PlanarRodJetData:
     eps: wp.array[wp.float64]
 
 
+def state_data(recorder):
+    """Bind primal geometry directly when differentiating only the state.
+
+    Args:
+        recorder: Planar recording constants.
+
+    Returns:
+        A descriptor sharing all existing physical arrays.
+    """
+    rod = _PlanarConstants()
+    for name in _PlanarConstants.vars:
+        setattr(rod, name, getattr(recorder, name))
+    return rod
+
+
 def model_data(recorder, parameters):
     """Bind the same segment geometry and masses used by the planar recorder.
 
     Args:
         recorder: Planar recorder that owns the constant arrays.
-        parameters: Must be None because planar rods support state directions only.
+        parameters: Optional physical lengths and mass operands.
 
     Returns:
         Planar rod data referencing the existing device arrays.
     """
-    if parameters is not None:
-        raise NotImplementedError("PlanarPCS supports state directions only")
     rod = PlanarRodJetData()
     for name in PlanarRodJetData.vars:
-        setattr(rod, name, getattr(recorder, name))
+        if name not in ("scales", "points", "masses"):
+            setattr(rod, name, getattr(recorder, name))
+    rod.scales, rod.points, rod.masses = recorder.prepare_physical_operands(
+        parameters, jets=True
+    )
     return rod
 
 
 @wp.func
 def segment_strain(
-    model: PlanarRodJetData,
+    model: Any,
     values: wp.array2d[J.scalar],
     environment: int,
     segment: int,
@@ -115,9 +151,7 @@ def rotate(c: J.scalar, s: J.scalar, x: J.vec3):
 
 
 @wp.func
-def segment_step(
-    x: J.vec3, length: wp.float64, coefficients: RotationJacobianCoefficients
-):
+def segment_step(x: J.vec3, length: Any, coefficients: RotationJacobianCoefficients):
     """Return the relative pose and body tangent for the integrated strain x.
 
     The SE(2) right Jacobian is I - cosc ad(x) + tanc ad(x)^2. Keep the
@@ -205,14 +239,14 @@ def rotation_coefficients(angle: wp.float64, cutoff: wp.float64, with_rates: boo
 
 @wp.kernel
 def _cache_rotation_coefficients(
-    model: PlanarRodJetData,
+    models: Any,
     q: wp.array2d[J.scalar],
     cache: wp.array3d[RotationJacobianCoefficients],
 ):
     """Evaluate rotation coefficients once per state and sample.
 
     Args:
-        model: Planar coordinate maps and constants.
+        models: Planar coordinate maps and constants.
         q: Seeded configurations grouped by state.
         cache: Coefficients by state, segment and sample.
 
@@ -221,7 +255,8 @@ def _cache_rotation_coefficients(
     """
     state, i, p = wp.tid()
     row = state * (q.shape[0] // cache.shape[0])
-    length = model.points[i, p]
+    model = model_at(models, row)
+    length = as_jet(model.points[i, p]).value
     z = length * (segment_strain(model, q, row, i)[0].value + model.reference[i][0])
     cache[state, i, p] = rotation_coefficients(
         z, length * wp.max(model.eps[0], model.eps[1]), True
@@ -230,7 +265,7 @@ def _cache_rotation_coefficients(
 
 @wp.kernel
 def _segment_motion(
-    model: PlanarRodJetData,
+    models: Any,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     cache: wp.array3d[RotationJacobianCoefficients],
@@ -239,7 +274,7 @@ def _segment_motion(
     """Evaluate each quadrature point and segment tip once per direction.
 
     Args:
-        model: Planar coordinate maps and segment constants.
+        models: Planar coordinate maps and segment constants.
         q: Configuration Jets, one row per state and direction.
         v: Generalized velocity Jets in the same row order.
         cache: Optional rotation coefficients shared over directions.
@@ -249,8 +284,9 @@ def _segment_motion(
         None. Writes the local transform, tangent and acceleration.
     """
     environment, i, p = wp.tid()
+    model = model_at(models, environment)
     length = model.points[i, p]
-    cutoff = length * wp.max(model.eps[0], model.eps[1])
+    cutoff = as_jet(length).value * wp.max(model.eps[0], model.eps[1])
     x = length * (
         segment_strain(model, q, environment, i) + J.constant_vec3(model.reference[i])
     )
@@ -290,7 +326,7 @@ def _segment_motion(
 
 @wp.func
 def initial_column(
-    model: PlanarRodJetData,
+    model: Any,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     environment: int,
@@ -362,7 +398,7 @@ def _point_motion(
 @wp.func
 def _point_force(
     operator: PlanarMotionJet,
-    mass: wp.mat33d,
+    mass: Any,
     velocity: J.vec3,
     acceleration: J.vec3,
     motion: bool,
@@ -407,7 +443,7 @@ class _SegmentEntranceMotion:
 def _outward_sweep(
     slot: int,
     environment: int,
-    model: PlanarRodJetData,
+    model: Any,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     action: InertiaAction,
@@ -468,7 +504,7 @@ def _outward_sweep(
         elif column < velocity_count:
             for k in range(3):
                 if model.indices[segment, k] == column:
-                    rate[k] = J.constant(model.scales[segment, k])
+                    rate[k] = as_jet(model.scales[segment, k])
         if entrances:
             entrances[environment, segment, slot] = _SegmentEntranceMotion(
                 entrance, entrance_acceleration, rate
@@ -521,7 +557,7 @@ def _projection_row(index: int, remaining: int):
 
 @wp.kernel
 def _propagate_segment_entrances(
-    model: PlanarRodJetData,
+    models: Any,
     remaining: int,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
@@ -534,7 +570,7 @@ def _propagate_segment_entrances(
     """Compute the entrance states needed for independent quadrature.
 
     Args:
-        model: Planar rod constants.
+        models: Planar rod constants.
         remaining: Directions per state to project after the first, or zero for all rows.
         action: Optional vector for the inertia product and its directions.
         q: Configuration Jets.
@@ -549,6 +585,7 @@ def _propagate_segment_entrances(
     """
     slot, environment = wp.tid()
     environment = _projection_row(environment, remaining)
+    model = model_at(models, environment)
     _outward_sweep(
         slot, environment, model, q, v, action, operators, entrances, parent, local
     )
@@ -556,7 +593,7 @@ def _propagate_segment_entrances(
 
 @wp.kernel
 def _quadrature_forces(
-    model: PlanarRodJetData,
+    models: Any,
     remaining: int,
     operators: wp.array3d[PlanarMotionJet],
     entrances: wp.array3d[_SegmentEntranceMotion],
@@ -566,7 +603,7 @@ def _quadrature_forces(
     """Evaluate all mass points independently between the two sweeps.
 
     Args:
-        model: Planar rod constants.
+        models: Planar rod constants.
         remaining: Directions per state to project after the first, or zero for all rows.
         operators: Motion maps by segment and point.
         entrances: Column inputs at each segment entrance.
@@ -578,6 +615,7 @@ def _quadrature_forces(
     """
     slot, environment, index = wp.tid()
     environment = _projection_row(environment, remaining)
+    model = model_at(models, environment)
     row = environment * (operators.shape[0] // parent.shape[0])
     segment = index // model.masses.shape[1]
     p = index % model.masses.shape[1]
@@ -594,7 +632,7 @@ def _quadrature_forces(
 
 @wp.kernel
 def _project(
-    model: PlanarRodJetData,
+    models: Any,
     remaining: int,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
@@ -613,7 +651,7 @@ def _project(
     """Sum point contributions and propagate forces toward the base.
 
     Args:
-        model: Planar coordinate maps and segment constants.
+        models: Planar coordinate maps and segment constants.
         remaining: Directions per state to project after the first, or zero for all rows.
         action: Optional vector for the inertia product and its directions.
         q: Configuration Jets, one row per state and direction.
@@ -634,6 +672,7 @@ def _project(
     """
     slot, environment = wp.tid()
     environment = _projection_row(environment, remaining)
+    model = model_at(models, environment)
     if not entrances:
         _outward_sweep(
             slot, environment, model, q, v, action, operators, entrances, parent, local
@@ -815,3 +854,14 @@ def _projection(record, model, q, v, operators, outputs, action, remaining=0):
         *scratch,
         *outputs,
     )
+
+
+for _stage in (
+    _cache_rotation_coefficients,
+    _segment_motion,
+    _propagate_segment_entrances,
+    _quadrature_forces,
+    _project,
+):
+    wp.overload(_stage, {"models": _PlanarConstants})
+    wp.overload(_stage, {"models": wp.array[PlanarRodJetData]})
