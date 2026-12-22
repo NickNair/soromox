@@ -686,27 +686,53 @@ def mass(model: RodJetData, item: int, vector: SpatialVectorJet):
 
 
 @wp.func
+def _local_wrench(
+    model: RodJetData,
+    history: wp.array3d[SpatialVectorJet],
+    environment: int,
+    k: int,
+    j: int,
+):
+    """Apply inertia and add the convective wrench for the velocity column."""
+    n = history.shape[2] - 3
+    v = history[environment, k, j]
+    force = mass(model, k, v)
+    if j == n:
+        convective = SpatialVectorJet(
+            wp.cross(v.w, force.w) + wp.cross(v.u, force.u), wp.cross(v.w, force.u)
+        )
+        force = add(mass(model, k, history[environment, k, n + 2]), convective)
+    return force
+
+
+@wp.kernel
+def _prepare_forces(model: RodJetData, history: wp.array3d[SpatialVectorJet]):
+    """Replace velocity and gravity at each mass point with their local wrenches.
+
+    Transport has finished. Each thread reads only its own column and, for
+    bias, the separate acceleration column. The Jacobian stays intact.
+    """
+    e, k, component = wp.tid()
+    j = history.shape[2] - 3 + component
+    history[e, k, j] = _local_wrench(model, history, e, k, j)
+
+
+@wp.func
 def project_entry(
     model: RodJetData,
     history: wp.array3d[SpatialVectorJet],
     environment: int,
     i: int,
     j: int,
+    forces_ready: bool = False,
 ):
-    """Return one mass or force projection before applying the gravity sign."""
-    velocity_count = history.shape[2] - 3
+    """Project one column, optionally using wrenches shared across rows."""
     total = J.constant(wp.float64(0.0))
     for k in range(history.shape[1]):
         y = history[environment, k, i]
-        force = mass(model, k, history[environment, k, j])
-        if j == velocity_count:
-            v = history[environment, k, velocity_count]
-            convective = SpatialVectorJet(
-                wp.cross(v.w, force.w) + wp.cross(v.u, force.u), wp.cross(v.w, force.u)
-            )
-            force = add(
-                mass(model, k, history[environment, k, velocity_count + 2]), convective
-            )
+        force = history[environment, k, j]
+        if not forces_ready:
+            force = _local_wrench(model, history, environment, k, j)
         total += wp.dot(y.w, force.w) + wp.dot(y.u, force.u)
     return total
 
@@ -766,7 +792,7 @@ def project(
     velocity_count = bias.shape[1]
     if not inertia:
         j += velocity_count
-    total = project_entry(model, history, environment, i, j)
+    total = project_entry(model, history, environment, i, j, j >= velocity_count)
     write_projection(
         environment, i, j, total, inertia, bias, gravity, d_inertia, d_bias, d_gravity
     )
@@ -910,6 +936,7 @@ class DynamicsJVP:
             )
             record(cell_transforms, (batch, cells, 4 + local), qs, vs, transforms)
             record(propagate, (batch, n + 2), qs, vs, transforms, history)
+        record(_prepare_forces, (batch, history.shape[1], 2), history)
         record(
             project,
             (batch, n, n + 2 if args[0] is not None else 2),

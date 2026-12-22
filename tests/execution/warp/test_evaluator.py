@@ -17,7 +17,10 @@ from soromox.execution.warp.gvs import (
     GVSDesignParameters,
 )
 from soromox.execution.warp.gvs import recording as gvs_recording
-from soromox.execution.warp.recording.dynamics import RecordedDynamicsBatch
+from soromox.execution.warp.recording.dynamics import (
+    DenseDynamicsBatch,
+    RecordedDynamicsBatch,
+)
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
 from soromox.systems import PCSStructure, PlanarPCSStructure
 
@@ -841,19 +844,28 @@ def test_planar_recursion(make_planar_pcs_model, native_warp_device, floating):
             expected = values
 
 
-@pytest.mark.parametrize("family", ["planar", "planar_floating", "pcs", "gvs"])
+@pytest.mark.parametrize(
+    "family", ["planar", "planar_floating", "pcs", "pcs_floating", "gvs", "gvs_fixed"]
+)
 def test_prepared_jvp_and_vjp(
-    make_planar_pcs_model, make_pcs_model, make_gvs_model, family, native_warp_device
+    monkeypatch,
+    make_planar_pcs_model,
+    make_pcs_model,
+    make_gvs_model,
+    family,
+    native_warp_device,
 ):
     """Check direction ordering, refreshed inputs, optional inertia and tape isolation."""
     if family.startswith("planar"):
         model = make_planar_pcs_model("jax")
         if family == "planar_floating":
             model = type(model)(model.params, floating_base=True)
-    elif family == "pcs":
+    elif family.startswith("pcs"):
         model = make_pcs_model("jax")
+        if family == "pcs_floating":
+            model = type(model)(model.params, floating_base=True)
     else:
-        model = make_gvs_model("jax", floating_base=True, strain="sigmoid")
+        model = make_gvs_model("jax", floating_base=family == "gvs", strain="sigmoid")
     dyn = WarpEvaluator(
         model, device=native_warp_device, batch_size=2
     ).prepare_dynamics_terms()
@@ -867,6 +879,14 @@ def test_prepared_jvp_and_vjp(
 
     jvp = dyn.prepare_jvp(directions=3)
     forces = dyn.prepare_jvp(directions=3, include_inertia=False)
+    recordings = []
+    build = type(dyn)._vjp_graph
+
+    def track(self, inputs, include_inertia):
+        recordings.append(include_inertia)
+        return build(self, inputs, include_inertia)
+
+    monkeypatch.setattr(type(dyn), "_vjp_graph", track)
     vjp = dyn.prepare_vjp(directions=3)
     dq, dv = random(6, nq), random(6, n)
     address = None
@@ -896,15 +916,28 @@ def test_prepared_jvp_and_vjp(
             gv.numpy() * dv.numpy()
         ).sum(axis=1)
         assert_allclose(product, transpose, rtol=2e-8, atol=2e-10)
-        # Force seeds skip the planar mass matrix and Jacobian history.
-        # Alternate full and reduced recordings on the same prepared plan.
+        # Switch seeds without leaking a previous seed into the next replay.
+        both = vjp(q, v, bias=seeds["bias"], gravity=seeds["gravity"])
+        saved = [x.numpy().copy() for x in both]
+        parts = []
         for name in ("bias", "gravity"):
             fq, fv = vjp(q, v, **{name: seeds[name]})
+            parts.append((fq, fv))
             lhs = (getattr(dots, name).numpy() * seeds[name].numpy()).sum(axis=1)
             rhs = (fq.numpy() * dq.numpy()).sum(axis=1) + (fv.numpy() * dv.numpy()).sum(
                 axis=1
             )
             assert_allclose(lhs, rhs, rtol=2e-8, atol=2e-10)
+        for value, expected, bias, gravity in zip(both, saved, *parts, strict=True):
+            np.testing.assert_array_equal(value.numpy(), expected)
+            assert_allclose(
+                bias.numpy() + gravity.numpy(), expected, rtol=2e-8, atol=2e-10
+            )
+        mass = vjp(q, v, inertia=seeds["inertia"])
+        for total, inertial, force in zip((gq, gv), mass, both, strict=True):
+            assert_allclose(
+                total.numpy(), inertial.numpy() + force.numpy(), rtol=2e-8, atol=2e-10
+            )
         assert_allclose(
             (gq.numpy() * dq.numpy()).sum(axis=1)
             + (gv.numpy() * dv.numpy()).sum(axis=1),
@@ -920,6 +953,11 @@ def test_prepared_jvp_and_vjp(
                     getattr(ref, name).numpy(),
                     atol=2e-11,
                 )
+    assert recordings == [True, False]
+    with pytest.raises(ValueError, match="FP64"):
+        vjp(q, v, bias=v)
+    with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
+        vjp(q, v, gravity=seeds["gravity"])
     with pytest.raises(ValueError, match="positive"):
         dyn.prepare_jvp(directions=0)
     with pytest.raises(ValueError, match="FP64"):
@@ -928,6 +966,78 @@ def test_prepared_jvp_and_vjp(
         vjp(q, v)
     with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
         jvp(q, v, dq, dv)
+
+
+@pytest.mark.parametrize("family", ["planar", "pcs", "gvs"])
+def test_record_force_derivatives(
+    family, make_planar_pcs_model, make_pcs_model, make_gvs_model, native_warp_device
+):
+    """Force recordings agree with full dynamics through repeated backward passes."""
+    if family == "gvs":
+        model = make_gvs_model("jax", floating_base=True, strain="sigmoid")
+    elif family == "pcs":
+        model = make_pcs_model("jax")
+    else:
+        model = make_planar_pcs_model("jax")
+    op = WarpEvaluator(model, device=native_warp_device).prepare_dynamics_terms()
+    rng = np.random.default_rng(908)
+    q, v = (
+        wp.array(
+            rng.normal(size=(1, n)) * 0.2,
+            dtype=wp.float64,
+            device=native_warp_device,
+            requires_grad=True,
+        )
+        for n in (model.num_coordinates, model.num_velocities)
+    )
+
+    seed = wp.ones_like(v, requires_grad=False)
+
+    def gradients(full):
+        """Collect both force terms and the pullback of each on one tape."""
+        with wp.Tape() as tape:
+            terms = op.record(q, v, include_inertia=full)
+        assert (terms.inertia is not None) == full
+        values = {}
+        for name in ("bias", "gravity"):
+            force = getattr(terms, name)
+            tape.backward(grads={force: seed})
+            values[name] = (
+                force.numpy().copy(),
+                q.grad.numpy().copy(),
+                v.grad.numpy().copy(),
+            )
+            tape.zero()
+        return values
+
+    reduced = gradients(False)
+    reference = gradients(True)
+    pull = op.prepare_vjp()
+    for name, results in reduced.items():
+        for actual, expected in zip(results, reference[name], strict=True):
+            assert_allclose(actual, expected, rtol=2e-8, atol=2e-10)
+        for x, expected in zip(pull(q, v, **{name: seed}), results[1:], strict=True):
+            assert_allclose(x.numpy(), expected, rtol=2e-8, atol=2e-10)
+    with wp.Tape(), pytest.raises(ValueError, match="without samples"):
+        op.record(q, v, include_inertia=False, retain_kinematics=True)
+
+
+def test_force_recording_workspace(make_pcs_model, native_warp_device):
+    """Spatial force recordings need two wrench columns and no chain Jacobians."""
+    model = make_pcs_model("jax")
+    owner = WarpEvaluator(model, device=native_warp_device, batch_size=2)
+    full = DenseDynamicsBatch(owner._recorders)
+    forces = DenseDynamicsBatch(owner._recorders, include_inertia=False)
+    assert forces.schedule.size < full.schedule.size
+    # The chain traversal has no work when only body motion is needed.
+    assert (
+        sum(bool(work.items.size) for work in forces.schedule.work)
+        == sum(bool(work.items.size) for work in full.schedule.work) - 1
+    )
+    with pytest.raises(ValueError, match="without samples"):
+        DenseDynamicsBatch(
+            owner._recorders, include_inertia=False, retain_kinematics=True
+        )
 
 
 def test_pcs_physical_jvp(make_pcs_model, native_warp_device):
@@ -949,6 +1059,7 @@ def test_pcs_physical_jvp(make_pcs_model, native_warp_device):
     ref = values.inertia.numpy().copy()
     assert np.linalg.norm(ref) > 0
     assert_allclose(dots.inertia.numpy(), ref)
+    assert_allclose(dots.gravity.numpy(), values.gravity.numpy(), atol=1e-12)
     mutable = wp.clone(masses)
     parameters = RodJetParameters(weighted_masses=mutable)
     for scale in (1.0, 2.0):

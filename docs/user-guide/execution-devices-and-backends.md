@@ -346,10 +346,16 @@ The prepared forward call reuses its output arrays. Copy any results needed
 after the next call, and prepare a separate callable for concurrent work.
 Omitting inertia sets both inertia fields to `None`. The ordinary
 `dynamics.jvp` returns fresh arrays for a single direction per state.
-The reverse call returns fresh state gradients. For PlanarPCS, supplying
-only bias or gravity seeds skips the mass matrix and the segment Jacobians.
-Pass an inertia seed when you also need its contribution. For large CPU rods,
-recording once with `wp.Tape` and running several backward passes can be faster.
+
+The prepared reverse call returns fresh state gradients. Supply only bias or
+gravity seeds to skip the mass matrix and segment Jacobians for all three rod
+families. Pass an inertia seed when you need its contribution. The callable
+records each of these two cases on first use and replays it with the current
+states and seeds. Use a separate callable for concurrent evaluations. For
+large CPU rods, recording once with `wp.Tape` and running several backward
+passes can be faster. For dense batches without sampling, use
+`dynamics.record(q, v, include_inertia=False)` on the tape to compute only
+bias and gravity.
 
 For physical derivatives, spatial PCS and GVS dynamics and sample JVPs accept
 `RodJetParameters` from `soromox.execution.warp`. These operands describe

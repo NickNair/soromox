@@ -98,6 +98,16 @@ def test_recorded_state(
         samples = model.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
             qi, jnp.asarray(points), backend="jax"
         )
+        if model.is_planar and floating:
+            # The floating JAX pose extracts a principal angle from a rotation.
+            # Integrate curvature for the continuous angle and its derivative
+            # at zero and across complete turns, as in dense planar recordings.
+            _, internal = model.split_configuration(qi)
+            curvature = model.strain(internal).reshape(-1, 3)[:, 0]
+            starts = jnp.cumsum(model.L) - model.L
+            lengths = jnp.clip(jnp.asarray(points)[:, None] - starts, 0, model.L)
+            angles = qi[0] + lengths @ curvature
+            samples = (samples[0].at[:, 0].set(angles), samples[1])
         return (*terms, *samples)
 
     @jax.jit

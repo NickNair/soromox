@@ -13,7 +13,7 @@ from numpy.typing import ArrayLike
 
 from ..types import KinematicsOperation
 from .common.buffers import _check_array, _require_forward_mode, array, material_points
-from .common.recorded import RecordedViews
+from .common.recorded import RecordedGraph, RecordedViews
 from .gvs import prepared_launches as gvs_launches
 from .gvs import recording as gvs_recording
 from .gvs.packed_launches import PackedGVSLaunches
@@ -43,7 +43,7 @@ class DynamicsTerms:
     """Generalized inertia, velocity bias and gravity, including base velocities.
 
     Attributes:
-        inertia: Mass matrices shaped (E, Nv, Nv), or None if omitted by a JVP.
+        inertia: Mass matrices shaped (E, Nv, Nv), or None when omitted.
         bias: Velocity bias forces shaped (E, Nv).
         gravity: Gravity terms shaped (E, Nv).
     """
@@ -420,8 +420,11 @@ class DynamicsEvaluator:
     def prepare_vjp(self, *, directions: int = 1):
         """Prepare independent reverse directions for state derivatives.
 
-        PlanarPCS skips the inertia calculation and the segment Jacobians
-        when only bias or gravity is seeded.
+        The first call records a graph for the requested outputs. Later calls
+        replay it with fresh states and seeds. Calls without an inertia seed
+        use a separate graph that skips the mass matrix and chain Jacobians.
+        Warm up each required case before CUDA capture. Use separate plans
+        for overlapping calls.
 
         Args:
             directions: Number of output seeds per state. Each row gets its own
@@ -430,19 +433,31 @@ class DynamicsEvaluator:
         Returns:
             A callable accepting q, v and optional inertia, bias and gravity
             keyword seeds. Returns fresh configuration and velocity gradients
-            ordered by state row then direction. For a single scalar objective
-            or physical parameters, record() also supports custom tape composition.
+            ordered by state row then direction. Use record() for physical
+            parameters or custom tape composition.
         """
         rows = self._direction_rows(directions)
-        planar = self.owner._planar_recording
         device = self.owner.device
-        dense = (
-            self
-            if directions == 1 or planar is not None
-            else WarpEvaluator(
-                self.owner.model, device=device, batch_size=rows
-            ).prepare_dynamics_terms()
+        inputs = tuple(
+            wp.empty((rows, width), dtype=wp.float64, device=device, requires_grad=True)
+            for _, width in (self._q, self._v)
         )
+        dense = self
+        broadcasts = ()
+        if directions > 1:
+            # Expand states into fixed graph inputs without allocating an
+            # ordinary forward workspace for the extra rows.
+            dense = DynamicsEvaluator(
+                WarpEvaluator(self.owner.model, device=device, batch_size=rows),
+                packed=True,
+            )
+            broadcasts = tuple(
+                wp.launch(
+                    repeat_state, buf.shape, [None, buf], device=device, record_cmd=True
+                )
+                for buf in inputs
+            )
+        graphs = {}
 
         def vjp(q, v, *, inertia=None, bias=None, gravity=None):
             """Apply output cotangents to the dynamics at the supplied states."""
@@ -451,37 +466,47 @@ class DynamicsEvaluator:
             _check_array(v, self._v, device)
             if inertia is None and bias is None and gravity is None:
                 raise ValueError("Supply at least one output seed")
-            inputs = []
-            for x in (q, v):
-                buf = wp.empty(
-                    (rows, x.shape[1]),
-                    dtype=wp.float64,
-                    device=device,
-                    requires_grad=True,
-                )
-                wp.launch(repeat_state, buf.shape, [x, buf], device=device)
-                inputs.append(buf)
-            with wp.Tape() as tape:
-                if planar is not None:
-                    values, _ = planar.record(
-                        *inputs, include_inertia=inertia is not None
-                    )
-                    terms = DynamicsTerms(*values)
-                else:
-                    terms = dense.record(*inputs)
-            grads = {}
-            for output, seed in (
-                (terms.bias, bias),
-                (terms.gravity, gravity),
-                (terms.inertia, inertia),
-            ):
+            include_inertia = inertia is not None
+            seeds = (inertia, bias, gravity) if include_inertia else (bias, gravity)
+            n = self._v[1]
+            if include_inertia:
+                _check_array(inertia, (rows, n, n), device)
+            for seed in (bias, gravity):
                 if seed is not None:
-                    _check_array(seed, output.shape, device)
-                    grads[output] = seed
-            tape.backward(grads=grads)
-            return inputs[0].grad, inputs[1].grad
+                    _check_array(seed, (rows, n), device)
+            if include_inertia not in graphs and device.is_capturing:
+                raise RuntimeError("Warm up the requested VJP before graph capture")
+            if broadcasts:
+                for cmd, x in zip(broadcasts, (q, v), strict=True):
+                    cmd.set_param_at_index(0, x)
+                    cmd.launch()
+            else:
+                wp.copy(inputs[0], q)
+                wp.copy(inputs[1], v)
+            if include_inertia not in graphs:
+                graphs[include_inertia] = dense._vjp_graph(inputs, include_inertia)
+            graph = graphs[include_inertia]
+            for buf, seed in zip(graph.grads.values(), seeds, strict=True):
+                if seed is None:
+                    buf.zero_()
+                else:
+                    wp.copy(buf, seed)
+            graph.launch()
+            # A subsequent replay clears the graph's private input gradients.
+            return wp.clone(inputs[0].grad), wp.clone(inputs[1].grad)
 
         return vjp
+
+    def _vjp_graph(self, inputs, include_inertia):
+        """Bind a dense recording to persistent state and output seed buffers."""
+        with wp.Tape() as tape:
+            terms = self.record(*inputs, include_inertia=include_inertia)
+        outputs = (terms.bias, terms.gravity)
+        if include_inertia:
+            outputs = (terms.inertia, *outputs)
+        return RecordedGraph(
+            tape, grads={x: wp.zeros_like(x, requires_grad=False) for x in outputs}
+        )
 
     def jvp(
         self,
@@ -617,6 +642,7 @@ class DynamicsEvaluator:
         | Sequence[PreparedGVSParameters | None]
         | None = None,
         retain_kinematics: bool = False,
+        include_inertia: bool = True,
     ) -> DynamicsTerms | list[DynamicsTerms]:
         """Record dynamics on the active Warp tape.
 
@@ -629,6 +655,8 @@ class DynamicsEvaluator:
             parameters: For GVS only. A shared bundle for a dense batch or one entry per model
                 for `from_models`. Use `None` for the original model parameters.
             retain_kinematics: Save node states for `record_from()`.
+            include_inertia: Set to False for dense force derivatives without
+                sampling. The returned inertia is then None.
 
         Returns:
             Fresh DynamicsTerms or a list in model order.
@@ -645,17 +673,24 @@ class DynamicsEvaluator:
         )
         if not owner._is_gvs and any(p is not None for p in params):
             raise ValueError("Physical parameter recording requires GVS")
+        if not include_inertia and (owner._rods or retain_kinematics):
+            raise ValueError("Force recordings require a dense batch without samples")
         if owner._rods:
             q = tuple(q)
         if owner._planar_recording is not None:
             _check_array(q, self._q, owner.device)
             _check_array(v, self._v, owner.device)
             results = owner._planar_recording.record(
-                q, v, retain_kinematics=retain_kinematics
+                q,
+                v,
+                retain_kinematics=retain_kinematics,
+                include_inertia=include_inertia,
             )
             q_rows = ()
         else:
-            results, q_rows = self._record_spatial(q, v, params, retain_kinematics)
+            results, q_rows = self._record_spatial(
+                q, v, params, retain_kinematics, include_inertia
+            )
         history = None
         if retain_kinematics:
             nodes = [row[3:] for row in results] if owner._rods else results[1]
@@ -679,7 +714,7 @@ class DynamicsEvaluator:
         terms, _ = results
         return DynamicsTerms(*terms, history)
 
-    def _record_spatial(self, q, v, params, retain_kinematics):
+    def _record_spatial(self, q, v, params, retain_kinematics, include_inertia):
         """Bind the shared spatial recording schedule for dense or grouped rods.
 
         Args:
@@ -687,6 +722,7 @@ class DynamicsEvaluator:
             v: Dense spatial velocities or per-model velocities.
             params: Per-rod physical parameter bindings.
             retain_kinematics: Save node data for sampling on this tape.
+            include_inertia: Retain the Jacobian and mass matrix columns.
 
         Returns:
             Recorded dynamics results and the row views used by the spatial sampler.
@@ -710,12 +746,15 @@ class DynamicsEvaluator:
                 q_views, v_views = self._input_views
                 q_rows = q_views.bind(q, references=True)
                 v_rows = v_views.bind(v, references=True)
-        if retain_kinematics not in self._batches:
+        key = (retain_kinematics, include_inertia)
+        if key not in self._batches:
             batch_type = RecordedDynamicsBatch if owner._rods else DenseDynamicsBatch
-            self._batches[retain_kinematics] = batch_type(
-                owner._recorders, retain_kinematics=retain_kinematics
+            self._batches[key] = batch_type(
+                owner._recorders,
+                retain_kinematics=retain_kinematics,
+                include_inertia=include_inertia,
             )
-        batch = self._batches[retain_kinematics]
+        batch = self._batches[key]
         results = batch.evaluate(
             q_rows, v_rows, parameters=params, output_references=True
         )

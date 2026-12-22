@@ -196,17 +196,19 @@ class _RecordedDynamicsData:
         joint_nodes: Shared traversal view of joint operators and coordinate
             mappings.
         cell_nodes: Shared traversal view of cell operators and coordinate mappings.
-        jac: Writable node Jacobian history (nodes, 6, Nv).
+        jac: Node Jacobian history (nodes, 6, Nv). Force projections only
+            need the six root columns for a floating base.
         bias: Writable body convective-acceleration history (nodes, 6).
         velocity: Writable body spatial-velocity history (nodes, 6).
         gravity: Writable body gravity history (nodes, 6).
         masses: Input weighted inertias (items, 6 or 36), with tip items in full
             layout.
-        weighted_jac: Retained inertia actions on Jacobian columns (items, 6, Nv).
+        weighted_jac: Inertia actions (items, 6, columns). The column count
+            is Nv for full dynamics and zero for forces alone.
         bias_wrench: Retained velocity-bias wrenches (items, 6).
         gravity_wrench: Retained weighted gravity vectors (items, 6).
         composite_wrenches: Subtree wrenches in each node's parent frame
-            (nodes excluding the root, 6, Nv + 2). The final columns hold
+            (nodes excluding the root, 6, columns + 2). The final columns hold
             the velocity bias and signed gravity wrenches.
         inertia: Output inertia matrix (1, Nv, Nv).
         coriolis: Output Coriolis-times-velocity (1, Nv).
@@ -362,7 +364,7 @@ def _root(frame: _RecordedDynamicsData, index: int):
     else:
         for row in range(6):
             gravity[row] = frame.root_gravity[row]
-    for column in range(frame.v.shape[1]):
+    for column in range(frame.jac.shape[2]):
         values = _root_jacobian_column(rotation, column)
         for row in range(6):
             frame.jac[0, row, column] = values[row]
@@ -457,25 +459,28 @@ def _mass_action(frame: _RecordedDynamicsData, index: int):
         result (None): Writes weighted Jacobian columns; column zero also writes
             velocity-bias and gravity wrenches for reuse by every projection row.
     """
-    n = frame.v.shape[1]
-    item, col = index // n, index % n
+    # With no inertia columns, launch just one thread per mass point.
+    columns = frame.weighted_jac.shape[2]
+    width = wp.max(1, columns)
+    item, col = index // width, index % width
     node = (
         (item // frame.points) * (frame.cell.num_cells[0] + 1) + item % frame.points + 2
     )
-    column = Vec6d()
-    velocity = Vec6d()
-    acceleration = Vec6d()
-    gravity = Vec6d()
-    for r in range(6):
-        column[r] = frame.jac[node, r, col]
-        if col == 0:
+    if columns > 0:
+        column = Vec6d()
+        for r in range(6):
+            column[r] = frame.jac[node, r, col]
+        weighted = spatial_mass_action(frame.masses, item, column)
+        for r in range(6):
+            frame.weighted_jac[item, r, col] = weighted[r]
+    if col == 0:
+        velocity = Vec6d()
+        acceleration = Vec6d()
+        gravity = Vec6d()
+        for r in range(6):
             velocity[r] = frame.velocity[node, r]
             acceleration[r] = frame.bias[node, r]
             gravity[r] = frame.gravity[node, r]
-    weighted = spatial_mass_action(frame.masses, item, column)
-    for r in range(6):
-        frame.weighted_jac[item, r, col] = weighted[r]
-    if col == 0:
         momentum = spatial_mass_action(frame.masses, item, velocity)
         wrench = spatial_mass_action(
             frame.masses, item, acceleration
@@ -498,7 +503,7 @@ def _local_wrench(frame: _RecordedDynamicsData, item: int, column: int) -> Vec6d
     Returns:
         Wrench expressed in the mass point's body frame.
     """
-    n = frame.v.shape[1]
+    n = frame.weighted_jac.shape[2]
     wrench = Vec6d()
     for k in range(6):
         if column < n:
@@ -560,10 +565,11 @@ def _project(frame: _RecordedDynamicsData, index: int):
     n = frame.v.shape[1]
     # Full sectional and tip inertias have independently differentiable entries.
     # Mirroring their outputs would lose derivatives off the diagonal.
+    columns = frame.weighted_jac.shape[2]
     full = frame.masses.shape[1] == 36
     row = int(0)
     column = int(0)
-    if full:
+    if full or columns == 0:
         row, column = index % n, index // n
     else:
         row, column = projection_indices(n, index)
@@ -598,11 +604,11 @@ def _project(frame: _RecordedDynamicsData, index: int):
                     )
     # Keep these stores here. Replaying a separate writer during backward
     # can overwrite the primal outputs with the replayed loop accumulator.
-    if column < n:
+    if column < columns:
         frame.inertia[0, row, column] = value
         if row != column and not full:
             frame.inertia[0, column, row] = value
-    elif column == n:
+    elif column == columns:
         frame.coriolis[0, row] = value
     else:
         frame.gravity_force[0, row] = value
@@ -876,7 +882,7 @@ class RecordedDynamicsBatch:
 
     _dense = False
 
-    def __init__(self, evaluators, *, retain_kinematics=False):
+    def __init__(self, evaluators, *, retain_kinematics=False, include_inertia=True):
         """Cache a packed schedule for heterogeneous dynamics evaluators.
 
         Args:
@@ -884,6 +890,8 @@ class RecordedDynamicsBatch:
                 one Warp device. Sizes and base types may differ.
             retain_kinematics (bool): Return node Jacobians and inverse adjoints
                 for evaluating poses and Jacobians at material points.
+            include_inertia: Compute and retain inertia columns. Dense force
+                recordings can omit them when no samples are requested.
 
         Returns:
             result (None): Stores evaluator order, per-stage work maps and total workspace size.
@@ -897,6 +905,21 @@ class RecordedDynamicsBatch:
         self.device = self.evaluators[0].device
         if any(e.device != self.device for e in self.evaluators):
             raise ValueError("All evaluators must use the same device")
+        if not include_inertia and (retain_kinematics or not self._dense):
+            raise ValueError("Force recordings require a dense batch without samples")
+        self.include_inertia = include_inertia
+        shapes = [e.shapes for e in self.evaluators]
+        if not include_inertia:
+            shapes = [
+                dict(
+                    e.shapes,
+                    jac=(1, 6, 6 if e.floating else 0),
+                    weighted_jac=(e.masses.shape[0], 6, 0),
+                    inertia=(1, 0, 0),
+                    composite_wrenches=(e.shapes["composite_wrenches"][0], 6, 2),
+                )
+                for e in self.evaluators
+            ]
         counts = [
             (
                 e.internal if e.floating else 0,
@@ -904,11 +927,11 @@ class RecordedDynamicsBatch:
                 e.segments,
                 e.segments * e.cells * e.cell_lanes,
                 1,
-                e.velocities,
+                e.velocities if include_inertia else 0,
                 1,
-                e.masses.shape[0] * e.velocities,
-                e.velocities + 2,
-                e.projection_count,
+                e.masses.shape[0] * (e.velocities if include_inertia else 1),
+                e.velocities + 2 if include_inertia else 2,
+                e.projection_count if include_inertia else 2 * e.velocities,
             )
             for e in self.evaluators
         ]
@@ -916,7 +939,7 @@ class RecordedDynamicsBatch:
             _RecordedDynamicsData,
             _CPU_KERNELS if self.device.is_cpu else _KERNELS,
             counts,
-            [e.shapes.values() for e in self.evaluators],
+            [row.values() for row in shapes],
             device=self.device,
         )
 
@@ -934,7 +957,7 @@ class RecordedDynamicsBatch:
         inputs, frames = [], []
         outputs = ("inertia", "coriolis", "gravity_force")
         rows, self._output_views = arena.allocate_rows(
-            [e.shapes for e in self.evaluators],
+            shapes,
             dense_fields=outputs if self._dense else (),
         )
         for e, defaults, buffers in zip(
@@ -991,6 +1014,8 @@ class RecordedDynamicsBatch:
             descriptors, terms, histories = self.layout.bind_dense(
                 inputs, self._output_views
             )
+            if not self.include_inertia:
+                terms = (None, *terms[1:])
             outputs = terms, histories
         else:
             descriptors, outputs = self.layout.bind(
