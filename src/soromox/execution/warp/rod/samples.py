@@ -23,7 +23,9 @@ from .basis import _unscaled_column
 
 # Re-export the operators used by packed Warp integrations.
 from .jets.spatial_samples import (  # noqa: F401
-    _DirectionalSamples,
+    _SpatialSamplingData as _DirectionalSamples,
+)
+from .jets.spatial_samples import (  # noqa: F401
     directional_samples,
     launch_kinematics_jvp,
     sample_column_jvp,

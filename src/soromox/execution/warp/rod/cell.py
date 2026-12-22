@@ -9,7 +9,11 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
     spatial_left_jacobian_derivatives,
 )
-from soromox.execution.warp.common.magnus import magnus_jacobian_action
+from soromox.execution.warp.common.magnus import (
+    magnus_jacobian_action,
+    magnus_node,
+    magnus_weights,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
@@ -174,10 +178,7 @@ def cell_kinematics_from_samples(
     Returns:
         Prepared native cell geometry, tangent coefficients, and velocity operands.
     """
-    alpha = length * width * wp.float64(0.5)
-    commutator_coefficient = (
-        wp.sqrt(wp.float64(3.0)) * length * length * width * width / wp.float64(12.0)
-    )
+    alpha, commutator_coefficient = magnus_weights(length * width)
     magnus = length * width * xi1
     magnus_dot = length * width * xid1
     if constant_strain == 0:
@@ -652,8 +653,8 @@ def _parameterized_cell_geometry(data: RodCellTermsData, item: int):
     coordinate = environment * data.segment_lengths.shape[0] + segment
     length, width = data.segment_lengths[segment], data.cell_widths[local_item]
     start = data.strain.starts[segment, local_item % cells]
-    z1 = start + (wp.float64(0.5) - wp.sqrt(wp.float64(3.0)) / wp.float64(6.0)) * width
-    z2 = start + (wp.float64(0.5) + wp.sqrt(wp.float64(3.0)) / wp.float64(6.0)) * width
+    z1 = magnus_node(start, width, 1)
+    z2 = magnus_node(start, width, 2)
     return local_item, segment, coordinate, length, width, z1, z2
 
 

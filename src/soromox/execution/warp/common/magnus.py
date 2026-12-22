@@ -1,10 +1,43 @@
-"""Directional derivatives of the two-node Magnus map for spatial rods."""
+"""Directional derivatives of the two-node Magnus map for rods with varying strain."""
 
 from __future__ import annotations
+
+from typing import Any
 
 import warp as wp
 
 from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+
+
+@wp.func
+def magnus_node(start: wp.float64, width: wp.float64, node: int):
+    """Locate a Gauss node of the two-point Magnus rule.
+
+    Args:
+        start: Normalized distance to the cell entrance.
+        width: Cell width as a fraction of the segment length.
+        node: One for the first node or two for the second.
+
+    Returns:
+        Normalized distance from the segment entrance.
+    """
+    offset = wp.float64(2 * node - 3) * wp.sqrt(wp.float64(3.0)) / wp.float64(6.0)
+    return start + (wp.float64(0.5) + offset) * width
+
+
+@wp.func
+def magnus_weights(distance: Any):
+    """Compute the two-point Magnus weights for an integration interval.
+
+    Args:
+        distance: Physical interval length as an FP64 scalar or Jet.
+
+    Returns:
+        Weight of each strain sample and weight of their Lie bracket.
+    """
+    return distance * wp.float64(0.5), wp.sqrt(
+        wp.float64(3.0)
+    ) * distance * distance / wp.float64(12.0)
 
 
 @wp.func

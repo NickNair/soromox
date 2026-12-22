@@ -96,7 +96,9 @@ def test_forward(request, factory, constant_segments, floating, native_warp_devi
 
 
 @pytest.mark.parametrize("floating", [False, True])
-@pytest.mark.parametrize("family", ["planar", "pcs", "gvs", "sigmoid"])
+@pytest.mark.parametrize(
+    "family", ["planar", "planar-rotation", "pcs", "pcs-rotation", "gvs", "sigmoid"]
+)
 def test_rod_jvp(
     make_planar_pcs_model,
     make_pcs_model,
@@ -118,8 +120,11 @@ def test_rod_jvp(
     Returns:
         None. Checks the values and derivatives for both rows of a batch.
     """
-    if family in ("pcs", "planar"):
-        model = (make_planar_pcs_model if family == "planar" else make_pcs_model)("jax")
+    if family.startswith(("pcs", "planar")):
+        factory = (
+            make_planar_pcs_model if family.startswith("planar") else make_pcs_model
+        )
+        model = factory("jax")
         if floating:
             model = type(model)(model.params, floating_base=True)
     else:
@@ -132,6 +137,18 @@ def test_rod_jvp(
     q = rng.uniform(-0.2, 0.2, (2, model.num_coordinates))
     if floating and not model.is_planar:
         q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
+    if family == "planar-rotation":
+        # Include straight segments and both signs beyond the series cutoff.
+        internal = q[:, 3:] if floating else q
+        internal[0] = 0.0
+        internal[1, 0] = 4.5
+        internal[1, internal.shape[1] // 2] = -6.0
+    if family == "pcs-rotation":
+        # Exercise both the straight limit and rotations beyond the series
+        # cutoff within a single cell, with simultaneous axial strain.
+        internal = q[:, 7:] if floating else q
+        internal[0] = 0.0
+        internal[1, :4] = [8.0, -6.0, 0.12, 0.05]
     v = rng.normal(size=(2, model.num_velocities))
     dq, dv = rng.normal(size=q.shape), rng.normal(size=v.shape)
     dyn = WarpEvaluator(
@@ -201,6 +218,65 @@ def test_rod_jvp(
             rtol=1e-6,
             atol=2e-8,
         )
+
+
+def test_spatial_cell_columns(make_gvs_model, native_warp_device):
+    """Check packed column calls against the complete cell map.
+
+    Args:
+        make_gvs_model: Factory for a rod with joints and unequal link bases.
+        native_warp_device: Warp device under test.
+
+    Returns:
+        None. Checks active columns, their variations and untouched padding.
+    """
+    from soromox.execution.warp.rod.jets import J, seeded, spatial
+
+    @wp.kernel(enable_backward=False)
+    def columns(
+        model: spatial.RodJetData,
+        q: wp.array2d[J.scalar],
+        v: wp.array2d[J.scalar],
+        out: wp.array3d[spatial.SpatialVectorJet],
+    ):
+        """Write the map one slot per thread.
+
+        Args:
+            model: Spatial rod descriptor.
+            q: Configuration Jets.
+            v: Velocity Jets.
+            out: Cell maps by environment, item and slot.
+
+        Returns:
+            None. Fills active slots of the map.
+        """
+        row, item, slot = wp.tid()
+        spatial.transform_cell(model, q, v, out, row, item, slot)
+
+    model = make_gvs_model("jax", floating_base=True)
+    device = native_warp_device
+    op = WarpEvaluator(model, device=device).prepare_dynamics_terms().prepare_jvp()
+    rng = np.random.default_rng(46)
+    q, v, dq, dv = (
+        wp.array(rng.normal(size=(1, n)), dtype=wp.float64, device=device)
+        for n in (model.num_coordinates, model.num_velocities) * 2
+    )
+    data = op.model
+    items = data.segment_lengths.shape[0] * (data.cells + 1)
+    width = data.link_local_to_global.shape[1]
+    full = wp.zeros(
+        (1, items, 8 + width), dtype=spatial.SpatialVectorJet, device=device
+    )
+    packed = wp.zeros_like(full)
+    args = [data, seeded(q, dq), seeded(v, dv)]
+    wp.launch(spatial.cell_transforms, (1, items), [*args, full], device=device)
+    wp.launch(columns, (1, items, 4 + width), [*args, packed], device=device)
+    assert_allclose(
+        packed.numpy().view(np.float64),
+        full.numpy().view(np.float64),
+        rtol=2e-12,
+        atol=2e-13,
+    )
 
 
 def test_launch_contract(make_planar_pcs_model):
@@ -897,9 +973,13 @@ def test_prepared_jvp_and_vjp(
             rng.normal(size=shape) * 0.2, dtype=wp.float64, device=native_warp_device
         )
 
-    jvp = dyn.prepare_jvp(directions=3)
-    forces = dyn.prepare_jvp(directions=3, include_inertia=False)
-    vjp = dyn.prepare_vjp(directions=3)
+    # Exercise shared rotation coefficients on planar rods and compare
+    # them with uncached individual calls below.
+    directions = 4 if model.is_planar else 3
+    rows = 2 * directions
+    jvp = dyn.prepare_jvp(directions=directions)
+    forces = dyn.prepare_jvp(directions=directions, include_inertia=False)
+    vjp = dyn.prepare_vjp(directions=directions)
     recordings = []
     build = type(vjp)._record_graph
 
@@ -916,7 +996,7 @@ def test_prepared_jvp_and_vjp(
         return build(self, include_inertia)
 
     monkeypatch.setattr(type(vjp), "_record_graph", track)
-    dq, dv = random(6, nq), random(6, n)
+    dq, dv = random(rows, nq), random(rows, n)
     address = None
     for _ in range(2):
         q, v = random(2, nq), random(2, n)
@@ -931,13 +1011,13 @@ def test_prepared_jvp_and_vjp(
                 getattr(subset, name).numpy(), getattr(dots, name).numpy(), atol=1e-12
             )
         seeds = {
-            "inertia": random(6, n, n),
-            "bias": random(6, n),
-            "gravity": random(6, n),
+            "inertia": random(rows, n, n),
+            "bias": random(rows, n),
+            "gravity": random(rows, n),
         }
         gq, gv = vjp(q, v, **seeds)
         product = sum(
-            (getattr(dots, name).numpy() * seed.numpy()).reshape(6, -1).sum(axis=1)
+            (getattr(dots, name).numpy() * seed.numpy()).reshape(rows, -1).sum(axis=1)
             for name, seed in seeds.items()
         )
         transpose = (gq.numpy() * dq.numpy()).sum(axis=1) + (
@@ -973,11 +1053,13 @@ def test_prepared_jvp_and_vjp(
             atol=0,
             rtol=0,
         )
-        for i in range(3):
-            _, ref = dyn.jvp(q, v, dq[i::3].contiguous(), dv[i::3].contiguous())
+        for i in range(directions):
+            _, ref = dyn.jvp(
+                q, v, dq[i::directions].contiguous(), dv[i::directions].contiguous()
+            )
             for name in seeds:
                 assert_allclose(
-                    getattr(dots, name).numpy()[i::3],
+                    getattr(dots, name).numpy()[i::directions],
                     getattr(ref, name).numpy(),
                     atol=2e-11,
                 )

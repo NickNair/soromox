@@ -2,13 +2,14 @@
 
 import warp as wp
 
+from ...common.magnus import magnus_weights
 from ..basis import _unscaled_column
 from . import spatial
 from .common import J, seeded
 
 
 @wp.struct
-class _DirectionalSamples:
+class _SpatialSamplingData:
     """Fixed material locations and sampling constants for a spatial rod.
 
     Attributes:
@@ -39,7 +40,7 @@ class _DirectionalSamples:
 @wp.func
 def _directional_strain_at(
     model: spatial.RodJetData,
-    samples: _DirectionalSamples,
+    samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     environment: int,
     segment: int,
@@ -101,7 +102,7 @@ def _directional_strain_at(
 @wp.func
 def _directional_sample_cell(
     model: spatial.RodJetData,
-    samples: _DirectionalSamples,
+    samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     environment: int,
     sample: int,
@@ -155,20 +156,16 @@ def _directional_sample_cell(
         )
     if model.link_constant_strain[segment] != 0:
         return spatial.scale(x, h), spatial.scale(b, h)
-    k = wp.sqrt(wp.float64(3.0)) * h * h / wp.float64(12.0)
-    a = h * wp.float64(0.5)
-    return spatial.add(
-        spatial.scale(spatial.add(x, y), a), spatial.scale(spatial.bracket(x, y), k)
-    ), spatial.add(
-        spatial.scale(spatial.add(b, g), a),
-        spatial.scale(spatial.add(spatial.bracket(x, g), spatial.bracket(b, y)), k),
+    half, k = magnus_weights(h)
+    return spatial.magnus_increment(x, y, half, k), spatial.magnus_direction(
+        x, y, b, g, half, k
     )
 
 
 @wp.func
 def sample_column_jvp(
     model: spatial.RodJetData,
-    samples: _DirectionalSamples,
+    samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     poses: wp.array4d[wp.float64],
     jacobians: wp.array4d[wp.float64],
@@ -236,30 +233,29 @@ def sample_column_jvp(
                 model, samples, q, environment, sample, coordinate
             )
         else:
-            x, rate, bias, b = spatial.increment(
-                model, segment, cell, coordinate, q, q, environment
+            x, _rate, _bias, left, right = spatial.strain_increment(
+                model, segment, cell, q, q, environment
             )
+            mapping = model.link_local_to_global
+            if cell < 0:
+                mapping = model.joint_local_to_global
+            for local in range(mapping.shape[1]):
+                index = mapping[segment, local]
+                if index >= 0 and index + 6 * int(model.floating) == coordinate:
+                    b = spatial.local_source(
+                        model, segment, cell, local, q, environment, left, right
+                    )
         rot = rot * J.exp_map(x.w)
-        # The right Jacobian applied to pure translation gives the shift
-        # in child axes. The same transport advances a body Jacobian column.
-        shift, unused = spatial.transport(
-            x,
-            spatial.SpatialVectorJet(),
-            spatial.SpatialVectorJet(spatial.SpatialVectorJet().w, x.u),
-            spatial.SpatialVectorJet(),
-            spatial.SpatialVectorJet(),
-            spatial.SpatialVectorJet(),
-            False,
+        inverse, tangent, _weight_rate = spatial.transport_weights(
+            x, spatial.SpatialVectorJet()
         )
+        # J_r applied to pure translation gives the shift in child axes.
+        translation = spatial.SpatialVectorJet(spatial.SpatialVectorJet().w, x.u)
+        shift = spatial.transport_column(x, translation, tangent)
         pos = pos + wp.quat_rotate(rot, shift.u)
-        y, unused2 = spatial.transport(
-            x,
-            spatial.SpatialVectorJet(),
-            b,
-            spatial.SpatialVectorJet(),
-            y,
-            spatial.SpatialVectorJet(),
-            False,
+        y = spatial.add(
+            spatial.transport_column(x, y, inverse),
+            spatial.transport_column(x, b, tangent),
         )
     result = spatial.SpatialVectorJet(
         wp.quat_rotate(rot, y.w), wp.quat_rotate(rot, y.u)
@@ -293,7 +289,7 @@ def sample_column_jvp(
 @wp.kernel(enable_backward=False, module="unique", module_options={"max_unroll": 1})
 def _sample_jvp(
     model: spatial.RodJetData,
-    samples: _DirectionalSamples,
+    samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     poses: wp.array4d[wp.float64],
     jacobians: wp.array4d[wp.float64],
@@ -338,8 +334,8 @@ def directional_samples(sampler):
     Returns:
         Device views of the sample locations and basis coefficients.
     """
-    samples = _DirectionalSamples()
-    for name in _DirectionalSamples.vars:
+    samples = _SpatialSamplingData()
+    for name in _SpatialSamplingData.vars:
         setattr(
             samples,
             name,

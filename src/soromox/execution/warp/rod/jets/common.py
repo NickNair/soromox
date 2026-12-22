@@ -1,4 +1,4 @@
-"""State seeding, prepared dynamics calls and result storage for rod Jets."""
+"""Shared geometry, state seeding and prepared dynamics calls for rod Jets."""
 
 import warp as wp
 
@@ -6,6 +6,65 @@ from ...common.buffers import _check_array, _require_forward_mode
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 J = wp.JetSpace(1, dtype=wp.float64)
+
+
+@wp.struct
+class RotationJacobianCoefficients:
+    """Scalar coefficients shared by the SE(2) and SE(3) motion maps.
+
+    Derivatives are with respect to the squared rotation angle. The derivative
+    of sinc follows from cosc and tanc, so only two slopes are stored.
+
+    Attributes:
+        values: Sinc, cosc and tanc in that order.
+        slopes: First derivatives of cosc and tanc.
+        second_derivatives: Second derivatives of cosc and tanc, used when
+            differentiating the slopes.
+    """
+
+    values: wp.vec3d
+    slopes: wp.vec2d
+    second_derivatives: wp.vec2d
+
+
+@wp.func
+def rotation_coefficient_jets(
+    delta: wp.float64, coefficients: RotationJacobianCoefficients
+):
+    """Differentiate the coefficients of the rotational Jacobian.
+
+    Args:
+        delta: Directional change of the squared rotation angle.
+        coefficients: Values and slopes at the unperturbed angle.
+
+    Returns:
+        Jets of sinc, cosc and tanc, including at zero rotation.
+    """
+    values = coefficients.values
+    slopes = coefficients.slopes
+    return (
+        J.directional(values[0], wp.float64(0.5) * (values[2] - values[1]) * delta),
+        J.directional(values[1], slopes[0] * delta),
+        J.directional(values[2], slopes[1] * delta),
+    )
+
+
+@wp.func
+def rotation_slope_jets(delta: wp.float64, coefficients: RotationJacobianCoefficients):
+    """Differentiate the slopes used in transport and convective acceleration.
+
+    Args:
+        delta: Directional change of the squared rotation angle.
+        coefficients: Slopes and second derivatives at the unperturbed angle.
+
+    Returns:
+        Jets of the cosc and tanc slopes with respect to squared angle.
+    """
+    slopes = coefficients.slopes
+    second = coefficients.second_derivatives
+    return J.directional(slopes[0], second[0] * delta), J.directional(
+        slopes[1], second[1] * delta
+    )
 
 
 @wp.kernel
@@ -159,7 +218,7 @@ class DynamicsJVP:
             )
 
         args = [a for t in results for a in (t.inertia, t.bias, t.gravity)]
-        schedule(record, self.model, qs, vs, args)
+        schedule(record, self.model, qs, vs, args, q_shape[0])
         self.bound = self.model
 
     def __call__(self, q, v, dq, dv, *, parameters=None):
