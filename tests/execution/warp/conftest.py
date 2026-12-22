@@ -110,6 +110,7 @@ def make_gvs_model() -> ModelFactory:
         backend: ExecutionBackend,
         *,
         floating_base: bool = False,
+        fixed_mount: bool = False,
         alternate_orders: bool = False,
         constant_segments: tuple[int, ...] = (),
         strain: str = "linear",
@@ -121,6 +122,7 @@ def make_gvs_model() -> ModelFactory:
         Args:
             backend: Execution backend for the returned model.
             floating_base: Whether the rod has a free spatial base.
+            fixed_mount: Fix the first joint to avoid duplicating a free base motion.
             alternate_orders: Whether to reverse the polynomial orders within each basis.
             constant_segments: Indices of links with order zero on every active row.
             strain: Strain parameterization used to build the model.
@@ -186,6 +188,17 @@ def make_gvs_model() -> ModelFactory:
                     num_gauss_points=segment.num_gauss_points,
                 )
                 for i, segment in enumerate(model_segments)
+            )
+        if fixed_mount:
+            first = model_segments[0]
+            model_segments = (
+                GVSSegment(
+                    joint=JointSpec.fixed(),
+                    link=first.link,
+                    strain_parameterization=first.strain_parameterization,
+                    num_gauss_points=first.num_gauss_points,
+                ),
+                *model_segments[1:],
             )
         return GVS.from_segments(
             model_segments,

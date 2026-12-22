@@ -63,8 +63,11 @@ terms, dterms = dynamics.jvp(q, v, dq, dv)
 samples, dsamples = kinematics.jvp(q, dq)
 ```
 
-For example, `dterms.bias` gives the change in velocity bias and
-`dsamples.poses` gives the change in the base and tip poses. Prepare
+By default, `dynamics.jvp` returns the mass matrix, velocity bias and
+gravity with their derivatives. If you only need bias and gravity, pass
+`include_inertia=False` to skip both inertia arrays.
+
+For kinematics, `dsamples.poses` gives the change in the base and tip poses. Prepare
 kinematics with the default `outputs="both"` and call `jvp` outside a tape.
 
 For spatial PCS and GVS, pass `parameters=` to either call to vary physical
@@ -98,8 +101,11 @@ model. This option requires `retain_kinematics=False`.
 
 ### Batch dynamics directions
 
-For states that share one model, prepare a callable for each mode you need.
-This example evaluates four directions per state for bias and gravity.
+For `E` states that share a model, prepare a callable with the number of
+directions per state. With four directions, each seed array has `4 * E` rows
+grouped by state. For repeated JVPs, update input arrays in place to reuse
+their bindings. Passing replacement arrays also works. The forward calls
+reuse their outputs, so copy any results you need before the next call.
 
 ```python
 push = dynamics.prepare_jvp(directions=4, include_inertia=False)
@@ -109,16 +115,45 @@ pull = dynamics.prepare_vjp(directions=4)
 q_grad, v_grad = pull(q, v, bias=bias_seeds, gravity=gravity_seeds)
 ```
 
-For `E` states, keep `E` rows in `q` and `v`. Each seed and result array has
-`4 * E` rows, with the four directions for each state stored consecutively.
-The forward call reuses its result arrays, so copy any values you need
-before calling it again. Here both inertia fields are `None`. The reverse
-call returns fresh gradients. Pass an `inertia` seed to include the mass
-matrix in the reverse calculation.
+Here `push` returns bias and gravity per direction. The reverse call returns
+fresh gradients. Pass an `inertia` seed to include the mass matrix in the
+reverse calculation. Use separate callables for concurrent evaluations.
+Before CUDA capture, run the reverse call once with each combination of seeds.
 
-Use separate callables for concurrent evaluations. Before CUDA capture,
-run the reverse call once with each combination you need, with or without
-an inertia seed.
+### Differentiate products and solves
+
+When you need the product `M x`, you can skip forming the matrix derivative.
+Supply `x` per state and optionally `dx` per direction.
+
+```python
+apply = dynamics.prepare_inertia_action_jvp(directions=4)
+Mx, dMx = apply(q, x, dq_batch, dx_batch)
+```
+
+The derivative is `(dM) x + M dx`. Omit `dx_batch` to hold `x` fixed.
+For kinetic energy, use the velocity as the vector.
+
+```python
+energy = dynamics.prepare_kinetic_energy_jvp(directions=4)
+T, dT = energy(q, v, dq_batch, dv_batch)
+```
+
+To solve for acceleration, supply actuation plus external force minus passive
+force as `force`, and its total derivative as `dforce`. The mass matrix must
+be positive definite.
+
+```python
+solve = dynamics.prepare_acceleration_jvp(directions=4)
+a, da = solve(q, v, dq_batch, dv_batch, applied_force=force, d_applied_force=dforce)
+
+inverse = dynamics.prepare_inverse_dynamics_jvp(directions=4)
+force, dforce = inverse(q, v, dq_batch, dv_batch, acceleration=a, d_acceleration=da)
+```
+
+Both calls include bias and gravity. The inverse call returns `M a + bias + gravity`.
+Supply `passive_force` and `d_passive_force` to include passive effort as in
+`model.inverse_dynamics`. Products, energies, accelerations and forces have
+one value per state and one derivative per direction.
 
 ## API reference
 

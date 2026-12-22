@@ -35,6 +35,8 @@ from .rod.jets import (
 )
 from .rod.jets import planar as planar_jets
 from .rod.jets import spatial as spatial_jets
+from .rod.jets.acceleration import AccelerationJVP
+from .rod.jets.inertia import InertiaActionJVP, InverseDynamicsJVP, KineticEnergyJVP
 
 if TYPE_CHECKING:
     from .gvs.operands import GVSOperandSource
@@ -413,19 +415,102 @@ class DynamicsEvaluator:
                 seeds and results have E * D. Use separate callables for
                 overlapping calls.
         """
+        return self._prepare_jvp(self._direction_rows(directions), include_inertia)
+
+    def prepare_inertia_action_jvp(self, *, directions: int = 1) -> InertiaActionJVP:
+        """Prepare the product M x and its derivative for a dense batch.
+
+        Args:
+            directions: Consecutive seed rows per state.
+
+        Returns:
+            A callable accepting q, x, dq and optional dx. It returns M x per
+            state and (dM) x + M dx per direction, reusing its output buffers.
+            Omit dx to obtain (dM) x alone.
+        """
+        return InertiaActionJVP(self, self._direction_rows(directions))
+
+    def prepare_inverse_dynamics_jvp(
+        self, *, directions: int = 1
+    ) -> InverseDynamicsJVP:
+        """Prepare the effort for a prescribed acceleration and its derivative.
+
+        Args:
+            directions: Consecutive seed rows per state.
+
+        Returns:
+            A callable accepting q, v, dq, dv and keyword arguments acceleration
+            and optional d_acceleration. It returns M a + bias + gravity and its
+            directions in reusable arrays. Supply passive_force and
+            d_passive_force to include passive effort as in model.inverse_dynamics.
+        """
+        return InverseDynamicsJVP(self, self._direction_rows(directions))
+
+    def prepare_kinetic_energy_jvp(self, *, directions: int = 1) -> KineticEnergyJVP:
+        """Prepare kinetic energy and its derivative for a dense batch.
+
+        Args:
+            directions: Consecutive seed rows per state.
+
+        Returns:
+            A callable accepting q, v, dq, dv and returning one energy per
+            state and one scalar per direction in reusable arrays.
+        """
+        return KineticEnergyJVP(self, self._direction_rows(directions))
+
+    def prepare_acceleration_jvp(self, *, directions: int = 1) -> AccelerationJVP:
+        """Prepare forward dynamics and its derivatives for a dense batch.
+
+        Call the result with the same ``q, v, dq, dv`` as ``prepare_jvp``
+        and supply ``applied_force`` and ``d_applied_force`` by keyword.
+        The applied force is actuation plus external force minus passive force.
+        The solver includes bias and gravity and requires a positive definite
+        mass matrix.
+
+        Args:
+            directions: Consecutive seed rows per state, shared by the state and
+                applied force tangents.
+
+        Returns:
+            A callable returning acceleration per state and its variation per
+            direction. Its two output arrays are reused on subsequent calls.
+        """
         rows = self._direction_rows(directions)
+        return AccelerationJVP(self, rows)
+
+    def _prepare_jvp(
+        self, rows, include_inertia, *, action=None, primal=None, action_only=False
+    ):
+        """Bind the rod kernels for terms or the forward dynamics residual.
+
+        Args:
+            rows: Total number of direction rows.
+            include_inertia: Whether to project the entire inertia matrix.
+            action: Optional generalized vector and its directions.
+            primal: Optional terms and solve for implicit derivatives.
+            action_only: Project M x alone, skipping bias and gravity.
+
+        Returns:
+            Prepared directional evaluation with private workspaces.
+        """
         n = self._v[1]
         device = self.owner.device
-        results = tuple(
-            DynamicsTerms(
-                wp.empty((rows, n, n), dtype=wp.float64, device=device)
-                if include_inertia
-                else None,
-                wp.empty((rows, n), dtype=wp.float64, device=device),
-                wp.empty((rows, n), dtype=wp.float64, device=device),
+        if action_only:
+            results = tuple(
+                wp.empty((count, n), dtype=wp.float64, device=device)
+                for count in (self._v[0], rows)
             )
-            for _ in range(2)
-        )
+        else:
+            results = tuple(
+                DynamicsTerms(
+                    wp.empty((rows, n, n), dtype=wp.float64, device=device)
+                    if include_inertia
+                    else None,
+                    wp.empty((rows, n), dtype=wp.float64, device=device),
+                    wp.empty((rows, n), dtype=wp.float64, device=device),
+                )
+                for _ in range(2)
+            )
         if self.owner.model.is_planar:
             recorder, kernels = self.owner._planar_recording, planar_jets
         else:
@@ -435,8 +520,11 @@ class DynamicsEvaluator:
             self._q,
             self._v,
             results,
+            action_only=action_only,
             model_data=kernels.model_data,
             schedule=kernels.schedule,
+            action=action,
+            primal=primal,
         )
 
     def prepare_vjp(self, *, directions: int = 1) -> DynamicsVJP:
@@ -472,6 +560,7 @@ class DynamicsEvaluator:
         dq: _Rows,
         dv: _Rows,
         *,
+        include_inertia: bool = True,
         parameters: RodJetParameters
         | PreparedGVSParameters
         | Sequence[RodJetParameters | PreparedGVSParameters | None]
@@ -487,6 +576,8 @@ class DynamicsEvaluator:
             v: Generalized velocities with the same batch layout.
             dq: Direction in configuration coordinates, including quaternion entries.
             dv: Direction in generalized velocities.
+            include_inertia: Return the mass matrix and its derivative. Set to
+                False for bias and gravity alone. Both inertia fields are then None.
             parameters: Physical directions for spatial PCS or GVS, supplied as
                 RodJetParameters or prepared GVS parameters. Pass one entry
                 per rod for a group.
@@ -504,13 +595,17 @@ class DynamicsEvaluator:
         if self.owner._rods:
             params = [None] * len(self._children) if parameters is None else parameters
             results = [
-                child.jvp(qi, vi, dqi, dvi, parameters=p)
+                child.jvp(
+                    qi, vi, dqi, dvi, include_inertia=include_inertia, parameters=p
+                )
                 for child, qi, vi, dqi, dvi, p in zip(
                     self._children, q, v, dq, dv, params, strict=True
                 )
             ]
             return [r[0] for r in results], [r[1] for r in results]
-        return self.prepare_jvp()(q, v, dq, dv, parameters=parameters)
+        return self.prepare_jvp(include_inertia=include_inertia)(
+            q, v, dq, dv, parameters=parameters
+        )
 
     def launch(
         self,

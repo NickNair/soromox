@@ -261,13 +261,15 @@ def test_material_direction(geometry, native_warp_device):
             else parameters.parameter_names[:6]
         )
     }
+    operands = parameters.prepare_jvp(**seeds)
     primal, tangent = dyn.jvp(
-        q,
-        v,
-        wp.zeros_like(q),
-        wp.zeros_like(v),
-        parameters=parameters.prepare_jvp(**seeds),
+        q, v, wp.zeros_like(q), wp.zeros_like(v), parameters=operands
     )
+    action = dyn.prepare_inertia_action_jvp()
+    momentum, variation = action(q, v, wp.zeros_like(q), parameters=operands)
+    for product, terms in ((momentum, primal), (variation, tangent)):
+        expected = np.einsum("bij,bj->bi", terms.inertia.numpy(), v.numpy())
+        assert_allclose(product.numpy(), expected, rtol=1e-9, atol=1e-11)
     with wp.Tape() as tape:
         ref = dyn.record(q, v, parameters=parameters.prepare())
     cotangents = {}

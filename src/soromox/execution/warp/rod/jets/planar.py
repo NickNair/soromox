@@ -15,8 +15,11 @@ from ...common.lie_algebra.jacobian_coefficients import (
 from ...common.planar_inertia import planar_momentum_components
 from ...common.se2 import planar_bracket_linear
 from .common import (
+    InertiaAction,
     J,
+    ProjectionOutputs,
     RotationJacobianCoefficients,
+    action_entry,
     rotation_coefficient_jets,
     rotation_slope_jets,
     write_projection,
@@ -407,6 +410,7 @@ def _outward_sweep(
     model: PlanarRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
+    action: InertiaAction,
     operators: wp.array3d[PlanarMotionJet],
     entrances: wp.array3d[_SegmentEntranceMotion],
     parent: wp.array3d[J.vec3],
@@ -418,6 +422,7 @@ def _outward_sweep(
         slot: Projection index, with motion and gravity last.
         environment: State and direction row.
         model: Planar rod constants.
+        action: Optional vector for the inertia product and its directions.
         q: Configuration Jets.
         v: Velocity Jets.
         operators: Motion maps by segment and point.
@@ -428,15 +433,38 @@ def _outward_sweep(
     Returns:
         None. Writes either segment inputs or accumulated reactions.
     """
+    row = environment * (q.shape[0] // parent.shape[0])
     velocity_count = v.shape[1]
     column = slot + velocity_count + 2 - parent.shape[2]
     is_motion = column == velocity_count
-    entrance, entrance_acceleration = initial_column(model, q, v, environment, column)
+    entrance, entrance_acceleration = initial_column(model, q, v, row, column)
+    # Gravity enters the projection with a minus sign. Subtract J a
+    # along the chain to obtain gravity + M a in this same column.
+    state = wp.int32(-1)
+    if action.vector and column > velocity_count:
+        state = row // (q.shape[0] // action.vector.shape[0])
+        if parent.shape[2] == 1:
+            entrance = J.vec3()
+        if model.floating:
+            angle = q[row, 0]
+            base = J.make_vec3(
+                action_entry(action, state, row, 0),
+                action_entry(action, state, row, 1),
+                action_entry(action, state, row, 2),
+            )
+            entrance = entrance - rotate(wp.cos(angle), -wp.sin(angle), base)
     last = model.points.shape[1] - 1
     for segment in range(model.indices.shape[0]):
         rate = J.vec3()
         if is_motion:
-            rate = segment_strain(model, v, environment, segment)
+            rate = segment_strain(model, v, row, segment)
+        elif state >= 0:
+            for k in range(3):
+                i = model.indices[segment, k]
+                if i >= 0:
+                    rate[k] = -model.scales[segment, k] * action_entry(
+                        action, state, row, i
+                    )
         elif column < velocity_count:
             for k in range(3):
                 if model.indices[segment, k] == column:
@@ -446,7 +474,7 @@ def _outward_sweep(
                 entrance, entrance_acceleration, rate
             )
             entrance, entrance_acceleration = _point_motion(
-                operators[environment, segment, last],
+                operators[row, segment, last],
                 entrance,
                 entrance_acceleration,
                 rate,
@@ -455,7 +483,7 @@ def _outward_sweep(
         else:
             base_force, segment_force = J.vec3(), J.vec3()
             for point in range(model.points.shape[1]):
-                operator = operators[environment, segment, point]
+                operator = operators[row, segment, point]
                 velocity, acceleration = _point_motion(
                     operator, entrance, entrance_acceleration, rate, is_motion
                 )
@@ -475,11 +503,29 @@ def _outward_sweep(
             local[environment, segment, slot] = segment_force
 
 
+@wp.func
+def _projection_row(index: int, remaining: int):
+    """Map a projection to the corresponding row of seeded motion.
+
+    Args:
+        index: Consecutive projection index.
+        remaining: Directions per state after the first, or zero for all rows.
+
+    Returns:
+        Row in the original state-major layout, skipping already projected seeds.
+    """
+    if remaining > 0:
+        return index + index // remaining + 1
+    return index
+
+
 @wp.kernel
 def _propagate_segment_entrances(
     model: PlanarRodJetData,
+    remaining: int,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
+    action: InertiaAction,
     operators: wp.array3d[PlanarMotionJet],
     entrances: wp.array3d[_SegmentEntranceMotion],
     parent: wp.array3d[J.vec3],
@@ -489,6 +535,8 @@ def _propagate_segment_entrances(
 
     Args:
         model: Planar rod constants.
+        remaining: Directions per state to project after the first, or zero for all rows.
+        action: Optional vector for the inertia product and its directions.
         q: Configuration Jets.
         v: Velocity Jets.
         operators: Local motion maps.
@@ -500,12 +548,16 @@ def _propagate_segment_entrances(
         None. Writes columns at segment entrances.
     """
     slot, environment = wp.tid()
-    _outward_sweep(slot, environment, model, q, v, operators, entrances, parent, local)
+    environment = _projection_row(environment, remaining)
+    _outward_sweep(
+        slot, environment, model, q, v, action, operators, entrances, parent, local
+    )
 
 
 @wp.kernel
 def _quadrature_forces(
     model: PlanarRodJetData,
+    remaining: int,
     operators: wp.array3d[PlanarMotionJet],
     entrances: wp.array3d[_SegmentEntranceMotion],
     parent: wp.array3d[J.vec3],
@@ -515,6 +567,7 @@ def _quadrature_forces(
 
     Args:
         model: Planar rod constants.
+        remaining: Directions per state to project after the first, or zero for all rows.
         operators: Motion maps by segment and point.
         entrances: Column inputs at each segment entrance.
         parent: Reactions at segment entrances.
@@ -524,10 +577,12 @@ def _quadrature_forces(
         None. Writes a pair of reactions per point and column.
     """
     slot, environment, index = wp.tid()
+    environment = _projection_row(environment, remaining)
+    row = environment * (operators.shape[0] // parent.shape[0])
     segment = index // model.masses.shape[1]
     p = index % model.masses.shape[1]
     motion = slot == parent.shape[2] - 2
-    op = operators[environment, segment, p]
+    op = operators[row, segment, p]
     start = entrances[environment, segment, slot]
     velocity, acceleration = _point_motion(
         op, start.value, start.acceleration, start.rate, motion
@@ -540,8 +595,10 @@ def _quadrature_forces(
 @wp.kernel
 def _project(
     model: PlanarRodJetData,
+    remaining: int,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
+    action: InertiaAction,
     entrances: wp.array3d[_SegmentEntranceMotion],
     operators: wp.array3d[PlanarMotionJet],
     parent: wp.array3d[J.vec3],
@@ -557,6 +614,8 @@ def _project(
 
     Args:
         model: Planar coordinate maps and segment constants.
+        remaining: Directions per state to project after the first, or zero for all rows.
+        action: Optional vector for the inertia product and its directions.
         q: Configuration Jets, one row per state and direction.
         v: Generalized velocity Jets in the same row order.
         entrances: Optional workspace for independent quadrature.
@@ -574,18 +633,20 @@ def _project(
         None. Writes the requested dynamics terms and their derivatives.
     """
     slot, environment = wp.tid()
+    environment = _projection_row(environment, remaining)
     if not entrances:
         _outward_sweep(
-            slot, environment, model, q, v, operators, entrances, parent, local
+            slot, environment, model, q, v, action, operators, entrances, parent, local
         )
-    column = slot + bias.shape[1] + 2 - parent.shape[2]
+    row = environment * (q.shape[0] // parent.shape[0])
+    column = slot + v.shape[1] + 2 - parent.shape[2]
     count = model.indices.shape[0]
     last = model.points.shape[1] - 1
     samples = parent.shape[1] // count
     child = J.vec3()
     for r in range(count):
         segment = count - r - 1
-        tip = operators[environment, segment, last]
+        tip = operators[row, segment, last]
         segment_force, base_force = J.vec3(), J.vec3()
         for p in range(samples):
             index_p = segment * samples + p
@@ -609,7 +670,7 @@ def _project(
                     d_gravity,
                 )
     if model.floating:
-        angle = q[environment, 0]
+        angle = q[row, 0]
         world = rotate(wp.cos(angle), wp.sin(angle), child)
         for k in range(3):
             write_projection(
@@ -626,7 +687,7 @@ def _project(
             )
 
 
-def schedule(record, model, q, v, outputs, states):
+def schedule(record, model, q, v, outputs, states, *, action, primal=None):
     """Prepare the planar dynamics kernels for a batch of directions.
 
     Args:
@@ -636,16 +697,16 @@ def schedule(record, model, q, v, outputs, states):
         v: Generalized velocity Jets in the same row order.
         outputs: Inertia, bias and gravity buffers followed by their derivatives.
         states: Number of distinct state rows before broadcasting directions.
+        action: Optional vector for the inertia product and its directions.
+        primal: Optional terms and solve for implicit derivatives.
 
     Returns:
         None. Binds the workspaces to the prepared launches.
     """
     batch, n = v.shape
-    columns = n + 2 if outputs[0] is not None else 2
     operators = wp.empty(
         (batch, *model.points.shape), dtype=PlanarMotionJet, device=v.device
     )
-    segments = model.indices.shape[0]
     cache = None
     if batch >= 4 * states:
         cache = wp.empty(
@@ -655,6 +716,61 @@ def schedule(record, model, q, v, outputs, states):
         )
         record(_cache_rotation_coefficients, cache.shape, q, cache)
     record(_segment_motion, operators.shape, q, v, cache, operators)
+    remaining = 0
+    if primal is not None:
+        # The planar sweep transports Jets even for the primal columns. Keep
+        # the first direction it already computed, one matrix per state.
+        terms, solve = primal
+        directions = batch // states
+        first_inertia = wp.empty_like(terms.inertia)
+        first_gravity = outputs.d_gravity_inertia[::directions]
+        solve.set_param_by_name("first_inertia", first_inertia)
+        solve.set_param_by_name("first_gravity", first_gravity)
+        values = ProjectionOutputs(
+            terms.inertia,
+            terms.bias,
+            terms.gravity,
+            first_inertia,
+            outputs.d_bias[::directions],
+            first_gravity,
+        )
+        _projection(record, model, q, v, operators, values, InertiaAction())
+        record(solve)
+        remaining = directions - 1
+        if not remaining:
+            return
+    _projection(
+        record,
+        model,
+        q,
+        v,
+        operators,
+        outputs,
+        action if action is not None else InertiaAction(),
+        remaining,
+    )
+
+
+def _projection(record, model, q, v, operators, outputs, action, remaining=0):
+    """Schedule the same planar sweeps for primal states or directional rows.
+
+    Args:
+        record: Append a prepared Warp command.
+        model: Planar coordinate maps and constants.
+        q: Seeded configurations.
+        v: Seeded velocities.
+        operators: Local motion shared between the sweeps.
+        outputs: Primal and optional directional terms.
+        action: Vector for the inertia product, empty for ordinary terms.
+        remaining: Number of directions after the first, or zero for all rows.
+
+    Returns:
+        None. Binds scratch buffers sized for this projection.
+    """
+    batch = outputs.bias.shape[0] if outputs.bias is not None else q.shape[0]
+    rows = batch - action.vector.shape[0] if remaining else batch
+    columns = outputs.columns
+    segments = model.indices.shape[0]
     entrances = None
     samples = 1
     if v.device.is_cuda and segments > 1:
@@ -670,18 +786,32 @@ def schedule(record, model, q, v, outputs, states):
     if entrances is not None:
         record(
             _propagate_segment_entrances,
-            (columns, batch),
+            (columns, rows),
+            remaining,
             q,
             v,
+            action,
             operators,
             entrances,
             *scratch,
         )
         record(
             _quadrature_forces,
-            (columns, batch, segments * samples),
+            (columns, rows, segments * samples),
+            remaining,
             operators,
             entrances,
             *scratch,
         )
-    record(_project, (columns, batch), q, v, entrances, operators, *scratch, *outputs)
+    record(
+        _project,
+        (columns, rows),
+        remaining,
+        q,
+        v,
+        action,
+        entrances,
+        operators,
+        *scratch,
+        *outputs,
+    )
