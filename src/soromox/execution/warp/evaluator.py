@@ -415,6 +415,8 @@ class DynamicsEvaluator:
         """
         self.owner = owner
         self._batches = {}
+        # Jets remain the default until benchmarks favor the analytical rule.
+        self._analytical_motion = False
         if owner._rods:
             self._children = [
                 DynamicsEvaluator(r, packed=owner._packed) for r in owner._rods
@@ -625,15 +627,19 @@ class DynamicsEvaluator:
             )
         if self.owner.model.is_planar:
             recorder, kernels = self.owner._planar_recording, planar_jets
+            model_data = kernels.model_data
         else:
             recorder, kernels = self.owner._recorders[0], spatial_jets
+            model_data = partial(
+                kernels.model_data, analytical_motion=self._analytical_motion
+            )
         return DynamicsJVP(
             recorder,
             self._q,
             self._v,
             results,
             action_only=action_only,
-            model_data=kernels.model_data,
+            model_data=model_data,
             state_data=planar_jets.state_data if self.owner.model.is_planar else None,
             schedule=kernels.schedule,
             action=action,
