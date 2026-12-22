@@ -111,6 +111,7 @@ def test_motion_directions(dim: int, kernel: wp.Kernel, vector: type) -> None:
 def _local_motion_kernel(
     strains: wp.array3d[wp.float64],
     scalars: wp.array2d[wp.float64],
+    # outputs
     out: wp.array3d[wp.float64],
 ):
     """Evaluate local motion directions of a Magnus cell from strain samples.
@@ -219,8 +220,8 @@ def test_local_motion_directions_match_jax(joint, scale):
         inputs=[
             wp.array(strains, dtype=wp.float64, device=DEVICE),
             wp.array([[alpha, coefficient]], dtype=wp.float64, device=DEVICE),
-            out,
         ],
+        outputs=[out],
         device=DEVICE,
     )
     scale_rows = np.maximum(1.0, np.abs(expected).max(axis=1, keepdims=True))
