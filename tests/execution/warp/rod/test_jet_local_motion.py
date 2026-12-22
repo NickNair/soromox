@@ -12,7 +12,7 @@ import warp as wp
 from numpy.testing import assert_allclose
 
 from soromox.autodiff import custom_jvp_mode
-from soromox.execution.warp import WarpEvaluator
+from soromox.execution.warp import RodDesignParameters, WarpEvaluator
 from soromox.systems import GVS, PCS, PlanarPCS
 
 from ..conftest import ModelFactory
@@ -90,6 +90,7 @@ def _effort_jvp(
     dq: np.ndarray,
     dv: np.ndarray,
     da: np.ndarray,
+    parameters: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate the inertial effort and its directions with Warp Jets.
 
@@ -103,6 +104,7 @@ def _effort_jvp(
         dq: Configuration directions grouped by state.
         dv: Velocity directions grouped by state.
         da: Acceleration directions grouped by state.
+        parameters: Optional physical directions, one bundle per row.
 
     Returns:
         ``M a + bias + gravity`` per state and its directions per row.
@@ -116,13 +118,17 @@ def _effort_jvp(
     q, v, a, dq, dv, da = (
         wp.array(x, dtype=wp.float64, device=device) for x in (q, v, a, dq, dv, da)
     )
-    effort, d_effort = inverse(q, v, dq, dv, acceleration=a, d_acceleration=da)
+    effort, d_effort = inverse(
+        q, v, dq, dv, acceleration=a, d_acceleration=da, parameters=parameters
+    )
     return effort.numpy(), d_effort.numpy()
 
 
+@pytest.mark.parametrize("physical", [False, True], ids=["state", "physical"])
 @pytest.mark.parametrize("variant", ["planar", "pcs", "linear", "sigmoid", "floating"])
 def test_analytical_local_motion_matches_jets_and_jax(
     variant: str,
+    physical: bool,
     make_planar_pcs_model: ModelFactory,
     make_pcs_model: ModelFactory,
     make_gvs_model: ModelFactory,
@@ -132,6 +138,8 @@ def test_analytical_local_motion_matches_jets_and_jax(
 
     Args:
         variant: Planar or spatial PCS, or the strain field and base of a GVS rod.
+        physical: Also vary segment lengths and densities. The second direction
+            then moves only these physical inputs.
         make_planar_pcs_model: Planar PCS model factory.
         make_pcs_model: Spatial PCS model factory.
         make_gvs_model: General-joint GVS model factory.
@@ -139,31 +147,59 @@ def test_analytical_local_motion_matches_jets_and_jax(
 
     Returns:
         None. Values and directions match the Jet path and JAX autodiff,
-        including a configuration direction that enters before the local
-        motion and leaves through the force projection.
+        including directions that enter before the local motion and leave
+        through the force projection.
     """
     model = _model(variant, make_planar_pcs_model, make_pcs_model, make_gvs_model)
     directions = 3
     q, v, a, dq, dv, da = _states(model, variant, directions)
-    effort, d_effort = _effort_jvp(model, native_warp_device, True, q, v, a, dq, dv, da)
+    design = RodDesignParameters(
+        model, young_modulus=2.5e5, shear_modulus=9e4, device=native_warp_device
+    )
+    length, density = design.length.numpy(), design.density.numpy()
+    rng = np.random.default_rng(29)
+    d_length, d_density = (
+        rng.normal(size=(dq.shape[0], *x.shape)) * x * physical
+        for x in (length, density)
+    )
+    d_length[0::directions], d_density[0::directions] = 0.0, 0.0
+    parameters = None
+    if physical:
+        dq[1::directions] = 0.0
+        parameters = design.prepare_jvp(
+            directions=[
+                {
+                    "length": wp.array(x, device=native_warp_device),
+                    "density": wp.array(y, device=native_warp_device),
+                }
+                for x, y in zip(d_length, d_density, strict=True)
+            ]
+        )
+    states = (q, v, a, dq, dv, da)
+    effort, d_effort = _effort_jvp(model, native_warp_device, True, *states, parameters)
     jet_effort, jet_d_effort = _effort_jvp(
-        model, native_warp_device, False, q, v, a, dq, dv, da
+        model, native_warp_device, False, *states, parameters
     )
 
-    def inertial_effort(q: Any, v: Any, a: Any) -> Any:
-        m, c, g = model._assemble_dynamics_terms(q, v)
+    def inertial_effort(q: Any, v: Any, a: Any, length: Any, density: Any) -> Any:
+        rod = model.update_link_params(length=length, density=density)
+        m, c, g = rod._assemble_dynamics_terms(q, v)
         return m @ a + c + g
 
     rows = np.repeat(np.arange(q.shape[0]), directions)
+    primals = (
+        *(t[rows] for t in (q, v, a)),
+        *(np.tile(x, (rows.size, 1)) for x in (length, density)),
+    )
+    tangents = (dq, dv, da, d_length, d_density)
     with custom_jvp_mode(False):
-        value, direction = jax.vmap(
-            lambda x, y, z, dx, dy, dz: jax.jvp(
-                inertial_effort, (x, y, z), (dx, dy, dz)
-            )
-        )(*(jnp.asarray(t[rows]) for t in (q, v, a)), *map(jnp.asarray, (dq, dv, da)))
+        value, direction = jax.vmap(lambda x, dx: jax.jvp(inertial_effort, x, dx))(
+            tuple(map(jnp.asarray, primals)), tuple(map(jnp.asarray, tangents))
+        )
 
     assert_allclose(effort, jet_effort, rtol=1e-12, atol=1e-14)
     assert_allclose(d_effort, jet_d_effort, rtol=1e-12, atol=1e-14)
     assert_allclose(effort, value[::directions], rtol=1e-10, atol=1e-12)
     assert_allclose(d_effort, direction, rtol=1e-10, atol=1e-12)
     assert not d_effort[0::directions].any()
+    assert d_effort[1::directions].any()
