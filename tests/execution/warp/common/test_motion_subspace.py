@@ -18,6 +18,7 @@ from soromox.execution.warp.common.se3 import Vec6d, _ad_action
 from soromox.execution.warp.common.spatial import _load_spatial_vector3d
 from soromox.systems._inertia_derivatives import local_operators
 from soromox.utils.lie_algebra import se3 as lie_se3
+from soromox.utils.motion_subspace import motion_subspace_with_derivatives
 from tests.lie_algebra.references import motion_derivative_cases
 
 DEVICE = "cuda:0" if os.environ.get("SOROMOX_TEST_CUDA") == "1" else "cpu"
@@ -253,26 +254,94 @@ def _local_motion_from_variations_kernel(
     out[2] = acceleration
 
 
-def test_local_motion_keeps_twist_curvature():
+@wp.kernel
+def _planar_local_motion_kernel(
+    twists: wp.array[wp.vec3d],
+    # outputs
+    out: wp.array[wp.vec3d],
+):
+    """Evaluate local planar motion from complete twist variations.
+
+    Args:
+        twists: Twist, its two time derivatives and their three variations.
+        out: Pose, velocity and acceleration variations.
+
+    Returns:
+        None. Writes into out.
+    """
+    pose, velocity, acceleration = se2.local_motion_directional_derivatives(
+        twists[0], twists[1], twists[2], twists[3], twists[4], twists[5]
+    )
+    out[0] = pose
+    out[1] = velocity
+    out[2] = acceleration
+
+
+@pytest.mark.parametrize("angle", [0.0, 1e-4, 0.05, 1.0, -2.5])
+def test_planar_local_motion_directions_match_jax(angle: float) -> None:
+    """Compare a planar PCS segment with the JAX motion subspace.
+
+    Args:
+        angle: Integrated rotation in radians, including pure translation.
+
+    Returns:
+        None. Pose, velocity and acceleration directions match.
+    """
+    rng = np.random.default_rng(311)
+    omega = jnp.array([angle, 0.37, -0.08])
+    basis = jnp.diag(jnp.array([1.0, 0.37, 0.37]))
+    v, a, dq, dv, da = jnp.asarray(rng.normal(size=(5, 3)))
+    _, s, sd, r, aq = motion_subspace_with_derivatives(
+        omega, basis, v, a, eps=0.0, tangent_eps=0.0
+    )
+    expected = np.stack([s @ dq, r @ dq + s @ dv, aq @ dq + (sd + r) @ dv + s @ da])
+    twists = np.stack([omega, basis @ v, basis @ a, basis @ dq, basis @ dv, basis @ da])
+    out = wp.empty(3, dtype=wp.vec3d, device=DEVICE)
+    wp.launch(
+        _planar_local_motion_kernel,
+        dim=1,
+        inputs=[wp.array(twists, dtype=wp.vec3d, device=DEVICE)],
+        outputs=[out],
+        device=DEVICE,
+    )
+    np.testing.assert_allclose(out.numpy(), expected, rtol=0, atol=1e-11)
+
+
+@pytest.mark.parametrize(
+    "kernel,vector,dim,translation",
+    [
+        (_planar_local_motion_kernel, wp.vec3d, 3, 1),
+        (_local_motion_from_variations_kernel, Vec6d, 6, 3),
+    ],
+)
+def test_local_motion_keeps_twist_curvature(
+    kernel: wp.Kernel, vector: type, dim: int, translation: int
+) -> None:
     """The acceleration variation retains the third derivative of a cubic twist.
 
     A pure translation ``q**3`` at ``q = a = dv = da = 0`` and ``v = dq = 1``
     has ``B = 3 q**2 = 0``, ``D(B) = 6 q = 0`` and ``D²(B) = 6``. Only
     ``D²(B)[v, v] @ dq`` enters ``omega_ddot_direction``.
 
+    Args:
+        kernel: Warp kernel evaluating the local motion variations.
+        vector: Warp vector type for one twist.
+        dim: Number of components in each twist.
+        translation: Index of the first translation component.
+
     Returns:
         None. The acceleration variation is the translation ``6``.
     """
-    twists = np.zeros((6, 6))
-    twists[5, 3] = 6.0
-    out = wp.empty(3, dtype=Vec6d, device=DEVICE)
+    twists = np.zeros((6, dim))
+    twists[5, translation] = 6.0
+    out = wp.empty(3, dtype=vector, device=DEVICE)
     wp.launch(
-        _local_motion_from_variations_kernel,
+        kernel,
         dim=1,
-        inputs=[wp.array(twists, dtype=Vec6d, device=DEVICE)],
+        inputs=[wp.array(twists, dtype=vector, device=DEVICE)],
         outputs=[out],
         device=DEVICE,
     )
-    expected = np.zeros((3, 6))
-    expected[2, 3] = 6.0
+    expected = np.zeros((3, dim))
+    expected[2, translation] = 6.0
     np.testing.assert_allclose(out.numpy(), expected, rtol=0, atol=1e-15)

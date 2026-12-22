@@ -1,5 +1,5 @@
 # ruff: noqa: UP018
-"""Planar motion and wrench derivatives with fixed twist rates.
+"""Directional derivatives of planar motion and wrench projection.
 
 The planar tangent J = I + cosc A + tanc A² has just two powers.
 Use explicit 3 by 3 matrices for each supplied direction.
@@ -83,3 +83,69 @@ def wrench_projection_directional_derivative(
         A, A * A, _small_adjoint(direction), dx, values, slopes
     )
     return wp.transpose(dT) * wrench
+
+
+@wp.func
+def local_motion_directional_derivatives(
+    omega: wp.vec3d,
+    omega_dot: wp.vec3d,
+    omega_ddot: wp.vec3d,
+    omega_direction: wp.vec3d,
+    omega_dot_direction: wp.vec3d,
+    omega_ddot_direction: wp.vec3d,
+) -> tuple[wp.vec3d, wp.vec3d, wp.vec3d]:
+    """Differentiate the local motion of one planar node along a twist variation.
+
+    With ``T`` the SE(2) left Jacobian, velocity is ``T @ omega_dot`` and
+    acceleration is ``T @ omega_ddot + Td @ omega_dot``. As in the SE(3) helper,
+    the caller supplies complete variations of the integrated twist and its
+    time derivatives, including any terms from a changing coordinate basis.
+
+    Args:
+        omega: Integrated planar twist in angular, x and y order.
+        omega_dot: Integrated twist velocity.
+        omega_ddot: Integrated twist acceleration.
+        omega_direction: Variation of ``omega``.
+        omega_dot_direction: Variation of ``omega_dot``.
+        omega_ddot_direction: Variation of ``omega_ddot``.
+
+    Returns:
+        Pose direction ``T @ omega_direction`` and the variations of local
+        velocity and acceleration in the proximal frame.
+    """
+    velocity_q, acceleration_q, convective_q = integrated_twist_directional_derivatives(
+        omega, omega_dot, omega_ddot, omega_direction
+    )
+    z = omega[0]
+    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
+    slopes = planar_left_jacobian_derivatives(z, values)
+    A = _small_adjoint(omega)
+    A2 = A * A
+    T = wp.identity(n=3, dtype=wp.float64) + values[1] * A + values[2] * A2
+    Td = _left_jacobian_directional_derivative(
+        A,
+        A2,
+        _small_adjoint(omega_dot),
+        wp.float64(2.0) * z * omega_dot[0],
+        values,
+        slopes,
+    )
+    # The rate enters both Td and the vector it acts on in Td @ omega_dot.
+    dT_rate = _left_jacobian_directional_derivative(
+        A,
+        A2,
+        _small_adjoint(omega_dot_direction),
+        wp.float64(2.0) * z * omega_dot_direction[0],
+        values,
+        slopes,
+    )
+    pose = T * omega_direction
+    velocity = velocity_q + T * omega_dot_direction
+    acceleration = (
+        acceleration_q
+        + convective_q
+        + dT_rate * omega_dot
+        + Td * omega_dot_direction
+        + T * omega_ddot_direction
+    )
+    return pose, velocity, acceleration

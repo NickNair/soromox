@@ -15,9 +15,11 @@ Describe the delta from the last release, not intermediate development changes.
 ### Added
 
 - Added analytical derivatives of planar and spatial motion subspaces and
-  projected wrenches in JAX and Warp, and of the local motion of joints and
-  Magnus cells in Warp ([PR #308](https://github.com/phi-lab-research/soromox/pull/308),
-  [PR #311](https://github.com/phi-lab-research/soromox/pull/311)).
+  projected wrenches in JAX and Warp, and of local motion for planar PCS
+  segments, spatial joints and Magnus cells in Warp
+  ([PR #308](https://github.com/phi-lab-research/soromox/pull/308),
+  [PR #311](https://github.com/phi-lab-research/soromox/pull/311),
+  [PR #316](https://github.com/phi-lab-research/soromox/pull/316)).
 
 ### Changed
 
