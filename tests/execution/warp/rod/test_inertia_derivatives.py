@@ -415,3 +415,168 @@ def test_inertial_force_and_jvp_reject_unsupported_models(
     family = gvs_launches if isinstance(model, GVS) else pcs_launches
     with pytest.raises(NotImplementedError, match=message):
         family.inertial_force_and_jvp(model, 1, native_warp_device)
+
+
+def _supported_model(
+    variant: str,
+    make_planar_pcs_model: ModelFactory,
+    make_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+) -> PlanarPCS | PCS | GVS:
+    """Build one fixed-base model of each supported family.
+
+    Args:
+        variant: PlanarPCS, spatial PCS or linear GVS.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+
+    Returns:
+        Model evaluated with JAX for the reference.
+    """
+    if variant == "planar":
+        return make_planar_pcs_model("jax")
+    if variant == "pcs":
+        return make_pcs_model("jax")
+    return make_gvs_model("jax")
+
+
+@pytest.mark.parametrize("variant", ["planar", "pcs", "linear"])
+def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
+    variant: str,
+    make_planar_pcs_model: ModelFactory,
+    make_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+    native_warp_device: wp.context.Device,
+) -> None:
+    """One prepared launch follows changed values, new arrays and graph replay.
+
+    Args:
+        variant: PlanarPCS, spatial PCS or linear GVS.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. The launch is reused with new values in the same arrays and with
+        replaced arrays, and on CUDA through graph replay after the inputs
+        change. Each result equals a fresh launch on the same inputs.
+    """
+    model = _supported_model(
+        variant, make_planar_pcs_model, make_pcs_model, make_gvs_model
+    )
+    device = native_warp_device
+    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    n = model.num_velocities
+    samples = [_directions(n, seed) for seed in (8, 9, 10)]
+
+    def inputs(sample: tuple[np.ndarray, ...]) -> list[np.ndarray]:
+        q, v, a, dq, dv, da = sample
+        return [q[None], v[None], a[None], dq, dv, da]
+
+    def array(x: np.ndarray) -> wp.array:
+        return wp.array(x, dtype=wp.float64, device=device)
+
+    rows = samples[0][3].shape[0]
+    launch = family.inertial_force_and_jvp(model, 1, device, rows)
+    outputs = (
+        wp.empty((1, n), dtype=wp.float64, device=device),
+        wp.empty((rows, n), dtype=wp.float64, device=device),
+    )
+
+    def call(arrays: list[wp.array]) -> tuple[np.ndarray, ...]:
+        with wp.ScopedDevice(device):
+            launch(*arrays, outputs)
+        return tuple(output.numpy() for output in outputs)
+
+    def check(actual: tuple[np.ndarray, ...], x: list[np.ndarray]) -> None:
+        for got, want in zip(actual, _launch(model, device, *x), strict=True):
+            assert_allclose(got, want, rtol=1e-14, atol=1e-15)
+
+    first = inputs(samples[0])
+    buffers = [array(x) for x in first]
+    check(call(buffers), first)
+
+    changed = inputs(samples[1])
+    for buffer, x in zip(buffers, changed, strict=True):
+        buffer.assign(x)
+    check(call(buffers), changed)
+
+    replaced = inputs(samples[2])
+    check(call([array(x) for x in replaced]), replaced)
+
+    if device.is_cuda:
+        call(buffers)
+        with wp.ScopedDevice(device), wp.ScopedCapture(device=device) as capture:
+            launch(*buffers, outputs)
+        for buffer, x in zip(buffers, first, strict=True):
+            buffer.assign(x)
+        for output in outputs:
+            output.zero_()
+        wp.capture_launch(capture.graph)
+        check(tuple(output.numpy() for output in outputs), first)
+
+
+@pytest.mark.parametrize("variant", ["planar", "pcs", "linear"])
+def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
+    variant: str,
+    make_planar_pcs_model: ModelFactory,
+    make_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+    native_warp_device: wp.context.Device,
+) -> None:
+    """The recurrence JVP is the transpose of the production reverse path.
+
+    Args:
+        variant: PlanarPCS, spatial PCS or linear GVS.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. For a cotangent ``w`` per direction row, the recorded VJP of
+        ``<w, M a + bias + gravity>`` with seeds ``w a.T``, ``w`` and ``w``
+        satisfies ``<w, DI[dq, dv, da]> = <J.T w, (dq, dv)> + <w, M da>``.
+    """
+    model = _supported_model(
+        variant, make_planar_pcs_model, make_pcs_model, make_gvs_model
+    )
+    device = native_warp_device
+    n = model.num_velocities
+    samples = [_directions(n, seed) for seed in (11, 12)]
+    q, v, a, dq, dv, da = (
+        np.stack(x) if i < 3 else np.concatenate(x)
+        for i, x in enumerate(zip(*samples, strict=True))
+    )
+    _, force_jvp = _launch(model, device, q, v, a, dq, dv, da)
+    rows = dq.shape[0] // len(samples)
+    w = np.random.default_rng(13).normal(size=dq.shape)
+    state = np.repeat(np.arange(len(samples)), rows)
+
+    def array(x: np.ndarray) -> wp.array:
+        return wp.array(x, dtype=wp.float64, device=device)
+
+    dyn = WarpEvaluator(
+        model, device=device, batch_size=len(samples)
+    ).prepare_dynamics_terms()
+    grad_q, grad_v = dyn.prepare_vjp(directions=rows)(
+        array(q),
+        array(v),
+        inertia=array(np.einsum("ri,rj->rij", w, a[state])),
+        bias=array(w),
+        gravity=array(w),
+    )
+    with custom_jvp_mode(False):
+        mass = np.stack(
+            [np.asarray(model._assemble_dynamics_terms(x, y)[0]) for x, y in zip(q, v)]
+        )
+    paired = np.sum(w * force_jvp, axis=1)
+    transposed = (
+        np.sum(grad_q.numpy() * dq, axis=1)
+        + np.sum(grad_v.numpy() * dv, axis=1)
+        + np.einsum("ri,rij,rj->r", w, mass[state], da)
+    )
+    assert_allclose(paired, transposed, rtol=1e-10, atol=1e-10)
+    assert np.abs(paired).min() > 0
