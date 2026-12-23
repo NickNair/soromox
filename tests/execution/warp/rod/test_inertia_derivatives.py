@@ -93,7 +93,7 @@ def _launch(
     dv: np.ndarray,
     da: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate the inertial force and one direction per world with Warp.
+    """Evaluate the inertial force and its directions with Warp.
 
     Args:
         model: Fixed-base spatial PCS or GVS model.
@@ -101,18 +101,18 @@ def _launch(
         q: Configurations, shape ``(E, N)``.
         v: Velocities, shape ``(E, N)``.
         a: Accelerations, shape ``(E, N)``.
-        dq: Configuration directions, shape ``(E, N)``.
-        dv: Velocity directions, shape ``(E, N)``.
-        da: Acceleration directions, shape ``(E, N)``.
+        dq: Configuration directions grouped by state, shape ``(E * D, N)``.
+        dv: Velocity directions grouped by state, shape ``(E * D, N)``.
+        da: Acceleration directions grouped by state, shape ``(E * D, N)``.
 
     Returns:
-        Inertial force and its variation, each of shape ``(E, N)``.
+        Inertial force of shape ``(E, N)`` and its variations of shape
+        ``(E * D, N)``.
     """
     family = gvs_launches if isinstance(model, GVS) else pcs_launches
-    launch = family.inertial_force_and_jvp(model, q.shape[0], device)
-    outputs = tuple(
-        wp.empty(q.shape, dtype=wp.float64, device=device) for _ in range(2)
-    )
+    states = q.shape[0]
+    launch = family.inertial_force_and_jvp(model, states, device, dq.shape[0] // states)
+    outputs = tuple(wp.empty(x.shape, dtype=wp.float64, device=device) for x in (q, dq))
     with wp.ScopedDevice(device):
         launch(*(wp.array(x, dtype=wp.float64) for x in (q, v, a, dq, dv, da)), outputs)
     return tuple(output.numpy() for output in outputs)
@@ -181,8 +181,9 @@ def test_inertial_force_and_jvp_match_jax(
         native_warp_device: Warp device selected by the CPU or CUDA fixture.
 
     Returns:
-        None. The force and every direction column match both JAX references,
-        and acceleration directions reproduce the mass matrix.
+        None. Two states share the evaluation of their directions. The force
+        and every direction column match both JAX references, and
+        acceleration directions reproduce the mass matrix.
     """
     if variant == "pcs":
         model = make_pcs_model("jax")
@@ -205,28 +206,29 @@ def test_inertial_force_and_jvp_match_jax(
         return m @ a + c + g
 
     n = model.num_velocities
-    for seed in (3, 4):
-        q, v, a, dq, dv, da = _directions(n, seed)
-        force, force_jvp = _launch(
-            model, native_warp_device, *_per_world(q, v, a, dq, dv, da)
-        )
-        x = tuple(jnp.asarray(value) for value in (q, v, a))
+    samples = [_directions(n, seed) for seed in (3, 4)]
+    q, v, a, dq, dv, da = (
+        np.stack(x) if i < 3 else np.concatenate(x)
+        for i, x in enumerate(zip(*samples, strict=True))
+    )
+    force, force_jvp = _launch(model, native_warp_device, q, v, a, dq, dv, da)
+    rows = dq.shape[0] // len(samples)
+    for e, (qe, ve, ae, dqe, dve, dae) in enumerate(samples):
+        x = tuple(jnp.asarray(value) for value in (qe, ve, ae))
         value, directions = inertial_force_with_directions(
-            model, *x, *(jnp.asarray(d.T) for d in (dq, dv, da))
+            model, *x, *(jnp.asarray(d.T) for d in (dqe, dve, dae))
         )
-        assert_allclose(
-            force, np.repeat(value[None], dq.shape[0], 0), rtol=1e-12, atol=1e-14
-        )
-        assert_allclose(force_jvp, directions.T, rtol=1e-12, atol=1e-14)
-
+        jvp = force_jvp[e * rows : (e + 1) * rows]
+        assert_allclose(force[e], value, rtol=1e-12, atol=1e-14)
+        assert_allclose(jvp, directions.T, rtol=1e-12, atol=1e-14)
         with custom_jvp_mode(False):
             mass = model._assemble_dynamics_terms(x[0], x[1])[0]
             autodiff = jax.vmap(lambda d, e, f, x=x: jax.jvp(effort, x, (d, e, f))[1])(
-                *(jnp.asarray(d) for d in (dq, dv, da))
+                *(jnp.asarray(d) for d in (dqe, dve, dae))
             )
-        assert_allclose(force_jvp, autodiff, rtol=1e-10, atol=1e-12)
+        assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
         # DI[0, 0, da] = M da along the acceleration unit directions.
-        assert_allclose(force_jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+        assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
 
 
 def test_pcs_matches_constant_strain_gvs_on_identical_grids(
@@ -239,7 +241,8 @@ def test_pcs_matches_constant_strain_gvs_on_identical_grids(
         native_warp_device: Warp device selected by the CPU or CUDA fixture.
 
     Returns:
-        None. Both families give the same force and directions.
+        None. Both families give the same force and directions, with one
+        direction per state.
     """
     pcs = make_pcs_model("jax")
     gvs = _constant_strain_gvs()

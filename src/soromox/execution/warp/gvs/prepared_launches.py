@@ -270,17 +270,18 @@ def dynamics(model, batch_size, device):
     return launch
 
 
-def inertial_force_and_jvp(model, batch_size, device):
+def inertial_force_and_jvp(model, batch_size, device, directions=1):
     """Prepare the analytical inertial force JVP of a fixed-base GVS rod.
 
     Args:
         model: GVS model with a fixed base and a fixed strain basis.
-        batch_size: Number of worlds, one direction each.
+        batch_size: Number of states.
         device: Target Warp device.
+        directions: Directions per state, sharing the state terms.
 
     Returns:
-        Callable writing the inertial force and its variation into supplied
-        arrays.
+        Callable writing the inertial force ``(E, N)`` and its variations
+        ``(E * directions, N)`` into supplied arrays.
 
     Raises:
         NotImplementedError: For a floating base or a configuration-dependent
@@ -295,7 +296,7 @@ def inertial_force_and_jvp(model, batch_size, device):
         raise NotImplementedError(
             "The analytical inertial force JVP requires a fixed strain basis"
         )
-    return prepared_inertial_force_and_jvp(op, batch_size, device)
+    return prepared_inertial_force_and_jvp(op, batch_size, device, directions)
 
 
 def kinematics(model, batch_size, device, count, operation):

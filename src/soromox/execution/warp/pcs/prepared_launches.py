@@ -155,17 +155,18 @@ def dynamics(model, batch_size, device):
     return launch
 
 
-def inertial_force_and_jvp(model, batch_size, device):
+def inertial_force_and_jvp(model, batch_size, device, directions=1):
     """Prepare the analytical inertial force JVP of a fixed-base spatial PCS.
 
     Args:
         model: Spatial PCS model with a fixed base.
-        batch_size: Number of worlds, one direction each.
+        batch_size: Number of states.
         device: Target Warp device.
+        directions: Directions per state, sharing the state terms.
 
     Returns:
-        Callable writing the inertial force and its variation into supplied
-        arrays.
+        Callable writing the inertial force ``(E, N)`` and its variations
+        ``(E * directions, N)`` into supplied arrays.
 
     Raises:
         NotImplementedError: For planar PCS or a floating base.
@@ -175,7 +176,7 @@ def inertial_force_and_jvp(model, batch_size, device):
             "The analytical inertial force JVP supports fixed-base spatial PCS"
         )
     return prepared_inertial_force_and_jvp(
-        recorded_dynamics_operands(model, device), batch_size, device
+        recorded_dynamics_operands(model, device), batch_size, device, directions
     )
 
 
