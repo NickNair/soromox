@@ -206,12 +206,13 @@ def _solve_acceleration_tangent(
 class AccelerationJVP:
     """Prepared forward dynamics for a dense batch with shared model properties."""
 
-    def __init__(self, dynamics, rows):
+    def __init__(self, dynamics, rows, method):
         """Allocate factors per state and residual vectors per direction.
 
         Args:
             dynamics: Prepared dynamics evaluator for a single rod model.
             rows: Total number of derivative rows across all states.
+            method: DerivativeMethod for the local motion rule.
 
         Returns:
             None. Binds the workspaces for repeated solves.
@@ -256,6 +257,7 @@ class AccelerationJVP:
         self._residual = dynamics._prepare_jvp(
             rows,
             False,
+            method=method,
             action=action,
             primal=(self._terms, self._primal),
         )

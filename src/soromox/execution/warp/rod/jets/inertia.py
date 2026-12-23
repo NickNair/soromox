@@ -12,12 +12,13 @@ wp.set_module_options({"enable_backward": False})
 class _VectorProjection:
     """Bind an arbitrary vector to the rod projection for repeated calls."""
 
-    def __init__(self, dynamics, rows, *, action_only):
+    def __init__(self, dynamics, rows, method, *, action_only):
         """Prepare the projection and its vector inputs.
 
         Args:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
+            method: DerivativeMethod for the local motion rule.
             action_only: Skip bias and gravity when only M x is needed.
 
         Returns:
@@ -28,7 +29,11 @@ class _VectorProjection:
         self.vector_shape = dynamics._v
         self.tangent_shape = (rows, dynamics._v[1])
         self.project = dynamics._prepare_jvp(
-            rows, False, action=InertiaAction(), action_only=action_only
+            rows,
+            False,
+            method=method,
+            action=InertiaAction(),
+            action_only=action_only,
         )
 
     def bind(self, vector, tangent):
@@ -51,17 +56,18 @@ class _VectorProjection:
 class InertiaActionJVP(_VectorProjection):
     """Prepared product of generalized inertia and an arbitrary vector."""
 
-    def __init__(self, dynamics, rows):
+    def __init__(self, dynamics, rows, method):
         """Prepare a single projection column.
 
         Args:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
+            method: DerivativeMethod for the local motion rule.
 
         Returns:
             None. Allocates reusable product and direction buffers.
         """
-        super().__init__(dynamics, rows, action_only=True)
+        super().__init__(dynamics, rows, method, action_only=True)
 
     def __call__(self, q, x, *, dq=None, dx=None, parameters=None, dparameters=None):
         """Evaluate M x and (dM) x + M dx.
@@ -126,17 +132,18 @@ def _required_force(
 class InverseDynamicsJVP(_VectorProjection):
     """Prepared generalized effort for a prescribed acceleration."""
 
-    def __init__(self, dynamics, rows):
+    def __init__(self, dynamics, rows, method):
         """Prepare the force projection with a variable acceleration.
 
         Args:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
+            method: DerivativeMethod for the local motion rule.
 
         Returns:
             None. Allocates reusable effort and direction buffers.
         """
-        super().__init__(dynamics, rows, action_only=False)
+        super().__init__(dynamics, rows, method, action_only=False)
         self._value = wp.empty(self.vector_shape, dtype=wp.float64, device=self.device)
         self._tangent = wp.empty(
             self.tangent_shape, dtype=wp.float64, device=self.device
@@ -248,17 +255,18 @@ def _kinetic_energy(
 class KineticEnergyJVP:
     """Prepared kinetic energy and its directions from generalized momentum."""
 
-    def __init__(self, dynamics, rows):
+    def __init__(self, dynamics, rows, method):
         """Prepare a momentum projection and scalar outputs.
 
         Args:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
+            method: DerivativeMethod for the local motion rule.
 
         Returns:
             None. Allocates reusable energy and direction buffers.
         """
-        self._momentum = InertiaActionJVP(dynamics, rows)
+        self._momentum = InertiaActionJVP(dynamics, rows, method)
         device = dynamics.owner.device
         self._value = wp.empty(dynamics._v[0], dtype=wp.float64, device=device)
         self._tangent = wp.empty(rows, dtype=wp.float64, device=device)
