@@ -222,7 +222,7 @@ def _kernels(motion, paired, coordinate, twist, rows: int):
             bar_velocity[i] = wp.cos(velocity[i])
         return bar_velocity, acceleration
 
-    @wp.kernel
+    @wp.kernel(enable_backward=False)
     def reference(
         basis: wp.array[matrix],
         x: wp.array[coordinate],
