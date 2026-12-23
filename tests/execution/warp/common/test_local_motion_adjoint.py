@@ -5,8 +5,9 @@ these rules. A test kernel pairs the forward rule with an output cotangent,
 ``<w, J d>``, and calls ``wp.grad`` on the pairing in the direction slots. That
 gives the transpose action ``J^T w``, which must satisfy the adjoint identity
 and reproduce ordinary Warp autodiff of a composed loss. The loss maps
-coordinates to the twist through a constant basis and applies a nonlinear
-function to the local velocity and acceleration.
+coordinates to the twist through constant bases and applies a nonlinear
+function to the local velocity and acceleration. With two bases, the same
+coordinates enter the rule twice and their gradients must accumulate.
 """
 
 import numpy as np
@@ -190,6 +191,37 @@ def _kernels(motion, paired, coordinate, twist, rows: int):
             total += wp.sin(velocity[i])
         return total
 
+    @wp.func
+    def paired_twice(
+        first: matrix,
+        second: matrix,
+        q: coordinate,
+        v: coordinate,
+        a: coordinate,
+        dq: coordinate,
+        dv: coordinate,
+        da: coordinate,
+        bar_first_velocity: twist,
+        bar_first_acceleration: twist,
+        bar_second_velocity: twist,
+        bar_second_acceleration: twist,
+    ):
+        # The same coordinates and directions enter both maps.
+        return paired(
+            first, q, v, a, dq, dv, da, bar_first_velocity, bar_first_acceleration
+        ) + paired(
+            second, q, v, a, dq, dv, da, bar_second_velocity, bar_second_acceleration
+        )
+
+    @wp.func
+    def cotangents(b: matrix, q: coordinate, v: coordinate, a: coordinate):
+        velocity, acceleration = motion(b, q, v, a)
+        # Cotangents of the loss: cos(velocity) and acceleration.
+        bar_velocity = twist()
+        for i in range(rows):
+            bar_velocity[i] = wp.cos(velocity[i])
+        return bar_velocity, acceleration
+
     @wp.kernel
     def reference(
         basis: wp.array[matrix],
@@ -199,21 +231,30 @@ def _kernels(motion, paired, coordinate, twist, rows: int):
         transpose: wp.array[coordinate],
         paired_value: wp.array[wp.float64],
     ):
-        b = basis[0]
-        velocity, acceleration = motion(b, x[0], x[1], x[2])
-        # Cotangents of the loss: cos(velocity) and acceleration.
-        bar_velocity = twist()
-        for i in range(rows):
-            bar_velocity[i] = wp.cos(velocity[i])
-        paired_value[0] = paired(
-            b, x[0], x[1], x[2], d[0], d[1], d[2], bar_velocity, acceleration
+        b0, b1 = basis[0], basis[1]
+        w0v, w0a = cotangents(b0, x[0], x[1], x[2])
+        w1v, w1a = cotangents(b1, x[0], x[1], x[2])
+        paired_value[0] = paired_twice(
+            b0, b1, x[0], x[1], x[2], d[0], d[1], d[2], w0v, w0a, w1v, w1a
         )
         zero = coordinate()
-        # Only the direction slots are used. The pairing is linear in them.
-        bar_basis, bar_x, bar_xd, bar_xdd, bar_q, bar_v, bar_a, bar_w1, bar_w2 = (
-            wp.grad(paired)(
-                b, x[0], x[1], x[2], zero, zero, zero, bar_velocity, acceleration
-            )
+        # Only the direction slots are used. The pairing is linear in them,
+        # and each slot accumulates both uses.
+        (
+            bar_b0,
+            bar_b1,
+            bar_x,
+            bar_xd,
+            bar_xdd,
+            bar_q,
+            bar_v,
+            bar_a,
+            bar_w0v,
+            bar_w0a,
+            bar_w1v,
+            bar_w1a,
+        ) = wp.grad(paired_twice)(
+            b0, b1, x[0], x[1], x[2], zero, zero, zero, w0v, w0a, w1v, w1a
         )
         transpose[0] = bar_q
         transpose[1] = bar_v
@@ -227,7 +268,9 @@ def _kernels(motion, paired, coordinate, twist, rows: int):
         out: wp.array[wp.float64],
     ):
         velocity, acceleration = motion(basis[0], x[0], x[1], x[2])
-        out[0] = loss(velocity, acceleration)
+        total = loss(velocity, acceleration)
+        velocity, acceleration = motion(basis[1], x[0], x[1], x[2])
+        out[0] = total + loss(velocity, acceleration)
 
     return matrix, reference, composed_loss
 
@@ -239,29 +282,35 @@ _GEOMETRIES = {
 _KERNELS = {name: _kernels(*args) for name, args in _GEOMETRIES.items()}
 
 
+@pytest.mark.parametrize("uses", [1, 2])
 @pytest.mark.parametrize("scale", [0.0, 1e-4, 0.3, -2.5])
 @pytest.mark.parametrize("geometry", ["se2", "se3"])
 def test_local_motion_transpose_matches_reverse_autodiff(
-    geometry: str, scale: float, native_warp_device: wp.Device
+    geometry: str, scale: float, uses: int, native_warp_device: wp.Device
 ) -> None:
     """Derive ``J^T w`` with ``wp.grad`` and check it against Warp autodiff.
 
     Args:
         geometry: Planar or spatial local motion.
         scale: Size of the coordinates, including zero rotation.
+        uses: Number of maps the coordinates enter. With two, the transpose
+            must accumulate both contributions. With one, the second basis is
+            zero and adds nothing.
         native_warp_device: Warp device selected by the CPU or CUDA fixture.
 
     Returns:
         None. With ``w`` the loss cotangent at the local motion, ``J^T w``
         satisfies ``<w, J d> = <J^T w, d>`` and equals the reverse gradient of
-        ``loss(motion(B q, B qd, B qdd))`` in ``q, qd, qdd``.
+        ``sum_k loss(motion(B_k q, B_k qd, B_k qdd))`` in ``q, qd, qdd``.
     """
     matrix, reference, composed_loss = _KERNELS[geometry]
     coordinate, rows = _GEOMETRIES[geometry][2], _GEOMETRIES[geometry][4]
     cols = coordinate._length_
     device = native_warp_device
     rng = np.random.default_rng(316)
-    basis = wp.array(rng.normal(size=(1, rows, cols)), dtype=matrix, device=device)
+    bases = rng.normal(size=(2, rows, cols))
+    bases[1] *= uses - 1
+    basis = wp.array(bases, dtype=matrix, device=device)
     values = rng.normal(size=(3, cols))
     values[0] *= scale
     directions = rng.normal(size=(3, cols))
