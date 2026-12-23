@@ -167,15 +167,18 @@ def _directions(
 
     Returns:
         ``q, v, a`` of shape ``(N,)`` and ``dq, dv, da`` of shape
-        ``(3 N + 2, N)``, one direction per row. The first ``3 N`` rows move
-        one of q, v and a along one coordinate; the last two move all of them.
+        ``(3 N + 3, N)``, one direction per row. The first ``3 N`` rows move
+        one of q, v and a along one coordinate, the next two move all of them
+        and the last row is zero.
     """
     rng = np.random.default_rng(seed)
     q = rng.uniform(-0.3, 0.3, n)
     v, a = rng.normal(size=(2, n))
     eye, zero = np.eye(n), np.zeros((n, n))
     dq, dv, da = (
-        np.concatenate((first, second, third, rng.normal(size=(2, n))))
+        np.concatenate(
+            (first, second, third, rng.normal(size=(2, n)), np.zeros((1, n)))
+        )
         for first, second, third in (
             (eye, zero, zero),
             (zero, eye, zero),
@@ -267,6 +270,8 @@ def test_inertial_force_and_jvp_match_jax(
         assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
         # DI[0, 0, da] = M da along the acceleration unit directions.
         assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+        # A zero direction gives exactly zero.
+        assert not jvp[-1].any()
 
 
 @pytest.mark.parametrize(
@@ -333,6 +338,8 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
         assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
         # DI[0, 0, da] = M da along the acceleration unit directions.
         assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+        # A zero direction gives exactly zero.
+        assert not jvp[-1].any()
 
     # Sharing a state across directions equals one direction per state.
     single = _per_world(*samples[0])
@@ -579,4 +586,5 @@ def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
         + np.einsum("ri,rij,rj->r", w, mass[state], da)
     )
     assert_allclose(paired, transposed, rtol=1e-10, atol=1e-10)
-    assert np.abs(paired).min() > 0
+    # Only the trailing zero direction of each state pairs to zero.
+    assert np.abs(np.delete(paired, np.arange(rows - 1, paired.size, rows))).min() > 0
