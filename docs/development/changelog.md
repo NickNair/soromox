@@ -14,6 +14,10 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
+- Use `dynamics.prepare_material_jacobian()` to differentiate inertia,
+  bias, gravity and the constant stiffness and damping matrices with respect
+  to every segment's density, moduli and material damping.
+
 - Bind physical designs to `WarpEvaluator` for ordinary evaluations, Warp
   tapes and forward derivatives across all three rod families.
 

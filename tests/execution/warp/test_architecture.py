@@ -10,6 +10,29 @@ import sys
 import pytest
 
 
+def test_result_types_are_available_without_warp() -> None:
+    """Import public result types in a process without the optional dependency.
+
+    Returns:
+        None. Checks that importing result types does not load any Warp kernels.
+    """
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; "
+            "sys.modules['warp'] = None; "
+            "import soromox.execution.warp as backend; "
+            "from soromox.execution.warp import DynamicsTerms, Kinematics, MaterialOperators; "
+            "assert {DynamicsTerms, Kinematics, MaterialOperators} <= "
+            "{v for v in vars(backend).values() if isinstance(v, type)}; "
+            "assert 'soromox.execution.warp.design.jacobian' not in sys.modules",
+        ],
+        check=True,
+        env={**os.environ, "JAX_PLATFORMS": "cpu"},
+    )
+
+
 def test_gvs_public_names_are_discoverable_without_loading_warp() -> None:
     """Advertise stable symbols while preserving the optional dependency.
 

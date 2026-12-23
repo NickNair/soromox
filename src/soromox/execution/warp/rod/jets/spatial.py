@@ -1287,7 +1287,7 @@ def schedule(record, model, q, v, outputs, states, *, action, primal=None):
         primal: Optional terms and solve for implicit derivatives.
 
     Returns:
-        None. Binds the workspaces to the prepared launches.
+        The sampled body columns used for projection.
     """
     batch, n = v.shape
     device = v.device
@@ -1341,6 +1341,7 @@ def schedule(record, model, q, v, outputs, states, *, action, primal=None):
         history,
         *outputs,
     )
+    return history
 
 
 for _stage in (

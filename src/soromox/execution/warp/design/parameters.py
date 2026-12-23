@@ -785,11 +785,12 @@ class _DesignJVPWorkspace:
             (_passive_jvp, (width, width)),
         )
 
-    def evaluate(self, directions):
+    def evaluate(self, directions, *, project_passive=True):
         """Refresh changed references and evaluate the current values and tangents.
 
         Args:
             directions: One dictionary of physical directions per row.
+            project_passive: Skip the summed matrices for per-segment projection.
 
         Returns:
             Persistent Jet bundles in row order. Omitted seeds are zero.
@@ -831,6 +832,8 @@ class _DesignJVPWorkspace:
             _geometry_jvp, self._samples[:2], [rows, vary_length], device=self.device
         )
         for kernel, shape in self.launches:
+            if not project_passive and kernel is _passive_jvp:
+                continue
             wp.launch(
                 kernel, (len(self.rows), *shape), [self.descriptors], device=self.device
             )

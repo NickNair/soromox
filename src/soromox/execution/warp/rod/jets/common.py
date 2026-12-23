@@ -502,7 +502,7 @@ class DynamicsJVP:
                     if arg is action:
                         self._action_inputs.append((len(self.commands) - 1, index))
 
-        schedule(
+        self.projection_inputs = schedule(
             record,
             self.model,
             qs,

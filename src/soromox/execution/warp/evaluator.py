@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -21,10 +20,12 @@ from .design.directions import (
     bind_designs,
     direction_count,
 )
+from .design.jacobian import prepare_material_jacobian
 from .design.material import MaterialResponseEvaluator
 from .gvs import prepared_launches as gvs_launches
 from .gvs import recording as gvs_recording
 from .gvs.packed_launches import PackedGVSLaunches
+from .outputs import DynamicsTerms, Kinematics, MaterialOperators
 from .pcs import planar
 from .pcs import prepared_launches as pcs_launches
 from .pcs import recording as pcs_recording
@@ -56,35 +57,6 @@ if TYPE_CHECKING:
         PreparedRodParameters | Sequence[PreparedRodParameters | None] | None
     )
     _DesignDirections = _DesignParameters | Sequence[_DesignParameters]
-
-
-@dataclass(frozen=True, slots=True)
-class DynamicsTerms:
-    """Generalized inertia, velocity bias and gravity, including base velocities.
-
-    Attributes:
-        inertia: Mass matrices shaped (E, Nv, Nv), or None when omitted.
-        bias: Velocity bias forces shaped (E, Nv).
-        gravity: Gravity terms shaped (E, Nv).
-    """
-
-    inertia: wp.array | None
-    bias: wp.array
-    gravity: wp.array
-    _history: _KinematicsHistory | None = field(default=None, repr=False)
-    _index: int = field(default=0, repr=False)
-
-
-class Kinematics(NamedTuple):
-    """Sample arrays in the world frame. Unrequested fields are None.
-
-    Attributes:
-        poses: Planar poses (E, S, 3) or spatial transforms (E, S, 4, 4).
-        inertial_jacobians: Inertial Jacobians (E, S, 3 or 6, Nv).
-    """
-
-    poses: wp.array | None
-    inertial_jacobians: wp.array | None
 
 
 class _KinematicsHistory(NamedTuple):
@@ -536,6 +508,26 @@ class DynamicsEvaluator:
                 overlapping calls.
         """
         return PreparedDynamicsJVP(self, directions, include_inertia)
+
+    def prepare_material_jacobian(
+        self,
+    ) -> Callable[
+        [_Rows, _Rows],
+        tuple[MaterialOperators, MaterialOperators]
+        | tuple[list[MaterialOperators], list[MaterialOperators]],
+    ]:
+        """Prepare all density, Young, shear and material damping columns.
+
+        Bind a physical design for each world when creating the evaluator.
+
+        Returns:
+            A callable taking q and v and returning the five operators and
+            their Jacobians in reusable buffers. Columns follow field order,
+            then segment order. Mixed models return two lists in model order.
+        """
+        if self.owner.design_parameters is None:
+            raise ValueError("Material Jacobians require design_parameters")
+        return prepare_material_jacobian(self, self.owner.design_parameters)
 
     def prepare_inertia_action_jvp(self, *, directions: int = 1) -> InertiaActionJVP:
         """Prepare the product M x and its derivative for a dense batch.

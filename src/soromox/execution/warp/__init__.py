@@ -6,9 +6,12 @@ workspace shapes for custom schedules. Importing these operations requires
 the optional ``warp-lang`` package.
 """
 
+from .outputs import DynamicsTerms, Kinematics, MaterialOperators
+
 __all__ = [
     "DynamicsTerms",
     "Kinematics",
+    "MaterialOperators",
     "RodDesignParameters",
     "RodDesignParametersBatch",
     "PreparedRodParameters",
@@ -17,24 +20,24 @@ __all__ = [
 
 
 def __getattr__(name):
-    """Load the native evaluator only when requested.
+    """Load only operations that require the optional Warp dependency.
 
     Args:
         name: Public attribute to resolve.
 
     Returns:
-        The evaluator or one of its output types.
+        The evaluator or a physical design class.
     """
-    if name not in __all__:
-        raise AttributeError(name)
     if name in (
         "RodDesignParameters",
         "RodDesignParametersBatch",
         "PreparedRodParameters",
     ):
         from . import design as source
-    else:
+    elif name == "WarpEvaluator":
         from . import evaluator as source
+    else:
+        raise AttributeError(name)
 
     value = getattr(source, name)
     globals()[name] = value

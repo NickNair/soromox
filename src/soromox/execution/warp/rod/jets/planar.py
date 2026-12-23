@@ -631,6 +631,59 @@ def _quadrature_forces(
     local[environment, index, slot] = g
 
 
+@wp.func
+def segment_forces(
+    parent: wp.array3d[J.vec3],
+    local: wp.array3d[J.vec3],
+    samples: int,
+    environment: int,
+    segment: int,
+    slot: int,
+):
+    """Sum a single column of the quadrature forces for one segment.
+
+    Args:
+        parent: Forces in entrance coordinates.
+        local: Forces in strain coordinates.
+        samples: Number of quadrature points per segment.
+        environment: Batch row.
+        segment: Segment index.
+        slot: Velocity or force column.
+
+    Returns:
+        Entrance and strain forces in the same order as the input arrays.
+    """
+    parent_force, local_force = J.vec3(), J.vec3()
+    for p in range(samples):
+        index = segment * samples + p
+        parent_force += parent[environment, index, slot]
+        local_force += local[environment, index, slot]
+    return parent_force, local_force
+
+
+@wp.func
+def project_segment(
+    tip: PlanarMotionJet,
+    child: J.vec3,
+    parent_force: J.vec3,
+    local_force: J.vec3,
+):
+    """Project a downstream wrench and add the segment's own forces.
+
+    Args:
+        tip: Segment tip motion map.
+        child: Wrench transmitted by downstream segments.
+        parent_force: Integrated force in entrance coordinates.
+        local_force: Integrated force in strain coordinates.
+
+    Returns:
+        Generalized wrench and reaction at the segment entrance.
+    """
+    wrench = local_force + wp.transpose(tip.tangent) * child
+    reaction = parent_force + wp.transpose(tip.transform) * child
+    return wrench, reaction
+
+
 @wp.kernel
 def _project(
     models: Any,
@@ -687,13 +740,10 @@ def _project(
     for r in range(count):
         segment = count - r - 1
         tip = operators[row, segment, last]
-        segment_force, base_force = J.vec3(), J.vec3()
-        for p in range(samples):
-            index_p = segment * samples + p
-            segment_force += local[environment, index_p, slot]
-            base_force += parent[environment, index_p, slot]
-        wrench = segment_force + wp.transpose(tip.tangent) * child
-        child = base_force + wp.transpose(tip.transform) * child
+        parent_force, local_force = segment_forces(
+            parent, local, samples, environment, segment, slot
+        )
+        wrench, child = project_segment(tip, child, parent_force, local_force)
         for k in range(3):
             index = model.indices[segment, k]
             if index >= 0:
@@ -741,7 +791,7 @@ def schedule(record, model, q, v, outputs, states, *, action, primal=None):
         primal: Optional terms and solve for implicit derivatives.
 
     Returns:
-        None. Binds the workspaces to the prepared launches.
+        Planar motion and force buffers used for projection, if available.
     """
     batch, n = v.shape
     operators = wp.empty(
@@ -779,7 +829,7 @@ def schedule(record, model, q, v, outputs, states, *, action, primal=None):
         remaining = directions - 1
         if not remaining:
             return
-    _projection(
+    return _projection(
         record,
         model,
         q,
@@ -805,7 +855,7 @@ def _projection(record, model, q, v, operators, outputs, action, remaining=0):
         remaining: Number of directions after the first, or zero for all rows.
 
     Returns:
-        None. Binds scratch buffers sized for this projection.
+        Motion operators and the two segment force buffers.
     """
     batch = outputs.bias.shape[0] if outputs.bias is not None else q.shape[0]
     rows = batch - action.vector.shape[0] if remaining else batch
@@ -855,6 +905,7 @@ def _projection(record, model, q, v, operators, outputs, action, remaining=0):
         *scratch,
         *outputs,
     )
+    return operators, *scratch
 
 
 for _stage in (
