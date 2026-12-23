@@ -242,16 +242,23 @@ def test_pcs_matches_constant_strain_gvs_on_identical_grids(
 
     Returns:
         None. Both families give the same force and directions, with one
-        direction per state.
+        direction per state. Sharing one state across all directions gives
+        the same directions as one direction per state.
     """
     pcs = make_pcs_model("jax")
     gvs = _constant_strain_gvs()
     assert gvs.num_velocities == pcs.num_velocities
-    states = _per_world(*_directions(pcs.num_velocities, seed=5))
+    sample = _directions(pcs.num_velocities, seed=5)
+    states = _per_world(*sample)
     expected = _launch(pcs, native_warp_device, *states)
     actual = _launch(gvs, native_warp_device, *states)
     for left, right in zip(actual, expected, strict=True):
         assert_allclose(left, right, rtol=1e-12, atol=1e-14)
+    shared = (*(x[None] for x in sample[:3]), *sample[3:])
+    for model in (pcs, gvs):
+        force, force_jvp = _launch(model, native_warp_device, *shared)
+        assert_allclose(force[0], expected[0][0], rtol=1e-12, atol=1e-14)
+        assert_allclose(force_jvp, expected[1], rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.parametrize(
