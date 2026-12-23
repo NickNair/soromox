@@ -108,15 +108,11 @@ _ACCELERATION_DIRECTION = wp.constant(3)
 COLUMN_FIELDS = 2
 _SUBSPACE = wp.constant(0)
 _BASIS = wp.constant(1)
-# Per-node chain quantities of the state, reused by the direction sweeps.
-MOTION_FIELDS = 7
-_PARENT = wp.constant(0)
-_ENTRY_VELOCITY = wp.constant(1)
-_ENTRY_ACCELERATION = wp.constant(2)
-_BODY_VELOCITY = wp.constant(3)
-_MOMENTUM = wp.constant(4)
-_FORCE = wp.constant(5)
-_WRENCH = wp.constant(6)
+# Per-node wrenches of the state. The direction sweeps recompute the cheaper
+# body motion in registers rather than loading it.
+MOTION_FIELDS = 2
+_FORCE = wp.constant(0)
+_WRENCH = wp.constant(1)
 
 
 @wp.struct
@@ -163,7 +159,7 @@ class InertialForceAndJVPData:
         node_state: Twist, local motion and Magnus samples, shape
             ``(E, P, STATE_FIELDS)``.
         node_columns: Projection columns, shape ``(E, P, COLUMN_FIELDS, W)``.
-        node_motion: Chain motion, momentum and wrenches, shape
+        node_motion: Node inertial wrench and composite wrench, shape
             ``(E, P, MOTION_FIELDS)``.
         node_directions: Twist and local motion variations, shape
             ``(E * D, P, DIRECTION_FIELDS)``.
@@ -655,24 +651,17 @@ def inertial_state_chain_at(data: InertialForceAndJVPData, state: int, unused: i
             adjoint = data.node_adjoint[state, node]
             r = data.node_state[state, node, _VELOCITY]
             rho = data.node_state[state, node, _ACCELERATION]
-            entry_velocity = velocity + r
-            entry_acceleration = acceleration + rho + _ad_action(velocity, r)
-            data.node_motion[state, node, _PARENT] = velocity
-            data.node_motion[state, node, _ENTRY_VELOCITY] = entry_velocity
-            data.node_motion[state, node, _ENTRY_ACCELERATION] = entry_acceleration
-            velocity = adjoint * entry_velocity
-            acceleration = adjoint * entry_acceleration
-            momentum = Vec6d()
+            acceleration = adjoint * (acceleration + rho + _ad_action(velocity, r))
+            velocity = adjoint * (velocity + r)
             force = Vec6d()
             item = _node_mass(data, segment, cell)
             if item >= 0:
                 masses = data.weighted_inertias
-                momentum = spatial_mass_action(masses, item, velocity)
                 force = spatial_mass_action(
                     masses, item, acceleration
-                ) + momentum_wrench(velocity, momentum)
-            data.node_motion[state, node, _BODY_VELOCITY] = velocity
-            data.node_motion[state, node, _MOMENTUM] = momentum
+                ) + momentum_wrench(
+                    velocity, spatial_mass_action(masses, item, velocity)
+                )
             data.node_motion[state, node, _FORCE] = force
 
     for row in range(data.force.shape[1]):
@@ -699,7 +688,8 @@ def inertial_state_chain_at(data: InertialForceAndJVPData, state: int, unused: i
 def inertial_direction_chain_at(data: InertialForceAndJVPData, row: int, unused: int):
     """Sweep the chain variations of one direction row and project them.
 
-    With pose variation ``p = T @ d(omega)`` and the stored state sweep,
+    The forward sweep of the state is repeated in registers, which is cheaper
+    than loading it. With pose variation ``p = T @ d(omega)``,
 
     - ``d(eta) = X (d(eta_parent) + d(r) - [p, eta_parent + r])``,
     - ``d(eta_dot) = X (d(eta_dot_parent) + d(rho) + [d(eta_parent), r]
@@ -711,7 +701,7 @@ def inertial_direction_chain_at(data: InertialForceAndJVPData, row: int, unused:
     ``d((S e).T W) = (S e).T d(W) + (B e).T d(T.T) W + (D(B)[dq] e).T T.T W``.
 
     Args:
-        data: Kernel inputs, stored state sweep and workspace.
+        data: Kernel inputs, stored state wrenches and workspace.
         row: Direction row.
         unused: Index of the single lane per direction row.
 
@@ -722,6 +712,10 @@ def inertial_direction_chain_at(data: InertialForceAndJVPData, row: int, unused:
     cells = data.num_cells[0]
     nodes = data.segment_lengths.shape[0] * (cells + 1)
     state = row // _directions(data)
+    velocity = Vec6d()
+    acceleration = Vec6d()
+    for index in range(6):
+        acceleration[index] = -data.gravity_base[index]
     # A fixed base has no motion variation.
     velocity_direction = Vec6d()
     acceleration_direction = Vec6d()
@@ -731,31 +725,33 @@ def inertial_direction_chain_at(data: InertialForceAndJVPData, row: int, unused:
             cell = node % (cells + 1) - 1
             adjoint = data.node_adjoint[state, node]
             r = data.node_state[state, node, _VELOCITY]
+            rho = data.node_state[state, node, _ACCELERATION]
             p = data.node_directions[row, node, _POSE_DIRECTION]
             dr = data.node_directions[row, node, _VELOCITY_DIRECTION]
-            entry_velocity = (
-                velocity_direction
-                + dr
-                - _ad_action(p, data.node_motion[state, node, _ENTRY_VELOCITY])
+            entry_velocity = velocity + r
+            entry_acceleration = acceleration + rho + _ad_action(velocity, r)
+            entry_velocity_direction = (
+                velocity_direction + dr - _ad_action(p, entry_velocity)
             )
-            entry_acceleration = (
+            entry_acceleration_direction = (
                 acceleration_direction
                 + data.node_directions[row, node, _ACCELERATION_DIRECTION]
                 + _ad_action(velocity_direction, r)
-                + _ad_action(data.node_motion[state, node, _PARENT], dr)
-                - _ad_action(p, data.node_motion[state, node, _ENTRY_ACCELERATION])
+                + _ad_action(velocity, dr)
+                - _ad_action(p, entry_acceleration)
             )
-            velocity_direction = adjoint * entry_velocity
-            acceleration_direction = adjoint * entry_acceleration
+            velocity = adjoint * entry_velocity
+            acceleration = adjoint * entry_acceleration
+            velocity_direction = adjoint * entry_velocity_direction
+            acceleration_direction = adjoint * entry_acceleration_direction
             force_direction = Vec6d()
             item = _node_mass(data, segment, cell)
             if item >= 0:
                 masses = data.weighted_inertias
-                velocity = data.node_motion[state, node, _BODY_VELOCITY]
                 force_direction = (
                     spatial_mass_action(masses, item, acceleration_direction)
                     + momentum_wrench(
-                        velocity_direction, data.node_motion[state, node, _MOMENTUM]
+                        velocity_direction, spatial_mass_action(masses, item, velocity)
                     )
                     + momentum_wrench(
                         velocity, spatial_mass_action(masses, item, velocity_direction)
@@ -928,7 +924,8 @@ def launch_homogeneous_inertial_force_and_jvp(
         node_state: Caller-owned node state terms ``(E, P, STATE_FIELDS)``.
         node_columns: Caller-owned projection columns
             ``(E, P, COLUMN_FIELDS, W)``.
-        node_motion: Caller-owned chain terms ``(E, P, MOTION_FIELDS)``.
+        node_motion: Caller-owned node and composite wrenches
+            ``(E, P, MOTION_FIELDS)``.
         node_directions: Caller-owned node variations
             ``(E * D, P, DIRECTION_FIELDS)``.
         node_basis_directions: Caller-owned basis variations ``(E * D, P, W)``.
