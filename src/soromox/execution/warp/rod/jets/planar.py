@@ -14,11 +14,9 @@ from ...common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_derivatives,
     planar_left_jacobian_second_derivatives,
 )
-from ...common.motion_subspace.se2 import local_motion_directional_derivatives
+from ...common.motion_subspace.se2 import convective_acceleration_and_direction
 from ...common.planar_inertia import planar_momentum_components
 from ...common.se2 import (
-    _left_jacobian_directional_derivative,
-    _small_adjoint,
     planar_bracket_linear,
 )
 from .common import (
@@ -242,9 +240,9 @@ def convective_motion_jet(x: J.vec3, rate: J.vec3, transform: J.mat33):
     """Evaluate the convective acceleration with the analytical SE(2) rule.
 
     With ``T`` the left tangent of ``x``, the proximal convective acceleration
-    is ``Td rate``. Its direction comes from ``local_motion_directional_derivatives``
-    with no twist acceleration. Jet multiplication by the inverse adjoint ``X``
-    then adds the frame direction once. ``X Td rate`` equals the time derivative
+    is ``Td rate``. ``convective_acceleration_and_direction`` evaluates it with
+    its direction from one set of tangent coefficients. Jet multiplication by
+    the inverse adjoint ``X`` then adds the frame direction once. ``X Td rate`` equals the time derivative
     of the right Jacobian applied to ``rate``, because the rotation of the frame
     contributes ``-ad(X T rate) X T rate = 0``.
 
@@ -258,23 +256,9 @@ def convective_motion_jet(x: J.vec3, rate: J.vec3, transform: J.mat33):
     """
     omega, omega_direction = _planar_parts(x)
     omega_dot, omega_dot_direction = _planar_parts(rate)
-    zero = wp.vec3d()
-    _, _, direction = local_motion_directional_derivatives(
-        omega, omega_dot, zero, omega_direction, omega_dot_direction, zero
+    value, direction = convective_acceleration_and_direction(
+        omega, omega_dot, omega_direction, omega_dot_direction
     )
-    z = omega[0]
-    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
-    slopes = planar_left_jacobian_derivatives(z, values)
-    A = _small_adjoint(omega)
-    Td = _left_jacobian_directional_derivative(
-        A,
-        A * A,
-        _small_adjoint(omega_dot),
-        wp.float64(2.0) * z * omega_dot[0],
-        values,
-        slopes,
-    )
-    value = Td * omega_dot
     proximal = J.make_vec3(
         J.directional(value[0], direction[0]),
         J.directional(value[1], direction[1]),
