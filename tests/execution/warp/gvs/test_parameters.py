@@ -176,7 +176,7 @@ def test_physical_parameter_gradients(geometry, scale, native_warp_device):
     values = {n: getattr(parameters, n).numpy().copy() for n in names}
     keys = ("weighted_masses", "stiffness", "damping", "link_basis_z1_values")
     with wp.Tape() as tape:
-        prepared = parameters.prepare()
+        prepared = parameters.record()
     expected = reference(model, values)
     rng = np.random.default_rng(37)
     seeds = [rng.normal(size=x.shape) / max(np.linalg.norm(x), 1e-12) for x in expected]
@@ -236,7 +236,7 @@ def test_material_direction(geometry, native_warp_device):
         shear_modulus=9e4,
         material_damping=0.02,
     )
-    dyn = WarpEvaluator(model, device=device).prepare_dynamics_terms()
+    dyn = WarpEvaluator(model, device=device).dynamics()
     rng = np.random.default_rng(18)
 
     def array(x):
@@ -264,17 +264,15 @@ def test_material_direction(geometry, native_warp_device):
             else parameters.parameter_names[:6]
         )
     }
-    operands = parameters.prepare_jvp(**seeds)
-    primal, tangent = dyn.jvp(
-        q, v, wp.zeros_like(q), wp.zeros_like(v), parameters=operands
-    )
+    operands = parameters.jvp(**seeds)
+    primal, tangent = dyn.jvp(q, v, parameters=operands)
     action = dyn.prepare_inertia_action_jvp()
-    momentum, variation = action(q, v, wp.zeros_like(q), parameters=operands)
+    momentum, variation = action(q, v, parameters=operands)
     for product, terms in ((momentum, primal), (variation, tangent)):
         expected = np.einsum("bij,bj->bi", terms.inertia.numpy(), v.numpy())
         assert_allclose(product.numpy(), expected, rtol=1e-9, atol=1e-11)
     with wp.Tape() as tape:
-        ref = dyn.record(q, v, parameters=parameters.prepare())
+        ref = dyn.record(q, v, parameters=parameters.record())
     cotangents = {}
     lhs = 0.0
     for name in ("inertia", "bias", "gravity"):
@@ -289,9 +287,9 @@ def test_material_direction(geometry, native_warp_device):
     )
     assert_allclose(lhs, rhs, rtol=1e-8, atol=1e-10)
     with pytest.raises(ValueError, match="direction"):
-        parameters.prepare_jvp(unknown=v)
+        parameters.jvp(unknown=v)
     with pytest.raises(ValueError, match="contiguous"):
-        dyn.jvp(q, v, parameters.length, v)
+        dyn.jvp(q, v, dq=parameters.length, dv=v)
 
 
 def test_invalid_physical_dimensions_are_rejected():
@@ -338,7 +336,7 @@ def test_full_inertia_inputs(native_warp_device):
     )
     batch = RodDesignParametersBatch([parameters])
     with wp.Tape() as tape:
-        retained, forward = batch.prepare_and_refresh()
+        retained, forward = batch.prepare_evaluation().record()
         prepared = retained[0]
     expected = np.asarray(model.weighted_inertias).reshape(-1, 36)
     assert_allclose(prepared.weighted_masses.numpy(), expected, rtol=1e-12, atol=1e-14)
@@ -363,7 +361,7 @@ def test_full_inertia_inputs(native_warp_device):
         losses = []
         for sign in (-1, 1):
             variable.assign(original + sign * 1e-5 * direction)
-            losses.append(np.sum(parameters.prepare().weighted_masses.numpy() * seed))
+            losses.append(np.sum(parameters.record().weighted_masses.numpy() * seed))
         variable.assign(original)
         assert_allclose(
             analytical, (losses[1] - losses[0]) / 2e-5, rtol=1e-6, atol=1e-10
@@ -466,7 +464,7 @@ def test_batched_validation_checks_current_leaves(validation_parameters):
     with pytest.raises(ValueError, match="shape and device"):
         batch.validate()
     with pytest.raises(ValueError, match="shape and device"):
-        RodDesignParametersBatch([first, second]).prepare()
+        RodDesignParametersBatch([first, second]).record()
     second.length = original
     with pytest.raises(ValueError, match="density must be finite"):
         batch.validate()
@@ -489,7 +487,8 @@ def test_persistent_parameter_refresh(validation_parameters):
     original = [
         {name: getattr(p, name) for name in p.parameter_names} for p in (first, second)
     ]
-    forward = batch.refresh()
+    evaluate = batch.prepare_evaluation()
+    forward = evaluate()
     assert forward[0] is forward[3] and forward[1] is None
     addresses = [
         {name: value.ptr for name, value in bundle.as_operands().items()}
@@ -510,8 +509,8 @@ def test_persistent_parameter_refresh(validation_parameters):
                             requires_grad=True,
                         ),
                     )
-            refreshed = batch.refresh()
-            prepared = batch.prepare()
+            refreshed = evaluate()
+            prepared = batch.record()
             for index, pointers in zip((0, 2), addresses, strict=True):
                 actual = refreshed[index].as_operands()
                 assert {name: value.ptr for name, value in actual.items()} == pointers
@@ -520,12 +519,12 @@ def test_persistent_parameter_refresh(validation_parameters):
                         actual[name].numpy(), value.numpy(), rtol=2e-12, atol=1e-13
                     )
             with wp.Tape(), pytest.raises(RuntimeError, match="outside a Warp Tape"):
-                batch.refresh()
+                evaluate()
     finally:
         for p, leaves in zip((first, second), original, strict=True):
             for name, value in leaves.items():
                 setattr(p, name, value)
-    assert RodDesignParametersBatch([None]).refresh() == [None]
+    assert RodDesignParametersBatch([None]).prepare_evaluation()() == [None]
 
 
 def test_prepared_views_are_lazy_and_keep_storage_alive(validation_parameters):
@@ -541,7 +540,7 @@ def test_prepared_views_are_lazy_and_keep_storage_alive(validation_parameters):
     leaves = [getattr(parameter, name) for name in parameter.parameter_names[:6]]
     assert all(value._ref is parameter._leaf_storage for value in leaves)
     with wp.Tape() as tape:
-        first = parameter.prepare()
+        first = parameter.record()
         assert "weighted_masses" not in first.__dict__
         retained = first.binding("weighted_masses")
         assert first.binding("weighted_masses") is retained
@@ -551,7 +550,7 @@ def test_prepared_views_are_lazy_and_keep_storage_alive(validation_parameters):
         assert first.binding("weighted_masses") is masses
         assert first.weighted_masses is masses
         assert "link_basis" not in first.__dict__
-        second = parameter.prepare()
+        second = parameter.record()
         other = second.weighted_masses
     np.testing.assert_array_equal(masses.numpy(), other.numpy())
     assert masses.ptr != other.ptr
@@ -590,7 +589,7 @@ def test_packed_preparation_falls_back_for_replaced_leaves(validation_parameters
                 first.density = original
                 original.grad = gradient
             with wp.Tape() as tape:
-                prepared = batch.prepare()
+                prepared = batch.record()
             assert prepared[0] is prepared[3] and prepared[1] is None
             seeds = {
                 p.weighted_masses: wp.ones_like(p.weighted_masses, requires_grad=False)
@@ -630,15 +629,16 @@ def test_combined_preparation_preserves_tapes_and_forward_addresses(
     """
     first, second = validation_parameters
     batch = RodDesignParametersBatch([None, first, second, first])
-    forward = batch.refresh()
+    evaluate = batch.prepare_evaluation()
+    forward = evaluate()
     addresses = {name: value.ptr for name, value in forward[1].as_operands().items()}
     with wp.Tape() as tape:
-        retained, updated = batch.prepare_and_refresh()
+        retained, updated = evaluate.record()
     assert retained[0] is None and retained[1] is retained[3]
     assert updated is forward
     snapshot = retained[1].weighted_masses.numpy().copy()
     with wp.Tape() as other:
-        later, _ = batch.prepare_and_refresh()
+        later, _ = evaluate.record()
     assert retained[1].weighted_masses.ptr != later[1].weighted_masses.ptr
     np.testing.assert_array_equal(retained[1].weighted_masses.numpy(), snapshot)
     for bundle, recording in ((retained[1], tape), (later[1], other)):
@@ -657,7 +657,7 @@ def test_combined_preparation_preserves_tapes_and_forward_addresses(
     first.length.grad = wp.zeros_like(first.length, requires_grad=False)
     try:
         with wp.Tape() as replacement:
-            retained, _ = batch.prepare_and_refresh()
+            retained, _ = evaluate.record()
         replacement.backward(
             grads={
                 retained[1].weighted_masses: wp.ones_like(
@@ -681,7 +681,7 @@ def test_combined_preparation_preserves_tapes_and_forward_addresses(
             requires_grad=True,
         )
         with wp.Tape() as tape:
-            retained, updated = batch.prepare_and_refresh()
+            retained, updated = evaluate.record()
         assert {
             name: value.ptr for name, value in updated[1].as_operands().items()
         } == addresses
@@ -697,11 +697,14 @@ def test_combined_preparation_preserves_tapes_and_forward_addresses(
         first.density.fill_(float("nan"))
         with wp.Tape() as failed:
             with pytest.raises(ValueError, match="density must be finite"):
-                batch.prepare_and_refresh()
+                evaluate.record()
             assert wp._src.context.runtime.tape is failed
     finally:
         first.density = original
-    assert RodDesignParametersBatch([None]).prepare_and_refresh() == ([None], [None])
+    assert RodDesignParametersBatch([None]).prepare_evaluation().record() == (
+        [None],
+        [None],
+    )
 
 
 def test_recorded_gvs_physical_parameters_and_heterogeneous_fields(
@@ -756,7 +759,7 @@ def test_recorded_gvs_physical_parameters_and_heterogeneous_fields(
         wp.array(np.asarray(v)[None], dtype=wp.float64, requires_grad=True) for v in vs
     ]
     with wp.Tape() as tape:
-        physical = prepare.prepare()
+        physical = prepare.record()
         results = batch.evaluate(qw, vw, parameters=physical)
         responses = [
             m.evaluate(q, parameters=p)
@@ -814,7 +817,7 @@ def test_recorded_gvs_physical_parameters_and_heterogeneous_fields(
                     Seeded scalar loss for the directional derivative.
                 """
                 leaf.assign(initial + delta * direction)
-                p = prepare.prepare()
+                p = prepare.record()
                 dynamics = batch.evaluate(qw, vw, parameters=p)
                 material = [
                     m.evaluate(q, parameters=pi)
@@ -879,13 +882,13 @@ def test_design_reuses_length_independent_basis(make_gvs_model, native_gvs_devic
         for model in (moving, make_gvs_model("jax"))
     ]
     batch = RodDesignParametersBatch(designs)
-    first, fixed = batch.prepare()
+    first, fixed = batch.record()
     assert first.link_basis is designs[0].raw_basis
     assert first.link_basis_z1_values is designs[0].raw_z1
     assert first.link_basis_z2_values is designs[0].raw_z2
     for design in designs:
         design.length.assign(2 * design.length.numpy())
-    again, scaled = batch.prepare()
+    again, scaled = batch.record()
     assert again.link_basis is first.link_basis
     assert_allclose(
         again.integration_weights.numpy(), 2 * first.integration_weights.numpy()
@@ -902,7 +905,7 @@ def test_design_reuses_length_independent_basis(make_gvs_model, native_gvs_devic
     # must still share the constant bases and refresh the scaled bases.
     designs[0].length = wp.clone(designs[0].length, requires_grad=True)
     with wp.Tape() as tape:
-        recorded, forward = batch.prepare_and_refresh()
+        recorded, forward = batch.prepare_evaluation().record()
     for bundles in (recorded, forward):
         assert bundles[0].link_basis is designs[0].raw_basis
         assert bundles[0].link_basis_z1_values is designs[0].raw_z1

@@ -8,7 +8,12 @@ import warp as wp
 
 from ..common.buffers import array
 from ..common.planar_inertia import planar_momentum_wrench
-from ..common.recorded import RecordedArena, RecordedLayout, recorded_placeholder
+from ..common.recorded import (
+    RecordedArena,
+    RecordedLayout,
+    recorded_descriptors,
+    recorded_placeholder,
+)
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
 from ..rod.jets import J, seeded
@@ -418,6 +423,17 @@ def _samples(
             jacobians[e, sample, 2, col] = linear[1]
 
 
+@wp.struct
+class _PlanarJetConversion:
+    """Live physical inputs and SE(2) destinations for one planar design."""
+
+    length: wp.array[J.scalar]
+    weighted: wp.array2d[J.scalar]
+    scales: wp.array2d[J.scalar]
+    points: wp.array2d[J.scalar]
+    masses: wp.array2d[J.mat33]
+
+
 @cache
 def _physical_operands(jets):
     """Specialize the planar layout conversion for primal values or Jets.
@@ -431,8 +447,10 @@ def _physical_operands(jets):
     scalar = J.scalar if jets else wp.float64
     matrix = J.mat33 if jets else wp.mat33d
 
-    @wp.kernel(module="unique", enable_backward=not jets)
-    def convert(
+    @wp.func
+    def convert_point(
+        i: int,
+        j: int,
         length: wp.array[scalar],
         weighted: wp.array2d[scalar],
         normalized: wp.array2d[wp.float64],
@@ -444,6 +462,8 @@ def _physical_operands(jets):
         """Bind physical lengths, curvature normalization and planar inertia.
 
         Args:
+            i: Segment index.
+            j: Sample index.
             length: Segment lengths in meters.
             weighted: Weighted diagonal or full sectional and tip inertias.
             normalized: Segment fractions at quadrature points and tips.
@@ -455,7 +475,6 @@ def _physical_operands(jets):
         Returns:
             None. Writes the planar recursion inputs.
         """
-        i, j = wp.tid()
         points[i, j] = length[i] * normalized[i, j]
         if j == 0:
             if wp.static(jets):
@@ -491,6 +510,76 @@ def _physical_operands(jets):
                         for r in range(3):
                             m[k, r] = weighted[item, 3 * k + r]
                 masses[i, j] = m
+
+    if jets:
+
+        @wp.kernel(module="unique", enable_backward=False)
+        def convert(
+            rows: wp.array[_PlanarJetConversion],
+            normalized: wp.array2d[wp.float64],
+            scale_rotation: bool,
+        ):
+            """Convert all distinct planar designs in one launch.
+
+            Args:
+                rows: Inputs and destinations per distinct design.
+                normalized: Sample fractions including the tip.
+                scale_rotation: Normalize angular components by segment length.
+
+            Returns:
+                None. Updates SE(2) Jet operands in place.
+            """
+            row, i, j = wp.tid()
+            data = rows[row]
+            convert_point(
+                i,
+                j,
+                data.length,
+                data.weighted,
+                normalized,
+                scale_rotation,
+                data.scales,
+                data.points,
+                data.masses,
+            )
+    else:
+
+        @wp.kernel(module="unique")
+        def convert(
+            length: wp.array[scalar],
+            weighted: wp.array2d[scalar],
+            normalized: wp.array2d[wp.float64],
+            scale_rotation: bool,
+            scales: wp.array2d[scalar],
+            points: wp.array2d[scalar],
+            masses: wp.array2d[matrix],
+        ):
+            """Convert a recorded physical design to planar operands.
+
+            Args:
+                length: Segment lengths.
+                weighted: Quadrature inertias.
+                normalized: Sample fractions.
+                scale_rotation: Normalize angular components by length.
+                scales: Output coordinate scales.
+                points: Output sample distances.
+                masses: Output planar inertia matrices.
+
+            Returns:
+                None. Writes the three ordinary operand arrays.
+            """
+            i, j = wp.tid()
+            convert_point(
+                i,
+                j,
+                length,
+                weighted,
+                normalized,
+                scale_rotation,
+                scales,
+                points,
+                masses,
+            )
 
     return convert
 
@@ -558,12 +647,33 @@ class PlanarRecording:
             masses.reshape(self.count, -1, 3, 3), dtype=wp.mat33d, device=device
         )
 
-    def prepare_physical_operands(self, parameters, *, jets):
+    def jet_conversion(self, bindings):
+        """Bind one reusable launch to the distinct designs in a batch.
+
+        Args:
+            bindings: Planar Jet inputs and outputs in first occurrence order.
+
+        Returns:
+            Warp command retaining the conversion table.
+        """
+        rows = recorded_descriptors(
+            bindings, dtype=_PlanarJetConversion, device=self.device
+        )
+        return wp.launch(
+            _physical_operands(True),
+            (len(bindings), *self.points.shape),
+            [rows, self.normalized, self.scale_rotation],
+            device=self.device,
+            record_cmd=True,
+        )
+
+    def prepare_physical_operands(self, parameters, *, jets, bindings=None):
         """Resolve planar operands for one design or the authored rod.
 
         Args:
             parameters: Physical operands with segment lengths and weighted masses.
             jets: Include a direction for each physical value.
+            bindings: Optional list for deferred conversion of a batch of Jets.
 
         Returns:
             Strain scales, sample distances and SE(2) inertia matrices.
@@ -595,8 +705,17 @@ class PlanarRecording:
                 (self.masses, matrix),
             )
         ]
+        if jets:
+            row = _PlanarJetConversion()
+            row.length, row.weighted = inputs
+            row.scales, row.points, row.masses = outputs
+            if bindings is None:
+                self.jet_conversion([row]).launch()
+            else:
+                bindings.append(row)
+            return outputs
         wp.launch(
-            _physical_operands(jets),
+            _physical_operands(False),
             self.points.shape,
             [*inputs, self.normalized, self.scale_rotation],
             outputs,

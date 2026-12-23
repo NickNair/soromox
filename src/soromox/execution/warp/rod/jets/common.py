@@ -1,14 +1,16 @@
 """Shared geometry, state seeding and prepared dynamics calls for rod Jets."""
 
+from functools import partial
 from typing import Any, NamedTuple
 
 import warp as wp
 
 from ...common.buffers import _check_array, _require_forward_mode
+from ...common.jets import J
 from ...common.recorded import recorded_descriptors
+from ...design import PreparedRodParameters
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
-J = wp.JetSpace(1, dtype=wp.float64)
 
 
 @wp.struct
@@ -188,9 +190,9 @@ def write_projection(
     inertia: wp.array3d[wp.float64],
     bias: wp.array2d[wp.float64],
     gravity: wp.array2d[wp.float64],
-    d_inertia: wp.array3d[wp.float64],
-    d_bias: wp.array2d[wp.float64],
-    d_gravity: wp.array2d[wp.float64],
+    dinertia: wp.array3d[wp.float64],
+    dbias: wp.array2d[wp.float64],
+    dgravity: wp.array2d[wp.float64],
 ):
     """Store one matrix or force entry and its direction for either rod dimension.
 
@@ -202,31 +204,31 @@ def write_projection(
         inertia: Output mass matrices, or None when omitted.
         bias: Output bias forces, absent when projecting only M x.
         gravity: Gravity, M x or their sum.
-        d_inertia: Directional mass matrices, or None when omitted.
-        d_bias: Directional velocity bias forces.
-        d_gravity: Directional gravity forces.
+        dinertia: Directional mass matrices, or None when omitted.
+        dbias: Directional velocity bias forces.
+        dgravity: Directional gravity forces.
 
     Returns:
         None. Writes the value and its derivative to the selected output.
     """
     if not bias:
         # The single column carries -J x. Store M x once per state.
-        directions = d_gravity.shape[0] // gravity.shape[0]
+        directions = dgravity.shape[0] // gravity.shape[0]
         if environment % directions == 0:
             gravity[environment // directions, row] = -value.value
-        d_gravity[environment, row] = -value.grad[0]
+        dgravity[environment, row] = -value.grad[0]
     elif column == bias.shape[1]:
         bias[environment, row] = value.value
-        if d_bias:
-            d_bias[environment, row] = value.grad[0]
+        if dbias:
+            dbias[environment, row] = value.grad[0]
     elif column > bias.shape[1]:
         gravity[environment, row] = -value.value
-        if d_gravity:
-            d_gravity[environment, row] = -value.grad[0]
+        if dgravity:
+            dgravity[environment, row] = -value.grad[0]
     else:
         inertia[environment, row, column] = value.value
-        if d_inertia:
-            d_inertia[environment, row, column] = value.grad[0]
+        if dinertia:
+            dinertia[environment, row, column] = value.grad[0]
 
 
 @wp.kernel
@@ -258,17 +260,17 @@ class ProjectionOutputs(NamedTuple):
         inertia: Optional mass matrices.
         bias: Convective forces, absent for a pure inertia product.
         gravity_inertia: Gravity, M x or their sum.
-        d_inertia: Optional mass matrix directions.
-        d_bias: Optional convective force directions.
-        d_gravity_inertia: Optional directions of the last force column.
+        dinertia: Optional mass matrix directions.
+        dbias: Optional convective force directions.
+        dgravity_inertia: Optional directions of the last force column.
     """
 
     inertia: wp.array | None
     bias: wp.array | None
     gravity_inertia: wp.array
-    d_inertia: wp.array | None = None
-    d_bias: wp.array | None = None
-    d_gravity_inertia: wp.array | None = None
+    dinertia: wp.array | None = None
+    dbias: wp.array | None = None
+    dgravity_inertia: wp.array | None = None
 
     @property
     def columns(self):
@@ -369,17 +371,17 @@ def model_rows(builder, recorder, parameters, worlds, rows):
     return recorded_descriptors(entries, entries[0]._cls, device=recorder.device)
 
 
-def seed_states(q, dq):
+def seed_states(q, dq, out):
     """Attach multiple directions to each state.
 
     Args:
         q: FP64 configuration rows.
         dq: One row per state and direction.
+        out: Reusable configuration Jets.
 
     Returns:
         Jet array with the shape of dq.
     """
-    out = wp.empty(dq.shape, dtype=J.scalar, device=q.device)
     wp.launch(seed_rows, dq.shape, [q, dq, out], device=q.device)
     return out
 
@@ -432,7 +434,7 @@ class DynamicsJVP:
         device = recorder.device
         if action_only:
             outputs = ProjectionOutputs(
-                None, None, results[0], d_gravity_inertia=results[1]
+                None, None, results[0], dgravity_inertia=results[1]
             )
         else:
             values, dots = results
@@ -444,7 +446,7 @@ class DynamicsJVP:
                 dots.bias,
                 dots.gravity,
             )
-        batch = outputs.d_gravity_inertia.shape[0]
+        batch = outputs.dgravity_inertia.shape[0]
         self.inputs = []
         self._action_only = action_only
         for shape in (q_shape,) if self._action_only else (q_shape, v_shape):
@@ -471,6 +473,8 @@ class DynamicsJVP:
         self._action_inputs = []
         self._launches = []
         self._design_commands = None
+        self._physical_rows = None
+        self._conversion = None
 
         def record(kernel, dim=None, *args):
             """Retain fixed inputs and workspace storage with the launch.
@@ -485,6 +489,7 @@ class DynamicsJVP:
             """
             if dim is None:
                 self.commands.append(kernel)
+                self._launches.append((kernel, None, ()))
                 return
             command = self._command(self.model, kernel, dim, args)
             self.commands.append(command)
@@ -553,6 +558,66 @@ class DynamicsJVP:
             block_dim=32 if device.is_cuda else None,
         )
 
+    def _bind_designs(self, parameters):
+        """Retain a single table of live Jet operands across evaluations.
+
+        Args:
+            parameters: One physical design or a batch in state and direction order.
+
+        Returns:
+            Commands reading updated operands. Ordinary arrays need fresh seeding.
+        """
+        worlds = self.inputs[0][0][0]
+        rows = self.inputs[0][1].shape[0]
+        ordered = tuple(direction_rows(parameters, worlds, rows // worlds))
+        if self._physical_rows is None or not all(
+            a is b for a, b in zip(self._physical_rows, ordered, strict=True)
+        ):
+            builder = self._model_data
+            bindings = []
+            if hasattr(self.recorder, "jet_conversion"):
+                builder = partial(builder, bindings=bindings)
+            model = model_rows(builder, self.recorder, ordered, worlds, rows)
+            conversion = self.recorder.jet_conversion(bindings) if bindings else None
+            if self._design_commands is None:
+                commands = [
+                    kernel if dim is None else self._command(model, kernel, dim, args)
+                    for kernel, dim, args in self._launches
+                ]
+                for stage, index in self._action_inputs:
+                    commands[stage].set_param_at_index(index, self._action)
+                self._design_commands = commands
+            else:
+                for cmd, (_, dim, _) in zip(
+                    self._design_commands, self._launches, strict=True
+                ):
+                    if dim is not None:
+                        cmd.set_param_at_index(0, model)
+            self.bound = model
+            self._conversion = conversion
+            # Prepared bundles are frozen. FP64 fields are copied when seeded,
+            # whereas Jet views observe edits in the underlying buffers.
+            self._physical_rows = (
+                ordered
+                if all(
+                    isinstance(p, PreparedRodParameters)
+                    and all(
+                        getattr(p, field).dtype == J.scalar
+                        for field in (
+                            "segment_lengths",
+                            "weighted_masses",
+                            "link_basis_z1_values",
+                            "link_basis_z2_values",
+                        )
+                    )
+                    for p in ordered
+                )
+                else None
+            )
+        if self._conversion is not None:
+            self._conversion.launch()
+        return self._design_commands
+
     def __call__(self, q, v, dq, dv, *, parameters=None):
         """Evaluate directions ordered by state row and then direction index.
 
@@ -571,25 +636,7 @@ class DynamicsJVP:
         device = self.recorder.device
         commands = self.commands
         if parameters is not None:
-            model = model_rows(
-                self._model_data,
-                self.recorder,
-                parameters,
-                self.inputs[0][0][0],
-                self.inputs[0][1].shape[0],
-            )
-            if self._design_commands is None:
-                self._design_commands = [
-                    self._command(model, *launch) for launch in self._launches
-                ]
-                # The caller may have replaced the inertia vector since preparation.
-                for stage, index in self._action_inputs:
-                    self._design_commands[stage].set_param_at_index(index, self._action)
-            else:
-                for cmd in self._design_commands:
-                    cmd.set_param_at_index(0, model)
-            self.bound = model
-            commands = self._design_commands
+            commands = self._bind_designs(parameters)
         inputs = ((q, dq),) if self._action_only else ((q, dq), (v, dv))
         for (shape, jets, state, direction), (values, seeds) in zip(
             self.inputs, inputs, strict=True

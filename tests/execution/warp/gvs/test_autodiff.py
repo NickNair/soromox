@@ -149,7 +149,7 @@ def test_full_inertia_projection_gradients(make_gvs_model, native_gvs_device):
     q = wp.array(q, dtype=wp.float64, device=device)
     v = wp.zeros((1, model.num_velocities), dtype=wp.float64, device=device)
     with wp.Tape() as tape:
-        prepared = design.prepare()
+        prepared = design.record()
         inertia, _, _, jac, _, _ = batch.evaluate([q], [v], parameters=[prepared])[0]
     seed = rng.normal(size=inertia.shape)
     tape.backward(grads={inertia: wp.array(seed, dtype=wp.float64, device=device)})
@@ -221,7 +221,7 @@ def test_recorded_samples(make_gvs_model, floating, strain, rest, native_gvs_dev
         Returns:
             Pose and inertial Jacobian arrays for all samples.
         """
-        prepared = parameters.prepare()
+        prepared = parameters.record()
         terms = batch.evaluate([q], [v], parameters=[prepared])[0]
         return kinematics.evaluate(q, terms[3:], parameters=prepared)
 
@@ -297,7 +297,7 @@ def test_heterogeneous_recorded_samples(make_gvs_model, shared, native_gvs_devic
         Returns:
             Flattened pose and Jacobian arrays for all rod instances.
         """
-        prepared = [p.prepare() for p in parameters]
+        prepared = [p.record() for p in parameters]
         terms = dynamics.evaluate(coordinates, v, parameters=prepared)
         return [
             a

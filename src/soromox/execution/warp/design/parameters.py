@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 from soromox.execution.warp.common.buffers import _check_array, _require_forward_mode
+from soromox.execution.warp.common.jets import J
 from soromox.execution.warp.common.recorded import (
     RecordedArena,
     RecordedArray,
@@ -21,7 +22,6 @@ from soromox.execution.warp.common.recorded import (
     recorded_view,
 )
 from soromox.execution.warp.pcs.operands import recorded_dynamics_operands
-from soromox.execution.warp.rod.jets import J
 
 from ._parameter_kernels import (
     _KERNELS,
@@ -29,7 +29,10 @@ from ._parameter_kernels import (
     _DesignJVPData,
     _geometry_jvp,
     _inertias_jvp,
+    _material_sections_jvp,
     _passive_jvp,
+    _PrimalField,
+    _publish_primal_fields,
     _refresh_forward_inputs,
     _sections_jvp,
 )
@@ -40,9 +43,9 @@ from ._parameter_validation import RodParameterValidation
 class PreparedRodParameters:
     """References to derived FP64 physical operands.
 
-    prepare() computes fresh derived values and shares constant bases.
-    Preserve these arrays and inputs until backward completes. refresh()
-    returns persistent buffers overwritten by the next refresh. S is the segment
+    evaluate() computes fresh derived values and shares constant bases.
+    Preserve these arrays and inputs until backward completes. prepare_evaluation()
+    returns a callable that reuses its output buffers. S is the segment
     count, Q the quadrature count, and N the number of internal coordinates.
 
     Attributes:
@@ -394,6 +397,9 @@ class RodDesignParameters:
             array(x, integer=True) for x in (geometries, hollows, shears, torsions)
         ]
         self._profile_layout = starts, counts, geometries, hollows
+        self._effective_ellipse = any(
+            g == 2 and law for g, law in zip(geometries, shears, strict=True)
+        )
         # Joint contributions are independent of link geometry and material.
         jk, jd = (
             np.zeros((self.internal, self.internal)),
@@ -570,44 +576,65 @@ class RodDesignParameters:
             self._validation = RodParameterValidation([self])
         self._validation.validate()
 
-    def prepare_jvp(
+    def jvp(
         self,
         *,
-        directions: Sequence[dict[str, wp.array]] | None = None,
+        dparameters: dict[str, wp.array] | Sequence[dict[str, wp.array]] | None = None,
         **seeds: wp.array,
     ) -> PreparedRodParameters | list[PreparedRodParameters]:
         """Prepare one or more physical directions for the same design.
 
         Args:
-            directions: Sequence of dictionaries of leaf directions. Each dictionary
-                defines one independent seed. Pass this or keyword seeds.
-            **seeds: FP64 arrays named after active leaves for one direction.
+            dparameters: A field mapping or a sequence of mappings in direction order.
+            **seeds: Named FP64 leaf directions for a single seed when
+                dparameters is omitted.
 
         Returns:
-            A prepared bundle for keyword seeds, or a list in direction order.
+            A prepared bundle for one mapping or a list for a sequence.
             Omitted leaves have zero derivative.
         """
         _require_forward_mode()
+        if dparameters is None:
+            dparameters = seeds
+        elif seeds:
+            raise ValueError("Supply either dparameters or named seeds")
         self.validate()
-        if directions is None:
-            return _prepare_design_jvps([(self, seeds)])[0]
-        if seeds or not directions:
-            raise ValueError(
-                "Supply either keyword seeds or a nonempty sequence of directions"
-            )
-        return _prepare_design_jvps([(self, seed) for seed in directions])
+        if isinstance(dparameters, dict):
+            return _prepare_design_jvps([(self, dparameters)])[0]
+        if not dparameters:
+            raise ValueError("Supply a nonempty sequence of directions")
+        return _prepare_design_jvps([(self, seed) for seed in dparameters])
 
-    def refresh(self) -> PreparedRodParameters:
-        """Validate edits and update reusable physical operands outside a tape.
+    def prepare_jvp(self, *, directions=1):
+        """Allocate independent storage for repeated physical directions.
+
+        Args:
+            directions: Number of simultaneous directions.
 
         Returns:
-            Persistent physical values overwritten on the next refresh.
+            A callable accepting named seeds or a sequence of seed mappings.
+        """
+        return DesignJVP(RodDesignParametersBatch([self]), directions, single=True)
+
+    def prepare_evaluation(self):
+        """Allocate a reusable physical evaluation.
+
+        Returns:
+            A callable whose next call overwrites the derived values.
+        """
+        return DesignEvaluation([self], single=True)
+
+    def evaluate(self):
+        """Validate and compute fresh physical operands, including on a tape.
+
+        Returns:
+            One bundle with independent derived storage.
         """
         if self._batch is None:
             self._batch = RodDesignParametersBatch([self])
-        return self._batch.refresh()[0]
+        return self._batch.evaluate()[0]
 
-    def prepare(self):
+    def record(self):
         """Prepare fresh physical operands with native Warp differentiation.
 
         Record this call inside the Tape when physical gradients are required.
@@ -621,7 +648,7 @@ class RodDesignParameters:
         """
         if self._batch is None:
             self._batch = RodDesignParametersBatch([self])
-        return self._batch.prepare()[0]
+        return self._batch.record()[0]
 
     def _design_data(self, arena, leaves):
         """Build prototype physical bindings and derived workspace views.
@@ -663,80 +690,187 @@ def _prepare_design_jvps(requests):
     """
     if not requests:
         return []
-    device = requests[0][0].device
-    rows, outputs = [], []
-    for design, seeds in requests:
-        names = (
-            design.parameter_names
-            if design.has_full_inertia
-            else design.parameter_names[:6]
-        )
-        if not isinstance(seeds, dict) or set(seeds).difference(names):
-            raise ValueError("Unknown or inactive physical parameter direction")
-        for key, value in seeds.items():
-            _check_array(value, design._shapes[key], device)
-        if not hasattr(design, "_zero_seeds"):
-            design._zero_seeds = {
-                k: wp.zeros_like(getattr(design, k), requires_grad=False)
-                for k in design.parameter_names
-            }
-        data = _DesignJVPData()
-        primal, seed = _DesignData(), _DesignData()
-        for name in _DesignData.vars:
-            if hasattr(design, name):
-                x = getattr(design, name)
-                setattr(primal, name, x)
-                if name in design._zero_seeds:
-                    x = seeds.get(name, design._zero_seeds[name])
-                setattr(seed, name, x)
-        data.primal, data.seed = primal, seed
-        shapes = {
-            "segment_lengths": design.length.shape,
-            "z1": design.raw_z1.shape,
-            "z2": design.raw_z2.shape,
-            "basis": design.raw_basis.shape,
-            "physical_points": design.normalized_points.shape,
-            "integration_weights": design.normalized_points.shape,
-            "masses": design.workspace_shapes["masses"],
-            "mass_diag": design.workspace_shapes["mass_diag"],
-            "elastic_diag": design.workspace_shapes["elastic_diag"],
-            "viscous_diag": design.workspace_shapes["damping_diag"],
-            "stiffness": design.joint_stiffness.shape,
-            "damping": design.joint_damping.shape,
+    workspace = _DesignJVPWorkspace([design for design, _ in requests])
+    return workspace.evaluate([seeds for _, seeds in requests])
+
+
+def _allocate_design_jvp(design, device):
+    """Allocate the Jet fields for one physical input row.
+
+    Args:
+        design: Rod design supplying the fixed topology and initial physical leaves.
+        device: Warp device shared by the batch.
+
+    Returns:
+        Kernel data and the public views of its Jet outputs.
+    """
+    if not hasattr(design, "_zero_seeds"):
+        design._zero_seeds = {
+            k: wp.zeros_like(getattr(design, k), requires_grad=False)
+            for k in design.parameter_names
         }
-        for name, shape in shapes.items():
-            setattr(data, name, wp.empty(shape, dtype=J.scalar, device=device))
-        rows.append(data)
-        outputs.append(
-            PreparedRodParameters(
-                data.segment_lengths,
-                data.z1,
-                data.z2,
-                data.masses,
-                data.stiffness,
-                data.damping,
-                data.basis,
-                data.physical_points,
-                data.integration_weights,
-                data.elastic_diag,
-                data.viscous_diag,
-                primal.joint_stiffness,
-                primal.joint_damping,
-            )
+    data = _DesignJVPData()
+    primal, seed = _DesignData(), _DesignData()
+    for name in _DesignData.vars:
+        if hasattr(design, name):
+            x = getattr(design, name)
+            setattr(primal, name, x)
+            if name in design._zero_seeds:
+                x = design._zero_seeds[name]
+            setattr(seed, name, x)
+    data.primal, data.seed = primal, seed
+    shapes = {
+        "segment_lengths": design.length.shape,
+        "z1": design.raw_z1.shape,
+        "z2": design.raw_z2.shape,
+        "basis": design.raw_basis.shape,
+        "physical_points": design.normalized_points.shape,
+        "integration_weights": design.normalized_points.shape,
+        "masses": design.workspace_shapes["masses"],
+        "mass_diag": design.workspace_shapes["mass_diag"],
+        "elastic_diag": design.workspace_shapes["elastic_diag"],
+        "viscous_diag": design.workspace_shapes["damping_diag"],
+        "stiffness": design.joint_stiffness.shape,
+        "damping": design.joint_damping.shape,
+    }
+    for name, shape in shapes.items():
+        setattr(data, name, wp.empty(shape, dtype=J.scalar, device=device))
+    return data, PreparedRodParameters(
+        data.segment_lengths,
+        data.z1,
+        data.z2,
+        data.masses,
+        data.stiffness,
+        data.damping,
+        data.basis,
+        data.physical_points,
+        data.integration_weights,
+        data.elastic_diag,
+        data.viscous_diag,
+        primal.joint_stiffness,
+        primal.joint_damping,
+    )
+
+
+class _DesignJVPWorkspace:
+    """Own reusable Jet outputs and the input bindings for a fixed set of rows."""
+
+    def __init__(self, designs):
+        """Precompute the launch dimensions and allocate views once.
+
+        Args:
+            designs: Nonempty sequence of physical inputs, one per direction row.
+
+        Returns:
+            None. Retains input and output arrays for all kernel launches.
+        """
+        self.designs = designs
+        self.device = designs[0].device
+        self.rows, outputs = zip(
+            *(_allocate_design_jvp(d, self.device) for d in designs), strict=True
         )
-    descriptors = recorded_descriptors(rows, _DesignJVPData, device=device)
-    segments = max(d.segments for d, _ in requests)
-    points = max(d.points for d, _ in requests)
-    width = max(d.internal for d, _ in requests)
-    masses = tuple(max(x) for x in zip(*(f.masses.shape for f in rows), strict=True))
-    for kernel, shape in (
-        (_sections_jvp, (segments, points, 18)),
-        (_geometry_jvp, (segments,)),
-        (_inertias_jvp, masses),
-        (_passive_jvp, (width, width)),
-    ):
-        wp.launch(kernel, (len(rows), *shape), [descriptors], device=device)
-    return outputs
+        self.outputs = list(outputs)
+        self.descriptors = None
+        self.primal_fields = None
+        segments = max(d.segments for d in designs)
+        points = max(d.points for d in designs)
+        width = max(d.internal for d in designs)
+        masses = tuple(
+            map(max, zip(*(row.masses.shape for row in self.rows), strict=True))
+        )
+        self._general_section = any(d._effective_ellipse for d in designs)
+        self._samples = (len(designs), segments, points)
+        self.launches = (
+            (_inertias_jvp, masses),
+            (_passive_jvp, (width, width)),
+        )
+
+    def evaluate(self, directions):
+        """Refresh changed references and evaluate the current values and tangents.
+
+        Args:
+            directions: One dictionary of physical directions per row.
+
+        Returns:
+            Persistent Jet bundles in row order. Omitted seeds are zero.
+        """
+        for design, seeds in zip(self.designs, directions, strict=True):
+            names = (
+                design.parameter_names
+                if design.has_full_inertia
+                else design.parameter_names[:6]
+            )
+            if not isinstance(seeds, dict) or set(seeds).difference(names):
+                raise ValueError("Unknown or inactive physical parameter direction")
+            for key, value in seeds.items():
+                _check_array(value, design._shapes[key], self.device)
+        changed = False
+        for design, row, seeds in zip(self.designs, self.rows, directions, strict=True):
+            for name, zero in design._zero_seeds.items():
+                primal = getattr(design, name)
+                seed = seeds.get(name, zero)
+                if getattr(row.primal, name) is not primal:
+                    setattr(row.primal, name, primal)
+                    changed = True
+                if getattr(row.seed, name) is not seed:
+                    setattr(row.seed, name, seed)
+                    changed = True
+        if changed or self.descriptors is None:
+            self.descriptors = recorded_descriptors(
+                self.rows, _DesignJVPData, device=self.device
+            )
+        rows = self.descriptors
+        if self._general_section or any(
+            "cross_section_coefficients" in seeds for seeds in directions
+        ):
+            wp.launch(_sections_jvp, (*self._samples, 18), [rows], device=self.device)
+        else:
+            wp.launch(_material_sections_jvp, self._samples, [rows], device=self.device)
+        vary_length = any("length" in seeds for seeds in directions)
+        wp.launch(
+            _geometry_jvp, self._samples[:2], [rows, vary_length], device=self.device
+        )
+        for kernel, shape in self.launches:
+            wp.launch(
+                kernel, (len(self.rows), *shape), [self.descriptors], device=self.device
+            )
+        return self.outputs
+
+    def publish(self, forward):
+        """Extract the primal fields into persistent simulation buffers.
+
+        Args:
+            forward: Ordinary output descriptors in unique design order.
+
+        Returns:
+            None. Writes the same buffers as batch refresh in a single launch.
+        """
+        if self.primal_fields is None:
+            fields = []
+            names = {
+                "length": "segment_lengths",
+                "physical": "physical_points",
+                "damping_diag": "viscous_diag",
+                "damping_matrix": "damping",
+            }
+            for design, row, target in zip(
+                self.designs, self.rows, forward, strict=True
+            ):
+                # Unscaled bases already alias the constants on the forward side.
+                for name in ("length", *design.workspace_shapes):
+                    field = _PrimalField()
+                    field.source = getattr(row, names.get(name, name)).flatten()
+                    field.target = getattr(target, name).flatten()
+                    fields.append(field)
+            self.primal_fields = recorded_descriptors(
+                fields, _PrimalField, device=self.device
+            )
+        wp.launch(
+            _publish_primal_fields,
+            (self.primal_fields.size, 128),
+            [self.primal_fields],
+            device=self.device,
+        )
 
 
 _PREPARED_FIELDS = (
@@ -854,16 +988,15 @@ class RodDesignParametersBatch:
         self._gradient_group = None
         self._gradient_owners = ()
 
-    def prepare_jvp(
+    def jvp(
         self,
-        directions: Sequence[
-            dict[str, wp.array] | Sequence[dict[str, wp.array]] | None
-        ],
+        dparameters: dict[RodDesignParameters, dict[str, wp.array]]
+        | Sequence[dict[str, wp.array] | Sequence[dict[str, wp.array]] | None],
     ) -> list[PreparedRodParameters | list[PreparedRodParameters] | None]:
         """Prepare independent physical directions in world order.
 
         Args:
-            directions: One dictionary or sequence of dictionaries per world.
+            dparameters: A mapping by design or one dictionary or sequence of dictionaries per world.
                 Use None for authored rods without a design.
 
         Returns:
@@ -871,9 +1004,11 @@ class RodDesignParametersBatch:
             can receive different directions in each world.
         """
         _require_forward_mode()
+        if isinstance(dparameters, dict):
+            return self.prepare_jvp()(dparameters)
         self.validate()
         requests, layout = [], []
-        for design, seeds in zip(self.parameters, directions, strict=True):
+        for design, seeds in zip(self.parameters, dparameters, strict=True):
             if design is None:
                 if seeds is not None:
                     raise ValueError("A physical direction requires a design")
@@ -888,6 +1023,40 @@ class RodDesignParametersBatch:
                 raise ValueError("Supply at least one direction per design")
         bundles = _prepare_design_jvps(requests)
         return [None if index is None else bundles[index] for index in layout]
+
+    def prepare_jvp(self, *, directions=1):
+        """Allocate a workspace shared by repeated instances of each design.
+
+        Args:
+            directions: Number of independent directions per design.
+
+        Returns:
+            Callable accepting a mapping keyed by design, or one per direction.
+        """
+        return DesignJVP(self, directions)
+
+    def prepare_evaluation(self):
+        """Prepare persistent forward buffers for repeated evaluation.
+
+        Returns:
+            A callable owning independent physical output arrays.
+        """
+        return DesignEvaluation(self.parameters)
+
+    def evaluate(self):
+        """Validate inputs outside the tape and return fresh physical operands.
+
+        Returns:
+            One result per world, preserving authored and shared rows.
+        """
+        runtime = wp._src.context.runtime
+        tape = runtime.tape
+        runtime.tape = None
+        try:
+            self.validate()
+        finally:
+            runtime.tape = tape
+        return self.record()
 
     def _compile_general(self):
         """Compile independent physical inputs when packed leaf views are unavailable.
@@ -957,12 +1126,12 @@ class RodDesignParametersBatch:
                 self._validation = RodParameterValidation(self.unique)
             self._validation.validate()
 
-    def refresh(self):
+    def _refresh(self):
         """Validate and prepare persistent forward operands in shared launches.
 
         Call outside a Tape/capture after changing physical values. Repeated calls
         overwrite the same output buffers, including lengths when a leaf array is
-        replaced. Recorded derivatives must use prepare() and its independent storage.
+        replaced. Recorded derivatives must use evaluate() and its independent storage.
 
         Returns:
             result (list[PreparedRodParameters | None]): Persistent bundles in input order.
@@ -1022,7 +1191,7 @@ class RodDesignParametersBatch:
             device=self.device,
         )
 
-    def prepare_and_refresh(self):
+    def _record_and_publish(self):
         """Record physical preparation once and publish its values to forward buffers.
 
         Call inside a Tape when the same query needs both differentiable operands and
@@ -1084,7 +1253,7 @@ class RodDesignParametersBatch:
         }
         return [None if p is None else shared[id(p)] for p in self.parameters]
 
-    def prepare(self):
+    def record(self):
         """Prepare heterogeneous physical operands in shared launches.
 
         Each call allocates fresh design-dependent buffers and reuses constant
@@ -1142,3 +1311,110 @@ class RodDesignParametersBatch:
             for i, p in enumerate(self.unique)
         }
         return [None if p is None else shared[id(p)] for p in self.parameters]
+
+
+class DesignEvaluation:
+    """Persistent physical values for one consumer of a design or batch."""
+
+    def __init__(self, parameters, *, single=False):
+        self.batch = RodDesignParametersBatch(parameters)
+        self.single = single
+
+    def __call__(self):
+        """Refresh the reusable output arrays outside a tape.
+
+        Returns:
+            A single bundle or one bundle per world in batch order.
+        """
+        values = self.batch._refresh()
+        return values[0] if self.single else values
+
+    def record(self):
+        """Record once and publish the same values for an ordinary solver.
+
+        Returns:
+            Fresh tape operands and the corresponding reusable forward operands.
+        """
+        recorded, forward = self.batch._record_and_publish()
+        if self.single:
+            return recorded[0], forward[0]
+        return recorded, forward
+
+
+class DesignJVP:
+    """One reusable Jet workspace per independent consumer of physical inputs."""
+
+    def __init__(self, batch, directions, *, single=False):
+        if type(directions) is not int or directions < 1:
+            raise ValueError("Expected a positive direction count")
+        self.batch, self.directions, self.single = batch, directions, single
+        designs = [p for p in batch.unique for _ in range(directions)]
+        self.work = _DesignJVPWorkspace(designs) if designs else None
+        self.by_design = {}
+        for i, p in enumerate(batch.unique):
+            values = self.work.outputs[i * directions : (i + 1) * directions]
+            self.by_design[p] = values[0] if directions == 1 else values
+        self.outputs = [self.by_design.get(p) for p in batch.parameters]
+        self._destination = None
+
+    def __call__(self, dparameters=None, *, forward=None, **seeds):
+        """Refresh Jets, optionally publishing the same physical values for a solver.
+
+        Args:
+            dparameters: Mapping keyed by design, or a sequence in direction order.
+                One mapping broadcasts across directions. A shared design accepts named fields.
+            forward: Optional DesignEvaluation for the same batch and a single direction.
+            **seeds: Named parameter directions for one design.
+
+        Returns:
+            Reusable physical Jets. With forward supplied, returns Jets and values.
+        """
+        _require_forward_mode()
+        batch = self.batch
+        if forward is not None and (
+            self.directions != 1 or forward.batch.parameters != batch.parameters
+        ):
+            raise ValueError(
+                "Forward destination requires the same batch and one direction"
+            )
+        if seeds:
+            if dparameters is not None or len(batch.unique) != 1:
+                raise ValueError("Named seeds require a single design")
+            dparameters = seeds
+        rows = (
+            dparameters
+            if isinstance(dparameters, (list, tuple))
+            else [dparameters] * self.directions
+        )
+        if len(rows) != self.directions:
+            raise ValueError("Supply one mapping per direction")
+        mappings = []
+        for row in rows:
+            if row is None:
+                row = {}
+            if not isinstance(row, dict):
+                raise ValueError("Expected a physical direction mapping")
+            if row and len(batch.unique) == 1 and all(isinstance(k, str) for k in row):
+                row = {batch.unique[0]: row}
+            if not row.keys() <= self.by_design.keys():
+                raise ValueError(
+                    "Design directions must refer to this batch's parameter objects"
+                )
+            mappings.append(row)
+        jets = self.outputs[0] if self.single else self.outputs
+        if self.work is None:
+            return jets if forward is None else (jets, list(jets))
+        if batch.device.is_capturing:
+            raise RuntimeError("Evaluate design directions outside CUDA capture")
+        batch.validate()
+        self.work.evaluate([row.get(p, {}) for p in batch.unique for row in mappings])
+        if forward is None:
+            return jets
+        destination = forward.batch
+        destination._ensure_forward()
+        if self._destination is not destination:
+            self.work.primal_fields = None
+            self._destination = destination
+        self.work.publish(destination._forward_designs)
+        values = destination._forward_bundles
+        return jets, values[0] if forward.single else values

@@ -1065,14 +1065,14 @@ def _apply_inertia_action(
 
 @wp.kernel
 def _acceleration_wrench(
-    model: RodJetData,
+    models: Any,
     history: wp.array3d[SpatialVectorJet],
     action: InertiaAction,
 ):
     """Combine bias, gravity and solved acceleration before projection.
 
     Args:
-        model: Spatial rod data and weighted sectional inertias.
+        models: Shared or per-direction spatial rod data and weighted sectional inertias.
         history: Body columns by direction and mass point.
         action: Solved acceleration held fixed during differentiation.
 
@@ -1080,6 +1080,7 @@ def _acceleration_wrench(
         None. Stores the total local wrench in the bias column.
     """
     row, point = wp.tid()
+    model = model_at(models, row)
     n = action.vector.shape[1]
     value = _inertia_column(history, action, row, point, True)
     bias = history[row, point, n + 2]
@@ -1144,7 +1145,7 @@ def project_entry(
 
 @wp.kernel
 def _primal_terms(
-    model: RodJetData,
+    models: Any,
     history: wp.array3d[SpatialVectorJet],
     inertia: wp.array3d[wp.float64],
     bias: wp.array2d[wp.float64],
@@ -1153,7 +1154,7 @@ def _primal_terms(
     """Project one primal mass matrix and force pair per state.
 
     Args:
-        model: Spatial rod data.
+        models: Shared or per-direction spatial rod data.
         history: Propagated columns shared with the directional projection.
         inertia: Mass matrices by state.
         bias: Convective forces by state.
@@ -1167,6 +1168,7 @@ def _primal_terms(
     if i < j and j < n:
         return
     row = state * (history.shape[0] // inertia.shape[0])
+    model = model_at(models, row)
     value = project_entry(model, history, row, i, j)
     if j < n:
         inertia[state, i, j] = value.value
@@ -1183,9 +1185,9 @@ def project(
     inertia: wp.array3d[wp.float64],
     bias: wp.array2d[wp.float64],
     gravity: wp.array2d[wp.float64],
-    d_inertia: wp.array3d[wp.float64],
-    d_bias: wp.array2d[wp.float64],
-    d_gravity: wp.array2d[wp.float64],
+    dinertia: wp.array3d[wp.float64],
+    dbias: wp.array2d[wp.float64],
+    dgravity: wp.array2d[wp.float64],
 ):
     """Project inertia, convective wrench and signed gravity onto each column.
 
@@ -1195,9 +1197,9 @@ def project(
         inertia: Destination mass matrices.
         bias: Destination velocity bias vectors.
         gravity: Destination gravity vectors.
-        d_inertia: Directional mass matrices.
-        d_bias: Directional velocity bias vectors.
-        d_gravity: Directional gravity vectors.
+        dinertia: Directional mass matrices.
+        dbias: Directional velocity bias vectors.
+        dgravity: Directional gravity vectors.
 
     Returns:
         None. Writes each value and its directional derivative.
@@ -1211,7 +1213,7 @@ def project(
         j += velocity_count
     total = project_entry(model, history, environment, i, j, j >= velocity_count)
     write_projection(
-        environment, i, j, total, inertia, bias, gravity, d_inertia, d_bias, d_gravity
+        environment, i, j, total, inertia, bias, gravity, dinertia, dbias, dgravity
     )
 
 
@@ -1345,6 +1347,8 @@ for _stage in (
     cell_transforms,
     propagate,
     _apply_inertia_action,
+    _acceleration_wrench,
+    _primal_terms,
     _prepare_forces,
     project,
 ):

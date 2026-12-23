@@ -4,6 +4,7 @@ import warp as wp
 
 from ...common.buffers import _check_array, _require_forward_mode
 from ...common.linear_solve import cholesky_solve_at
+from ...design.directions import PhysicalDirections
 from .common import InertiaAction, LaunchInput
 
 wp.set_module_options({"enable_backward": False})
@@ -45,26 +46,26 @@ def _solve_cholesky_row(
 def _add_inertia_variation(
     state: int,
     i: int,
-    d_inertia: wp.array3d[wp.float64],
-    acceleration: wp.array2d[wp.float64],
-    d_gravity: wp.array2d[wp.float64],
+    dinertia: wp.array3d[wp.float64],
+    a: wp.array2d[wp.float64],
+    dgravity: wp.array2d[wp.float64],
 ):
     """Complete the gravity column for the first planar direction.
 
     Args:
         state: State owning the first direction.
         i: Generalized force component.
-        d_inertia: One mass matrix variation per state.
-        acceleration: Solved accelerations.
-        d_gravity: View of the first gravity direction for each state.
+        dinertia: One mass matrix variation per state.
+        a: Solved accelerations.
+        dgravity: View of the first gravity direction for each state.
 
     Returns:
         None. Adds (dM) a to the gravity variation in place.
     """
-    value = d_gravity[state, i]
-    for j in range(acceleration.shape[1]):
-        value += d_inertia[state, i, j] * acceleration[state, j]
-    d_gravity[state, i] = value
+    value = dgravity[state, i]
+    for j in range(a.shape[1]):
+        value += dinertia[state, i, j] * a[state, j]
+    dgravity[state, i] = value
 
 
 @wp.kernel
@@ -174,18 +175,18 @@ def _cooperative_acceleration(
 
 @wp.kernel
 def _solve_acceleration_tangent(
-    d_applied_force: wp.array2d[wp.float64],
-    d_bias: wp.array2d[wp.float64],
-    d_gravity_inertia: wp.array2d[wp.float64],
+    dapplied_force: wp.array2d[wp.float64],
+    dbias: wp.array2d[wp.float64],
+    dgravity_inertia: wp.array2d[wp.float64],
     factor: wp.array3d[wp.float64],
     result: wp.array2d[wp.float64],
 ):
-    """Solve M da = d_applied_force - d_bias - d_gravity - dM a for one seed.
+    """Solve M da = dapplied_force - dbias - dgravity - dM a for one seed.
 
     Args:
-        d_applied_force: Directions of the net applied force.
-        d_bias: Bias variations or the complete spatial force variations.
-        d_gravity_inertia: Variation of gravity plus M a, or None if included in d_bias.
+        dapplied_force: Directions of the net applied force.
+        dbias: Bias variations or the complete spatial force variations.
+        dgravity_inertia: Variation of gravity plus M a, or None if included in dbias.
         factor: Cholesky factors from the primal solve.
         result: Acceleration directions grouped by state.
 
@@ -195,9 +196,9 @@ def _solve_acceleration_tangent(
     row = wp.tid()
     state = row // (result.shape[0] // factor.shape[0])
     for i in range(result.shape[1]):
-        value = d_applied_force[row, i] - d_bias[row, i]
-        if d_gravity_inertia:
-            value -= d_gravity_inertia[row, i]
+        value = dapplied_force[row, i] - dbias[row, i]
+        if dgravity_inertia:
+            value -= dgravity_inertia[row, i]
         result[row, i] = value
     _solve_cholesky_row(factor, state, result, row)
 
@@ -216,6 +217,7 @@ class AccelerationJVP:
             None. Binds the workspaces for repeated solves.
         """
         device = dynamics.owner.device
+        self.directions = PhysicalDirections(dynamics.owner, rows // dynamics._q[0])
         self._terms = dynamics.allocate_outputs()
         states, n = dynamics._v
         self._factor = wp.empty((states, n, n), dtype=wp.float64, device=device)
@@ -274,9 +276,20 @@ class AccelerationJVP:
         )
 
         self._force = LaunchInput(self._primal, 0)
-        self._d_force = LaunchInput(self._push, 0)
+        self._dforce = LaunchInput(self._push, 0)
 
-    def __call__(self, q, v, dq, dv, *, applied_force, d_applied_force):
+    def __call__(
+        self,
+        q,
+        v,
+        *,
+        dq=None,
+        dv=None,
+        applied_force,
+        dapplied_force=None,
+        parameters=None,
+        dparameters=None,
+    ):
         """Evaluate acceleration and its directions outside a Warp tape.
 
         Args:
@@ -285,8 +298,10 @@ class AccelerationJVP:
             dq: Configuration directions, (E * D, Nq).
             dv: Velocity directions, (E * D, Nv).
             applied_force: Actuation plus external force minus passive force, (E, Nv).
-            d_applied_force: Total directions of the applied force, including
-                state dependence, (E * D, Nv). Use zeros for a constant force.
+            dapplied_force: Total directions of the applied force, including
+                state dependence, (E * D, Nv). Omit for a constant force.
+            parameters: Previously prepared physical Jets.
+            dparameters: Optional seeds for bound designs.
 
         Returns:
             Reusable FP64 acceleration (E, Nv) and tangent (E * D, Nv) arrays.
@@ -295,9 +310,17 @@ class AccelerationJVP:
         _require_forward_mode()
         device = self._value.device
         _check_array(applied_force, self._value.shape, device)
-        _check_array(d_applied_force, self._tangent.shape, device)
+        params = self.directions.resolve(parameters, dparameters)
+        dapplied_force = self.directions.state(applied_force, dapplied_force)
+        _check_array(dapplied_force, self._tangent.shape, device)
         self._force.bind(applied_force)
-        self._residual(q, v, dq, dv)
-        self._d_force.bind(d_applied_force)
+        self._residual(
+            q,
+            v,
+            self.directions.state(q, dq),
+            self.directions.state(v, dv),
+            parameters=params,
+        )
+        self._dforce.bind(dapplied_force)
         self._push.launch()
         return self._value, self._tangent

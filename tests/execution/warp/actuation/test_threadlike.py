@@ -1289,7 +1289,7 @@ def test_gvs_field_actuation_physical_gradient(make_gvs_model, native_gvs_device
     )
     u = wp.array([[0.7, 1.2]], dtype=wp.float64)
     with wp.Tape() as tape:
-        result = runner.evaluate(q, u, parameters=design.prepare())
+        result = runner.evaluate(q, u, parameters=design.record())
     tape.backward(grads={result: wp.ones_like(result)})
     gradient = design.length.grad.numpy().copy()
     initial = design.length.numpy().copy()
@@ -1305,7 +1305,7 @@ def test_gvs_field_actuation_physical_gradient(make_gvs_model, native_gvs_device
             Sum of the generalized actuator forces at the perturbed lengths.
         """
         design.length.assign(initial + delta * direction)
-        return runner.evaluate(q, u, parameters=design.prepare()).numpy().sum()
+        return runner.evaluate(q, u, parameters=design.record()).numpy().sum()
 
     h = 1.0e-6
     assert_allclose(

@@ -299,7 +299,7 @@ def _threadlike_jvp(
     physical_points: wp.array2d[J.scalar],
     integration_weights: wp.array2d[J.scalar],
     force: wp.array2d[wp.float64],
-    d_force: wp.array2d[wp.float64],
+    dforce: wp.array2d[wp.float64],
 ):
     """Project each routed wrench on a strain column and sum its quadrature.
 
@@ -312,7 +312,7 @@ def _threadlike_jvp(
         physical_points: Arc lengths of quadrature points in meters.
         integration_weights: Physical integration weights.
         force: Destination internal generalized forces.
-        d_force: Destination force directions.
+        dforce: Destination force directions.
 
     Returns:
         None. Writes the value and variation for one internal coordinate.
@@ -330,4 +330,4 @@ def _threadlike_jvp(
         coordinate,
     )
     force[0, coordinate] = total.value
-    d_force[0, coordinate] = total.grad[0]
+    dforce[0, coordinate] = total.grad[0]

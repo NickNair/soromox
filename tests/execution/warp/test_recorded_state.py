@@ -62,8 +62,8 @@ def test_recorded_state(
         q[1, 0] += 7.0
     points = np.array([0.0, 0.073, 0.12, 0.19, float(model.length)])
     rod = WarpEvaluator(model, device=device, batch_size=2)
-    dyn = rod.prepare_dynamics_terms()
-    kin = rod.prepare_kinematics(material_points=points)
+    dyn = rod.dynamics()
+    kin = rod.kinematics(material_points=points)
     assert rod.supports_recording and dyn.supports_recording and kin.supports_recording
     inputs = [
         wp.array(x, dtype=wp.float64, device=device, requires_grad=True) for x in (q, v)

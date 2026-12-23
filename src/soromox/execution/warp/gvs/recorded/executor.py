@@ -128,7 +128,7 @@ class DifferentiableGVSThreadlike:
             dq (wp.array): Configuration direction matching q.
             du (wp.array): Command direction matching u.
             parameters (PreparedRodParameters | None): Physical operands from
-                prepare() or prepare_jvp(). Defaults to the authored model.
+                evaluate() or jvp(). Defaults to the authored model.
 
         Returns:
             result (tuple[wp.array, wp.array]): Fresh force and derivative rows
@@ -148,7 +148,7 @@ class DifferentiableGVSThreadlike:
         if self.offset:
             internal_q = internal_q[:, self.offset :]
         force = wp.empty(shape, dtype=wp.float64, device=self.device)
-        d_force = wp.empty_like(force)
+        dforce = wp.empty_like(force)
         wp.launch(
             _threadlike_jvp,
             dim=shape[1],
@@ -173,10 +173,10 @@ class DifferentiableGVSThreadlike:
                     )
                 ),
             ],
-            outputs=[force, d_force],
+            outputs=[force, dforce],
             device=self.device,
         )
-        return force, d_force
+        return force, dforce
 
     def _routing_frame(self):
         """Bind the geometry shared by recorded and directional evaluations.

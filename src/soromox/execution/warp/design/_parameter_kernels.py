@@ -2,9 +2,9 @@
 
 import warp as wp
 
+from soromox.execution.warp.common.jets import J
 from soromox.execution.warp.common.recorded import make_recorded_kernel
 from soromox.execution.warp.cross_sections import rod_section_values
-from soromox.execution.warp.rod.jets import J
 
 
 @wp.func
@@ -614,11 +614,66 @@ def _sections_jvp(designs: wp.array[_DesignJVPData]):
 
 
 @wp.kernel(enable_backward=False, module="unique")
-def _geometry_jvp(designs: wp.array[_DesignJVPData]):
+def _material_sections_jvp(designs: wp.array[_DesignJVPData]):
+    """Evaluate a fixed profile once per quadrature point for all 18 entries.
+
+    Args:
+        designs: Batched physical inputs without profile directions or effective
+            elliptical shear. Inertia density is applied later by _inertias_jvp.
+
+    Returns:
+        None. Writes geometry, elasticity and viscosity Jets.
+    """
+    index, segment, point = wp.tid()
+    data = designs[index]
+    primal = data.primal
+    if segment >= primal.length.shape[0] or point >= primal.normalized_points.shape[1]:
+        return
+    x = _section_inputs(primal, segment, primal.normalized_points[segment, point])
+    geometry = primal.geometry[segment]
+    shear = primal.shear_law[segment]
+    hollow = primal.hollow[segment]
+    mass, young, shear_area, viscous = _section_diagonals(
+        x, geometry, shear, primal.torsion_law[segment], hollow
+    )
+    de = data.seed.young_modulus[segment]
+    dg = data.seed.shear_modulus[segment]
+    dv = data.seed.material_damping[segment]
+    # Cowper's circular shear area depends on E and G through 1 + nu.
+    # For fixed radius ratio it is proportional to w / (a + b*w).
+    area_direction = wp.float64(0.0)
+    if shear != 0 and geometry == 0:
+        ratio = wp.float64(0.0)
+        if hollow != 0:
+            ratio = (x[0] - x[2]) / x[0]
+        r2 = ratio * ratio
+        one = wp.float64(1.0)
+        t = (one + r2) * (one + r2)
+        a = t + wp.float64(8.0) * r2
+        b = wp.float64(6.0) * t + wp.float64(12.0) * r2
+        w = x[4] / (wp.float64(2.0) * x[5])
+        dw = (de - w * wp.float64(2.0) * dg) / (wp.float64(2.0) * x[5])
+        den = a + b * w
+        area_direction = mass[3] * wp.float64(6.0) * t * a * dw / (den * den)
+    for k in range(6):
+        ds = area_direction if k >= 4 else wp.float64(0.0)
+        data.mass_diag[segment, point, k] = J.constant(mass[k])
+        data.elastic_diag[segment, point, k] = J.directional(
+            x[4] * young[k] + x[5] * shear_area[k],
+            de * young[k] + dg * shear_area[k] + x[5] * ds,
+        )
+        data.viscous_diag[segment, point, k] = J.directional(
+            x[6] * viscous[k], dv * viscous[k] + x[6] * ds
+        )
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _geometry_jvp(designs: wp.array[_DesignJVPData], vary_length: bool):
     """Convert normalized samples and angular bases to physical coordinates.
 
     Args:
         designs: Physical inputs and Jet destinations by world and direction.
+        vary_length: Whether any row varies the segment lengths.
 
     Returns:
         None. Writes scaled basis and quadrature Jets for one segment.
@@ -635,11 +690,16 @@ def _geometry_jvp(designs: wp.array[_DesignJVPData]):
     basis = data.basis
     physical_points = data.physical_points
     integration_weights = data.integration_weights
-    length = J.directional(primal.length[segment], seed.length[segment])
+    length = J.constant(primal.length[segment])
+    if vary_length:
+        length = J.directional(primal.length[segment], seed.length[segment])
     segment_lengths[segment] = length
     start = J.constant(wp.float64(0.0))
     for i in range(segment):
-        start += J.directional(primal.length[i], seed.length[i])
+        if vary_length:
+            start += J.directional(primal.length[i], seed.length[i])
+        else:
+            start += J.constant(primal.length[i])
     for point in range(physical_points.shape[1]):
         physical_points[segment, point] = (
             start + length * primal.normalized_points[segment, point]
@@ -651,7 +711,11 @@ def _geometry_jvp(designs: wp.array[_DesignJVPData]):
             for local in range(basis.shape[3]):
                 b = J.constant(primal.raw_basis[segment, point, row, local])
                 if primal.scale_rotations and row < 3:
-                    b = b / length
+                    b = (
+                        b / length
+                        if vary_length
+                        else J.constant(b.value / length.value)
+                    )
                 basis[segment, point, row, local] = b
     for cell in range(primal.cells):
         item = segment * primal.cells + cell
@@ -665,8 +729,12 @@ def _geometry_jvp(designs: wp.array[_DesignJVPData]):
                 and primal.rows[segment, local] >= 0
                 and primal.rows[segment, local] < 3
             ):
-                a = a / length
-                b2 = b2 / length
+                if vary_length:
+                    a = a / length
+                    b2 = b2 / length
+                else:
+                    a = J.constant(a.value / length.value)
+                    b2 = J.constant(b2.value / length.value)
             z1[item, local] = a
             z2[item, local] = b2
 
@@ -755,3 +823,27 @@ def _passive_jvp(designs: wp.array[_DesignJVPData]):
                     c += product * viscous_diag[segment, point, row]
     stiffness[i, j] = k
     damping[i, j] = c
+
+
+@wp.struct
+class _PrimalField:
+    """Pair a flattened Jet output with its persistent FP64 destination."""
+
+    source: wp.array[J.scalar]
+    target: wp.array[wp.float64]
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _publish_primal_fields(fields: wp.array[_PrimalField]):
+    """Copy the primal part of each Jet field for ordinary simulation.
+
+    Args:
+        fields: Source and destination arrays of equal length per field.
+
+    Returns:
+        None. Each lane writes a disjoint subset of one field.
+    """
+    row, lane = wp.tid()
+    field = fields[row]
+    for i in range(lane, field.target.shape[0], 128):
+        field.target[i] = field.source[i].value

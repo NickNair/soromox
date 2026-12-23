@@ -575,7 +575,7 @@ def test_hollow_ellipse_native_gvs_preparation_and_geometry_gradients(
         cross_section_coefficients=jnp.asarray(coefficients)
     ).with_isotropic_material(MATERIAL)
     with wp.Tape() as tape:
-        prepared = design.prepare()
+        prepared = design.record()
     np.testing.assert_allclose(
         prepared.stiffness.numpy(), updated.K, rtol=1e-10, atol=1e-12
     )

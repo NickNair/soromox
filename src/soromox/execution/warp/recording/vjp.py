@@ -28,7 +28,7 @@ class DynamicsVJP:
     evaluations share the input buffers, so calls must run in sequence.
     """
 
-    def __init__(self, record, q_shape, v_shape, rows, device):
+    def __init__(self, record, q_shape, v_shape, rows, device, *, refresh=None):
         """Bind the state storage shared by both recording modes.
 
         Args:
@@ -37,10 +37,13 @@ class DynamicsVJP:
             v_shape: Velocity shape before broadcasting.
             rows: Total number of state and direction pairs.
             device: Warp device for the inputs and recordings.
+            refresh: Optional reusable physical operands for state derivatives.
 
         Returns:
             None. The first call for each output selection records its graph.
         """
+        self._refresh = refresh
+        self._parameters = None
         self._record = record
         self._q_shape = q_shape
         self._v_shape = v_shape
@@ -71,7 +74,11 @@ class DynamicsVJP:
                 The inertia buffer is None for force derivatives alone.
         """
         with wp.Tape() as tape:
-            terms = self._record(*self._inputs, include_inertia=include_inertia)
+            terms = self._record(
+                *self._inputs,
+                include_inertia=include_inertia,
+                parameters=self._parameters,
+            )
         outputs = (terms.inertia, terms.bias, terms.gravity)
         grads = {
             output: wp.zeros_like(output, requires_grad=False)
@@ -119,6 +126,9 @@ class DynamicsVJP:
             wp.copy(self._inputs[0], q)
             wp.copy(self._inputs[1], v)
 
+        if self._refresh is not None:
+            count = rows // self._q_shape[0]
+            self._parameters = [p for p in self._refresh() for _ in range(count)]
         if include_inertia not in self._graphs:
             self._graphs[include_inertia] = self._record_graph(include_inertia)
         graph, buffers = self._graphs[include_inertia]

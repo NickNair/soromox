@@ -55,9 +55,9 @@ def test_physical_directions(request, family, native_warp_device):
     designs[1].density.assign(np.array([780.0, 910.0]))
     batch = RodDesignParametersBatch(designs)
     owner = WarpEvaluator(model, batch_size=2, device=device)
-    dyn = owner.prepare_dynamics_terms()
-    kin = owner.prepare_kinematics(material_points=[0.04, 0.17])
-    mat = owner.prepare_material_response()
+    dyn = owner.dynamics()
+    kin = owner.kinematics(material_points=[0.04, 0.17])
+    mat = owner.material_response()
 
     def array(x):
         """Copy host values to contiguous FP64 buffers.
@@ -87,10 +87,10 @@ def test_physical_directions(request, family, native_warp_device):
         ]
         for d in designs
     ]
-    params = batch.prepare_jvp(seeds)
-    values, dots = dyn.prepare_jvp(directions=2)(q, v, dq, dv, parameters=params)
-    samples, dsamples = kin.jvp(q, dq, parameters=params)
-    response, dresponse = mat.jvp(q, dq, parameters=params)
+    params = batch.jvp(dparameters=seeds)
+    values, dots = dyn.prepare_jvp(directions=2)(q, v, dq=dq, dv=dv, parameters=params)
+    samples, dsamples = kin.jvp(q, dq=dq, parameters=params)
+    response, dresponse = mat.jvp(q, dq=dq, parameters=params)
 
     def arrays(t, s, m):
         """Flatten all physical outputs.
@@ -118,10 +118,10 @@ def test_physical_directions(request, family, native_warp_device):
         Returns:
             Independent snapshots of the outputs.
         """
-        operands = batch.refresh()
+        operands = batch.evaluate()
         t, s = dyn.allocate_outputs(), kin.allocate_outputs()
-        dyn.launch(x, y, t, parameters=operands)
-        kin.launch(x, s, parameters=operands)
+        dyn.evaluate(x, y, t, parameters=operands)
+        kin.evaluate(x, s, parameters=operands)
         return [
             a.numpy().copy() for a in arrays(t, s, mat.evaluate(x, parameters=operands))
         ]
@@ -160,7 +160,7 @@ def test_physical_directions(request, family, native_warp_device):
         )
     q.requires_grad = v.requires_grad = True
     with wp.Tape() as tape:
-        prepared = batch.prepare()
+        prepared = batch.record()
         t = dyn.record(q, v, parameters=prepared, retain_kinematics=True)
         recorded = arrays(t, kin.record_from(t), mat.evaluate(q, parameters=prepared))
     gradients = {a: array(rng.normal(size=a.shape)) for a in recorded}
@@ -230,9 +230,9 @@ def test_mixed_designs(
     designs = [a, b, c, a]
     batch = RodDesignParametersBatch(designs)
     owner = WarpEvaluator.from_models(models, device=device)
-    dyn = owner.prepare_dynamics_terms()
-    kin = owner.prepare_kinematics(material_points=[[0.06]] * 4)
-    mat = owner.prepare_material_response()
+    dyn = owner.dynamics()
+    kin = owner.kinematics(material_points=[[0.06]] * 4)
+    mat = owner.material_response()
     q = [
         wp.full((1, m.num_coordinates), 0.04, dtype=wp.float64, device=device)
         for m in models
@@ -250,17 +250,19 @@ def test_mixed_designs(
     ]
     seeds = [[{"density": d.density}, {"length": d.length}] for d in designs]
     seeds[-1][0] = {"tip_inertia": a.tip_inertia}
-    directions = batch.prepare_jvp(seeds)
-    primal, tangent = dyn.prepare_jvp(directions=2)(q, v, dq, dv, parameters=directions)
-    points, dpoints = kin.jvp(q, dq, parameters=directions)
-    materials, _ = mat.jvp(x, dx, parameters=directions)
+    directions = batch.jvp(seeds)
+    primal, tangent = dyn.prepare_jvp(directions=2)(
+        q, v, dq=dq, dv=dv, parameters=directions
+    )
+    points, dpoints = kin.jvp(q, dq=dq, parameters=directions)
+    materials, _ = mat.jvp(x, dq=dx, parameters=directions)
     terms, samples = dyn.allocate_outputs(), kin.allocate_outputs()
-    params = batch.refresh()
-    dyn.launch(q, v, terms, parameters=params)
-    kin.launch(q, samples, parameters=params)
+    params = batch.evaluate()
+    dyn.evaluate(q, v, terms, parameters=params)
+    kin.evaluate(q, samples, parameters=params)
     response = mat.evaluate(x, parameters=params)
     with wp.Tape() as tape:
-        prepared = batch.prepare()
+        prepared = batch.record()
         recorded = dyn.record(q, v, parameters=prepared, retain_kinematics=True)
         nodes = kin.record_from(recorded)
     tape.backward(
@@ -306,15 +308,17 @@ def test_design_validation(make_planar_pcs_model):
     with pytest.raises(ValueError, match="positive"):
         RodDesignParameters(model, young_modulus=-1.0, shear_modulus=9e4)
     with pytest.raises(ValueError, match="FP64"):
-        d.prepare_jvp(length=wp.zeros(1, dtype=wp.float64, device="cpu"))
+        d.jvp(length=wp.zeros(1, dtype=wp.float64, device="cpu"))
     with pytest.raises(ValueError, match="nonempty"):
-        d.prepare_jvp(directions=[])
+        d.jvp(dparameters=[])
+    with pytest.raises(ValueError, match="either"):
+        d.jvp(dparameters={"density": d.density}, length=d.length)
     rows = wp.zeros((2, model.num_coordinates), dtype=wp.float64, device="cpu")
-    op = WarpEvaluator(model, batch_size=2, device="cpu").prepare_dynamics_terms()
+    op = WarpEvaluator(model, batch_size=2, device="cpu").dynamics()
     with pytest.raises(ValueError, match="per world"):
-        op.jvp(rows, rows, rows, rows, parameters=[d.prepare()])
+        op.jvp(rows, rows, dq=rows, dv=rows, parameters=[d.record()])
     with pytest.raises(ValueError, match="per world"):
-        op.launch(rows, rows, op.allocate_outputs(), parameters=[d.prepare()])
+        op.evaluate(rows, rows, op.allocate_outputs(), parameters=[d.record()])
 
 
 @pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
@@ -333,16 +337,16 @@ def test_shared_design_directions(request, family, native_warp_device):
     device = native_warp_device
     design = _design(model, device)
     owner = WarpEvaluator(model, batch_size=2, device=device)
-    dyn = owner.prepare_dynamics_terms()
+    dyn = owner.dynamics()
     q = wp.zeros((2, model.num_coordinates), dtype=wp.float64, device=device)
     dq = wp.zeros((4, model.num_coordinates), dtype=wp.float64, device=device)
     push = dyn.prepare_jvp(directions=2)
     for factor in (1.0, 2.0):
         design.density.fill_(1040.0 * factor)
-        seeds = design.prepare_jvp(directions=[{"density": design.density}, {}])
-        values, dots = push(q, q, dq, dq, parameters=[seeds, seeds[::-1]])
+        seeds = design.jvp(dparameters=[{"density": design.density}, {}])
+        values, dots = push(q, q, dq=dq, dv=dq, parameters=[seeds, seeds[::-1]])
         terms = dyn.allocate_outputs()
-        dyn.launch(q, q, terms, parameters=design.refresh())
+        dyn.evaluate(q, q, terms, parameters=design.evaluate())
         assert_allclose(
             values.inertia.numpy(),
             np.repeat(terms.inertia.numpy(), 2, axis=0),
@@ -351,11 +355,241 @@ def test_shared_design_directions(request, family, native_warp_device):
         assert_allclose(dots.inertia.numpy()[[0, 3]], terms.inertia.numpy(), atol=1e-10)
         assert_allclose(dots.inertia.numpy()[1:3], 0, atol=1e-10)
         # A single seed broadcasts to every row, including the second world.
-        _, dots = push(q, q, dq, dq, parameters=seeds[0])
+        _, dots = push(q, q, dq=dq, dv=dq, parameters=seeds[0])
         assert_allclose(
             dots.inertia.numpy(),
             np.repeat(terms.inertia.numpy(), 2, axis=0),
             atol=1e-10,
         )
-    _, dots = push(q, q, dq, dq)
+    _, dots = push(q, q, dq=dq, dv=dq)
     assert_allclose(dots.inertia.numpy(), 0, atol=1e-10)
+
+
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+def test_prepared_design_jvp(request, family, native_warp_device):
+    """Compare reuse with fresh preparation after edits, rebindings and zero seeds.
+
+    Args:
+        request: Fixture lookup for each rod family.
+        family: Rod model to exercise.
+        native_warp_device: Target CPU or CUDA device.
+
+    Returns:
+        None. Checks persistent addresses and all ordinary and Jet fields.
+    """
+    device = native_warp_device
+    model = request.getfixturevalue(f"make_{family}_model")("jax")
+    first, second = [_design(model, device) for _ in range(2)]
+    batch = RodDesignParametersBatch([first, None, second, first])
+    reference = RodDesignParametersBatch([first, second])
+    seed = wp.ones_like(first.density, requires_grad=False)
+    snapshots = {}
+    refresh = batch.prepare_jvp()
+    forward = batch.prepare_evaluation()
+    for step in range(4):
+        if step == 1:
+            seed.fill_(7.0)
+            first.density.fill_(843.0)
+        elif step == 2:
+            seed = wp.full_like(seed, 2.0)
+            first.length = wp.full_like(first.length, 0.17)
+        directions = (
+            {first: {"density": seed}, second: {"length": seed}} if step < 3 else {}
+        )
+        jets, ordinary = refresh(directions, forward=forward)
+        assert jets[0] is jets[3] and ordinary[0] is ordinary[3]
+        assert jets[1] is ordinary[1] is None
+        expected = reference.jvp([directions.get(p, {}) for p in (first, second)])
+        primal = reference.evaluate()
+        for i, j in enumerate([0, 2]):
+            for actual, target in ((jets[j], expected[i]), (ordinary[j], primal[i])):
+                for name in actual.__dataclass_fields__:
+                    x, y = getattr(actual, name), getattr(target, name)
+                    key = (j, name, actual is jets[j])
+                    assert snapshots.setdefault(key, x.ptr) == x.ptr
+                    assert_allclose(
+                        x.numpy().view(np.float64),
+                        y.numpy().view(np.float64),
+                        rtol=1.0e-11,
+                        atol=1.0e-11,
+                    )
+    jets = refresh({})
+    assert jets[0] is jets[3]
+    with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
+        refresh({})
+    with pytest.raises(ValueError):
+        refresh({first: {"invalid": seed}})
+    with pytest.raises(ValueError):
+        refresh({second: {"density": wp.zeros(1, dtype=wp.float64, device=device)}})
+    first.density.fill_(-1.0)
+    with pytest.raises(ValueError, match="density"):
+        refresh({})
+
+
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+def test_live_jet_bindings(request, family, native_warp_device):
+    """Check mutable seeds, changed geometry and replaced physical bundles.
+
+    Args:
+        request: Model fixture lookup.
+        family: Rod family under test.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Compares reusable material derivatives with general profile Jets.
+    """
+    device = native_warp_device
+    model = request.getfixturevalue(f"make_{family}_model")("jax")
+    designs = [_design(model, device) for _ in range(2)]
+    batch = RodDesignParametersBatch(designs)
+    dyn = WarpEvaluator(model, batch_size=2, device=device).dynamics()
+    push = dyn.prepare_jvp()
+    q = wp.full((2, model.num_internal_dofs), 0.11, dtype=wp.float64, device=device)
+    zero = wp.zeros_like(q)
+    rows = [
+        {
+            k: wp.ones_like(getattr(p, k), requires_grad=False)
+            for k in ("density", "young_modulus", "shear_modulus", "material_damping")
+        }
+        for p in designs
+    ]
+    refresh = batch.prepare_jvp()
+    for step in range(4):
+        if step == 1:
+            designs[0].length.fill_(0.16)
+            rows[1]["density"].fill_(13.0)
+        if step == 2:
+            rows[0] = {"length": wp.ones_like(designs[0].length, requires_grad=False)}
+        if step == 3:
+            rows[0] = {}
+        jets = refresh(dict(zip(designs, rows, strict=True)))
+        current = push(q, q, dq=zero, dv=zero, parameters=jets)
+        if step == 0:
+            bound = push.kernel.bound
+        assert push.kernel.bound is bound
+        # A zero profile direction forces the general section derivative.
+        ref = batch.jvp(
+            [
+                dict(
+                    row,
+                    cross_section_coefficients=wp.zeros_like(
+                        p.cross_section_coefficients, requires_grad=False
+                    ),
+                )
+                for row, p in zip(rows, designs, strict=True)
+            ]
+        )
+        fresh = dyn.prepare_jvp()(q, q, dq=zero, dv=zero, parameters=ref)
+        for x, y in zip(current, fresh, strict=True):
+            for key in ("inertia", "bias", "gravity"):
+                assert_allclose(
+                    getattr(x, key).numpy(),
+                    getattr(y, key).numpy(),
+                    rtol=1e-11,
+                    atol=1e-12,
+                )
+        for x, y in zip(jets, ref, strict=True):
+            for key in ("stiffness", "damping", "weighted_masses"):
+                assert_allclose(
+                    getattr(x, key).numpy().view(np.float64),
+                    getattr(y, key).numpy().view(np.float64),
+                    rtol=1e-11,
+                    atol=1e-12,
+                )
+    push(q, q, dq=zero, dv=zero, parameters=ref)
+    assert push.kernel.bound is not bound
+
+
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+def test_bound_operations(request, family, native_warp_device):
+    """Compare named directions, shared operands, recordings and reusable outputs.
+
+    Args:
+        request: Fixture provider.
+        family: Rod topology.
+        native_warp_device: CPU or CUDA.
+
+    Returns:
+        None. Checks refreshed physical inputs and adjoint identities.
+    """
+    model = request.getfixturevalue(f"make_{family}_model")("jax")
+    device = native_warp_device
+    p = _design(model, device)
+    rod = WarpEvaluator(model, device=device, design_parameters=p)
+    dyn, kin, mat = (
+        rod.dynamics(),
+        rod.kinematics(material_points=[0.04, 0.15]),
+        rod.material_response(),
+    )
+    q = wp.full(
+        (1, model.num_internal_dofs),
+        0.14,
+        dtype=wp.float64,
+        device=device,
+        requires_grad=True,
+    )
+    v = wp.full_like(q, 0.04)
+    w = wp.ones_like(v, requires_grad=False)
+    seed = {"density": p.density}
+    direct = dyn.jvp(q, v, dparameters=seed)
+    push = dyn.prepare_jvp()
+    first = push(q, v, dparameters=seed)
+    assert_allclose(first[1].inertia.numpy(), direct[1].inertia.numpy(), atol=1e-12)
+    assert_allclose(first[1].gravity.numpy(), first[0].gravity.numpy(), atol=1e-11)
+    zero = push(q, v)[1]
+    assert_allclose(zero.gravity.numpy(), 0, atol=1e-12)
+    assert_allclose(direct[1].gravity.numpy(), direct[0].gravity.numpy(), atol=1e-11)
+    with pytest.raises(ValueError, match="either"):
+        push(q, v, parameters=p.jvp(**seed), dparameters=seed)
+    gradient = dyn.prepare_vjp()
+    for density in [820.0, 1120.0]:
+        p.density.fill_(density)
+        base = dyn.evaluate(q, v)
+        with wp.Tape() as tape:
+            recorded = dyn.evaluate(q, v)
+        tape.backward(grads={recorded.gravity: w})
+        assert_allclose(recorded.gravity.numpy(), base.gravity.numpy(), atol=1e-10)
+        assert_allclose(
+            np.dot(p.density.numpy(), p.density.grad.numpy()),
+            base.gravity.numpy().sum(),
+            atol=1e-10,
+        )
+        gq = q.grad.numpy().copy()
+        tape.zero()
+        assert_allclose(gradient(q, v, gravity=w)[0].numpy(), gq, atol=1e-10)
+        assert_allclose(dyn.vjp(q, v, gravity=w)[0].numpy(), gq, atol=1e-10)
+    params = p.jvp(dparameters={"length": p.length})
+    prepared = p.prepare_jvp()(length=p.length)
+    assert_allclose(
+        prepared.segment_lengths.numpy()["grad"], params.segment_lengths.numpy()["grad"]
+    )
+    for operation in (mat, kin):
+        expected = operation.jvp(q, parameters=params)
+        evaluate = operation.prepare_jvp()
+        for _ in range(2):
+            got = evaluate(q, dparameters={"length": p.length})
+            for x, y in zip(got[1], expected[1], strict=True):
+                assert_allclose(x.numpy(), y.numpy(), atol=1.0e-10)
+        normal = operation.evaluate(q)
+        with wp.Tape() as tape:
+            recorded = operation.evaluate(q)
+        tape.backward(
+            grads={recorded[0]: wp.ones_like(recorded[0], requires_grad=False)}
+        )
+        assert_allclose(normal[0].numpy(), recorded[0].numpy(), atol=1e-10)
+        assert_allclose(
+            np.dot(p.length.numpy(), p.length.grad.numpy()),
+            expected[1][0].numpy().sum(),
+            rtol=1e-8,
+            atol=1e-9,
+        )
+        tape.zero()
+    rows = [{"density": p.density}, {"length": p.length}]
+    terms, dots = dyn.jvp(q, v, dparameters=rows)
+    assert terms.gravity.shape[0] == 2
+    solve = dyn.prepare_acceleration_jvp(directions=2)
+    a, da = solve(q, v, applied_force=w, dparameters=rows)
+    inverse = dyn.prepare_inverse_dynamics_jvp(directions=2)
+    f, df = inverse(q, v, a, da=da, dparameters=rows)
+    assert_allclose(f.numpy(), w.numpy(), atol=1e-7)
+    assert_allclose(df.numpy(), 0, atol=1e-7)

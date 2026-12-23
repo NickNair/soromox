@@ -13,10 +13,11 @@ from ..gvs.material import GVSMaterialData, constant_material_force, material_po
 from ..rod.jets import J, component, seeded, strain_pair
 from ..rod.jets.common import direction_rows, model_at, seed_states
 from ..rod.strain import RodStrainData, sample_strain_data
+from .directions import ConfigurationJVP, direction_count
 from .parameters import PreparedRodParameters
 
 if TYPE_CHECKING:
-    from ..evaluator import WarpEvaluator, _DesignDirections, _DesignParameters, _Rows
+    from ..evaluator import WarpEvaluator, _DesignParameters, _Rows
 
     _Response = tuple[wp.array, wp.array, wp.array]
     _Results = _Response | list[_Response]
@@ -76,9 +77,9 @@ def _response_jvp(
     energy: wp.array[wp.float64],
     force: wp.array2d[wp.float64],
     damping: wp.array3d[wp.float64],
-    d_energy: wp.array[wp.float64],
-    d_force: wp.array2d[wp.float64],
-    d_damping: wp.array3d[wp.float64],
+    denergy: wp.array[wp.float64],
+    dforce: wp.array2d[wp.float64],
+    ddamping: wp.array3d[wp.float64],
 ):
     """Differentiate fixed and configuration-dependent strain projections.
 
@@ -90,9 +91,9 @@ def _response_jvp(
         energy: Elastic energies.
         force: Generalized elastic forces.
         damping: Viscous matrices.
-        d_energy: Energy variations.
-        d_force: Force variations.
-        d_damping: Damping variations.
+        denergy: Energy variations.
+        dforce: Force variations.
+        ddamping: Damping variations.
 
     Returns:
         None. Writes values and directions in state-major order.
@@ -122,15 +123,15 @@ def _response_jvp(
                     if i == 0:
                         u += wp.float64(0.5) * stress * component(x, k)
     damping[e, i, j] = d.value
-    d_damping[e, i, j] = d.grad[0]
+    ddamping[e, i, j] = d.grad[0]
     if j == 0:
         force[e, i] = f.value
-        d_force[e, i] = f.grad[0]
+        dforce[e, i] = f.grad[0]
         wp.atomic_add(energy, e, u.value)
-        wp.atomic_add(d_energy, e, u.grad[0])
+        wp.atomic_add(denergy, e, u.grad[0])
 
 
-class MaterialEvaluator:
+class MaterialResponseEvaluator:
     """Prepared material response for a fixed topology or an ordered group."""
 
     def __init__(self, owner: WarpEvaluator) -> None:
@@ -145,7 +146,7 @@ class MaterialEvaluator:
         self.owner = owner
         self.device = owner.device
         if owner._rods:
-            self.children = [MaterialEvaluator(r) for r in owner._rods]
+            self._children = [MaterialResponseEvaluator(r) for r in owner._rods]
             return
         model = owner.model
         self.n = model.num_internal_dofs
@@ -235,7 +236,7 @@ class MaterialEvaluator:
                     )
             else:
                 if p.segment_lengths.dtype != wp.float64:
-                    raise ValueError("Use prepare() for material values")
+                    raise ValueError("Use evaluate() for material values")
                 m = GVSMaterialData()
                 m.field, m.points, m.q_internal = self.field, self.points, q
                 m.constant_elastic, m.constant_viscous = k, d
@@ -250,66 +251,111 @@ class MaterialEvaluator:
             data, _MaterialJVPData if jets else GVSMaterialData, device=self.device
         )
 
-    def evaluate(self, q: _Rows, *, parameters: _DesignParameters) -> _Results:
+    def evaluate(
+        self, q: _Rows, *, parameters: _DesignParameters = None, outputs=None
+    ) -> _Results:
         """Evaluate material response, optionally on an active Warp tape.
 
         Args:
             q: Internal coordinates excluding the floating base, shaped (E, N).
             parameters: Shared physical values or one prepared bundle per world.
+            outputs: Optional energy, force and damping destinations outside a tape.
 
         Returns:
             Energy (E,), elastic force (E, N) and damping (E, N, N), or a
             list of these tuples for a heterogeneous group.
         """
+        parameters = self.owner._parameters(parameters)
         if self.owner._rods:
-            if isinstance(parameters, PreparedRodParameters):
-                parameters = [parameters] * len(self.children)
+            if isinstance(parameters, PreparedRodParameters) or parameters is None:
+                parameters = [parameters] * len(self._children)
+            destinations = [None] * len(self._children) if outputs is None else outputs
             return [
-                child.evaluate(x, parameters=p)
-                for child, x, p in zip(self.children, q, parameters, strict=True)
+                op.evaluate(x, parameters=p, outputs=out)
+                for op, x, p, out in zip(
+                    self._children, q, parameters, destinations, strict=True
+                )
             ]
         rows = self.owner.batch_size
         _check_array(q, (rows, self.n), self.device)
-        outputs = self._outputs(rows, wp._src.context.runtime.tape is not None)
+        recording = wp._src.context.runtime.tape is not None
+        if outputs is None:
+            outputs = self._outputs(rows, recording)
+        else:
+            _require_forward_mode()
+            for out, shape in zip(
+                outputs, ((rows,), (rows, self.n), (rows, self.n, self.n)), strict=True
+            ):
+                _check_array(out, shape, self.device)
+            outputs[0].zero_()
         data = self._models(parameters, rows, False, q, outputs)
         wp.launch(_response, outputs[2].shape, [data], device=self.device)
         return outputs
 
-    def jvp(
-        self, q: _Rows, dq: _Rows, *, parameters: _DesignDirections
-    ) -> tuple[_Results, _Results]:
-        """Differentiate the response with respect to state and design.
+    def prepare_jvp(self, *, directions=1):
+        """Prepare repeated elastic and viscous derivatives.
 
         Args:
-            q: Internal configuration rows.
-            dq: Internal directions grouped by state.
-            parameters: Prepared physical directions in matching order.
+            directions: Direction count per world.
 
         Returns:
-            Value and tangent tuples in evaluate order, with one row per seed.
+            A callable with reusable input and output arrays.
         """
-        _require_forward_mode()
-        if self.owner._rods:
-            if isinstance(parameters, PreparedRodParameters):
-                parameters = [parameters] * len(self.children)
-            pairs = [
-                child.jvp(x, dx, parameters=p)
-                for child, x, dx, p in zip(
-                    self.children, q, dq, parameters, strict=True
-                )
-            ]
-            return [a for a, _ in pairs], [b for _, b in pairs]
+        return ConfigurationJVP(self, directions)
+
+    def jvp(self, q, *, dq=None, parameters=None, dparameters=None):
+        """Differentiate elastic energy, force and damping.
+
+        Args:
+            q: Internal configurations.
+            dq: Optional configuration directions.
+            parameters: Previously prepared physical Jets.
+            dparameters: Design directions for the bound inputs.
+
+        Returns:
+            Fresh values and directions in world order.
+        """
+        return self.prepare_jvp(directions=direction_count(q, dq, dparameters))(
+            q, dq=dq, parameters=parameters, dparameters=dparameters
+        )
+
+    def _jvp_workspace(self, rows):
+        """Allocate buffers for a fixed number of directional rows.
+
+        Args:
+            rows: Number of worlds times the number of directions.
+
+        Returns:
+            Values, derivatives, Jet state and any sampling workspace.
+        """
+        return (
+            self._outputs(rows, False),
+            self._outputs(rows, False),
+            wp.empty((rows, self.n), dtype=J.scalar, device=self.device),
+        )
+
+    def _jvp(self, q, dq, parameters, workspace):
+        """Apply the directions to the current configuration.
+
+        Args:
+            q: Configuration rows.
+            dq: Configuration directions grouped by world.
+            parameters: Optional physical Jets.
+            workspace: Storage allocated by the prepared call.
+
+        Returns:
+            Values and derivatives in reusable buffers.
+        """
+        values, dots, state = workspace
         _check_array(q, (self.owner.batch_size, self.n), self.device)
-        rows = dq.shape[0]
-        if rows < 1 or rows % q.shape[0]:
-            raise ValueError("Expected one or more directions per world")
-        _check_array(dq, (rows, self.n), self.device)
-        values, dots = self._outputs(rows, False), self._outputs(rows, False)
-        data = self._models(parameters, rows, True, q, values)
+        _check_array(dq, state.shape, self.device)
+        data = self._models(parameters, state.shape[0], True, q, values)
+        values[0].zero_()
+        dots[0].zero_()
         wp.launch(
             _response_jvp,
             values[2].shape,
-            [data, self.field, self.points, seed_states(q, dq), *values, *dots],
+            [data, self.field, self.points, seed_states(q, dq, state), *values, *dots],
             device=self.device,
         )
         return values, dots
