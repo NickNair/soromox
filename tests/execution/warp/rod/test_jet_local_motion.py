@@ -203,3 +203,62 @@ def test_analytical_local_motion_matches_jets_and_jax(
     assert_allclose(d_effort, direction, rtol=1e-10, atol=1e-12)
     assert not d_effort[0::directions].any()
     assert d_effort[1::directions].any()
+
+
+@pytest.mark.parametrize("variant", ["planar", "pcs", "linear", "sigmoid", "floating"])
+def test_analytical_jvp_is_adjoint_to_recorded_vjp(
+    variant: str,
+    make_planar_pcs_model: ModelFactory,
+    make_pcs_model: ModelFactory,
+    make_gvs_model: ModelFactory,
+    native_warp_device: wp.context.Device,
+) -> None:
+    """The analytical JVP is the transpose of the production reverse path.
+
+    Args:
+        variant: Planar or spatial PCS, or the strain field and base of a GVS rod.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. For seeds ``w`` on the inertia, bias and gravity,
+        ``<w, J d>`` from the analytical JVP equals ``<J^T w, d>`` from the
+        recorded VJP for every state and direction.
+    """
+    model = _model(variant, make_planar_pcs_model, make_pcs_model, make_gvs_model)
+    directions = 3
+    q, v, _, dq, dv, _ = _states(model, variant, directions)
+    rows, n = dq.shape[0], model.num_velocities
+    rng = np.random.default_rng(31)
+    seeds = (
+        rng.normal(size=(rows, n, n)),
+        rng.normal(size=(rows, n)),
+        rng.normal(size=(rows, n)),
+    )
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=q.shape[0]
+    ).prepare_dynamics_terms()
+    dyn._analytical_motion = True
+
+    def array(x: np.ndarray) -> wp.array:
+        return wp.array(x, dtype=wp.float64, device=native_warp_device)
+
+    _, dots = dyn.prepare_jvp(directions=directions)(*map(array, (q, v, dq, dv)))
+    grad_q, grad_v = dyn.prepare_vjp(directions=directions)(
+        array(q),
+        array(v),
+        inertia=array(seeds[0]),
+        bias=array(seeds[1]),
+        gravity=array(seeds[2]),
+    )
+    paired = sum(
+        np.sum((w * t.numpy()).reshape(rows, -1), axis=1)
+        for w, t in zip(seeds, (dots.inertia, dots.bias, dots.gravity), strict=True)
+    )
+    transposed = np.sum(grad_q.numpy() * dq, axis=1) + np.sum(
+        grad_v.numpy() * dv, axis=1
+    )
+    assert_allclose(paired, transposed, rtol=1e-10, atol=1e-10)
+    assert np.abs(paired[1::directions]).min() > 0

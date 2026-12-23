@@ -1,13 +1,13 @@
 """Reverse reference for the analytical local motion directions.
 
 Production reverse mode records the local motion directly and does not use
-these rules. Here ``wp.Tape`` differentiates the forward rule paired with an
-output seed, ``<w, J d>``, with respect to the input directions ``d``. That
+these rules. A test kernel pairs the forward rule with an output cotangent,
+``<w, J d>``, and calls ``wp.grad`` on the pairing in the direction slots. That
 gives the transpose action ``J^T w``, which must satisfy the adjoint identity
-and equal ordinary Warp autodiff of the local motion values.
+and reproduce ordinary Warp autodiff of a composed loss. The loss maps
+coordinates to the twist through a constant basis and applies a nonlinear
+function to the local velocity and acceleration.
 """
-
-from __future__ import annotations
 
 import numpy as np
 import pytest
@@ -38,64 +38,20 @@ Mat32d = wp.types.matrix((3, 2), wp.float64)
 Mat64d = wp.types.matrix((6, 4), wp.float64)
 
 
-@wp.kernel
-def _spatial_pairing(
-    basis: wp.array[Mat64d],
-    coordinates: wp.array[Vec4d],
-    directions: wp.array[Vec4d],
-    seeds: wp.array[Vec6d],
-    # outputs
-    out: wp.array[wp.float64],
-):
-    """Pair the SE(3) velocity and acceleration directions with output seeds.
+@wp.func
+def _spatial_motion(basis: Mat64d, q: Vec4d, v: Vec4d, a: Vec4d):
+    """Evaluate the SE(3) local velocity and acceleration of ``B q``.
 
     Args:
         basis: Constant map from coordinates to the integrated twist.
-        coordinates: Coordinates, their velocity and their acceleration.
-        directions: Variations of the three coordinate rows.
-        seeds: Seeds for the velocity and acceleration.
-        out: ``<w, J d>``.
+        q: Coordinates.
+        v: Coordinate velocity.
+        a: Coordinate acceleration.
 
     Returns:
-        None. Writes into out.
+        Local velocity and acceleration in the proximal frame.
     """
-    b = basis[0]
-    _, velocity, acceleration = se3.local_motion_directional_derivatives(
-        b * coordinates[0],
-        b * coordinates[1],
-        b * coordinates[2],
-        b * directions[0],
-        b * directions[1],
-        b * directions[2],
-    )
-    out[0] = wp.dot(seeds[0], velocity) + wp.dot(seeds[1], acceleration)
-
-
-@wp.kernel
-def _spatial_loss(
-    basis: wp.array[Mat64d],
-    coordinates: wp.array[Vec4d],
-    seeds: wp.array[Vec6d],
-    # outputs
-    out: wp.array[wp.float64],
-):
-    """Pair the SE(3) local velocity and acceleration with output seeds.
-
-    Args:
-        basis: Constant map from coordinates to the integrated twist.
-        coordinates: Coordinates, their velocity and their acceleration.
-        seeds: Seeds for the velocity and acceleration.
-        out: Loss whose coordinate gradient is ``J^T w``.
-
-    Returns:
-        None. Writes into out.
-    """
-    b = basis[0]
-    omega, omega_dot, omega_ddot = (
-        b * coordinates[0],
-        b * coordinates[1],
-        b * coordinates[2],
-    )
+    omega, omega_dot, omega_ddot = basis * q, basis * v, basis * a
     angle_sq = _angular_dot(omega, omega)
     c = spatial_left_jacobian_coefficients(angle_sq)
     c_rate = (
@@ -107,67 +63,57 @@ def _spatial_loss(
     acceleration = _left_total_derivative_action(
         omega, omega_dot, omega_dot, omega_ddot, c, c_rate
     )
-    out[0] = wp.dot(seeds[0], velocity) + wp.dot(seeds[1], acceleration)
+    return velocity, acceleration
 
 
-@wp.kernel
-def _planar_pairing(
-    basis: wp.array[Mat32d],
-    coordinates: wp.array[Vec2d],
-    directions: wp.array[Vec2d],
-    seeds: wp.array[wp.vec3d],
-    # outputs
-    out: wp.array[wp.float64],
+@wp.func
+def _spatial_paired_jvp(
+    basis: Mat64d,
+    q: Vec4d,
+    v: Vec4d,
+    a: Vec4d,
+    dq: Vec4d,
+    dv: Vec4d,
+    da: Vec4d,
+    bar_velocity: Vec6d,
+    bar_acceleration: Vec6d,
 ):
-    """Pair the SE(2) velocity and acceleration directions with output seeds.
+    """Pair the analytical SE(3) directions with output cotangents.
 
     Args:
         basis: Constant map from coordinates to the integrated twist.
-        coordinates: Coordinates, their velocity and their acceleration.
-        directions: Variations of the three coordinate rows.
-        seeds: Seeds for the velocity and acceleration.
-        out: ``<w, J d>``.
+        q: Coordinates.
+        v: Coordinate velocity.
+        a: Coordinate acceleration.
+        dq: Coordinate direction.
+        dv: Coordinate velocity direction.
+        da: Coordinate acceleration direction.
+        bar_velocity: Cotangent of the local velocity.
+        bar_acceleration: Cotangent of the local acceleration.
 
     Returns:
-        None. Writes into out.
+        ``<w, J d>``.
     """
-    b = basis[0]
-    _, velocity, acceleration = se2.local_motion_directional_derivatives(
-        b * coordinates[0],
-        b * coordinates[1],
-        b * coordinates[2],
-        b * directions[0],
-        b * directions[1],
-        b * directions[2],
+    _, velocity, acceleration = se3.local_motion_directional_derivatives(
+        basis * q, basis * v, basis * a, basis * dq, basis * dv, basis * da
     )
-    out[0] = wp.dot(seeds[0], velocity) + wp.dot(seeds[1], acceleration)
+    return wp.dot(bar_velocity, velocity) + wp.dot(bar_acceleration, acceleration)
 
 
-@wp.kernel
-def _planar_loss(
-    basis: wp.array[Mat32d],
-    coordinates: wp.array[Vec2d],
-    seeds: wp.array[wp.vec3d],
-    # outputs
-    out: wp.array[wp.float64],
-):
-    """Pair the SE(2) local velocity and acceleration with output seeds.
+@wp.func
+def _planar_motion(basis: Mat32d, q: Vec2d, v: Vec2d, a: Vec2d):
+    """Evaluate the SE(2) local velocity and acceleration of ``B q``.
 
     Args:
         basis: Constant map from coordinates to the integrated twist.
-        coordinates: Coordinates, their velocity and their acceleration.
-        seeds: Seeds for the velocity and acceleration.
-        out: Loss whose coordinate gradient is ``J^T w``.
+        q: Coordinates.
+        v: Coordinate velocity.
+        a: Coordinate acceleration.
 
     Returns:
-        None. Writes into out.
+        Local velocity and acceleration in the proximal frame.
     """
-    b = basis[0]
-    omega, omega_dot, omega_ddot = (
-        b * coordinates[0],
-        b * coordinates[1],
-        b * coordinates[2],
-    )
+    omega, omega_dot, omega_ddot = basis * q, basis * v, basis * a
     z = omega[0]
     values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
     adjoint = _small_adjoint(omega)
@@ -185,44 +131,120 @@ def _planar_loss(
         values,
         planar_left_jacobian_derivatives(z, values),
     )
-    velocity = tangent * omega_dot
-    acceleration = tangent * omega_ddot + rate * omega_dot
-    out[0] = wp.dot(seeds[0], velocity) + wp.dot(seeds[1], acceleration)
+    return tangent * omega_dot, tangent * omega_ddot + rate * omega_dot
+
+
+@wp.func
+def _planar_paired_jvp(
+    basis: Mat32d,
+    q: Vec2d,
+    v: Vec2d,
+    a: Vec2d,
+    dq: Vec2d,
+    dv: Vec2d,
+    da: Vec2d,
+    bar_velocity: wp.vec3d,
+    bar_acceleration: wp.vec3d,
+):
+    """Pair the analytical SE(2) directions with output cotangents.
+
+    Args:
+        basis: Constant map from coordinates to the integrated twist.
+        q: Coordinates.
+        v: Coordinate velocity.
+        a: Coordinate acceleration.
+        dq: Coordinate direction.
+        dv: Coordinate velocity direction.
+        da: Coordinate acceleration direction.
+        bar_velocity: Cotangent of the local velocity.
+        bar_acceleration: Cotangent of the local acceleration.
+
+    Returns:
+        ``<w, J d>``.
+    """
+    _, velocity, acceleration = se2.local_motion_directional_derivatives(
+        basis * q, basis * v, basis * a, basis * dq, basis * dv, basis * da
+    )
+    return wp.dot(bar_velocity, velocity) + wp.dot(bar_acceleration, acceleration)
+
+
+def _kernels(motion, paired, coordinate, twist, rows: int):
+    """Build the reference and loss kernels for one geometry.
+
+    Args:
+        motion: Local motion of the coordinates.
+        paired: Pairing of the analytical directions with cotangents.
+        coordinate: Coordinate vector type.
+        twist: Twist vector type.
+        rows: Twist dimension.
+
+    Returns:
+        Kernels evaluating ``J^T w`` with ``wp.grad`` and the composed loss.
+    """
+    matrix = wp.types.matrix((rows, coordinate._length_), wp.float64)
+
+    @wp.func
+    def loss(velocity: twist, acceleration: twist):
+        total = wp.float64(0.5) * wp.dot(acceleration, acceleration)
+        for i in range(rows):
+            total += wp.sin(velocity[i])
+        return total
+
+    @wp.kernel
+    def reference(
+        basis: wp.array[matrix],
+        x: wp.array[coordinate],
+        d: wp.array[coordinate],
+        # outputs
+        transpose: wp.array[coordinate],
+        paired_value: wp.array[wp.float64],
+    ):
+        b = basis[0]
+        velocity, acceleration = motion(b, x[0], x[1], x[2])
+        # Cotangents of the loss: cos(velocity) and acceleration.
+        bar_velocity = twist()
+        for i in range(rows):
+            bar_velocity[i] = wp.cos(velocity[i])
+        paired_value[0] = paired(
+            b, x[0], x[1], x[2], d[0], d[1], d[2], bar_velocity, acceleration
+        )
+        zero = coordinate()
+        # Only the direction slots are used. The pairing is linear in them.
+        bar_basis, bar_x, bar_xd, bar_xdd, bar_q, bar_v, bar_a, bar_w1, bar_w2 = (
+            wp.grad(paired)(
+                b, x[0], x[1], x[2], zero, zero, zero, bar_velocity, acceleration
+            )
+        )
+        transpose[0] = bar_q
+        transpose[1] = bar_v
+        transpose[2] = bar_a
+
+    @wp.kernel
+    def composed_loss(
+        basis: wp.array[matrix],
+        x: wp.array[coordinate],
+        # outputs
+        out: wp.array[wp.float64],
+    ):
+        velocity, acceleration = motion(basis[0], x[0], x[1], x[2])
+        out[0] = loss(velocity, acceleration)
+
+    return matrix, reference, composed_loss
 
 
 _GEOMETRIES = {
-    "se2": (_planar_pairing, _planar_loss, Mat32d, Vec2d, wp.vec3d, 3, 2),
-    "se3": (_spatial_pairing, _spatial_loss, Mat64d, Vec4d, Vec6d, 6, 4),
+    "se2": (_planar_motion, _planar_paired_jvp, Vec2d, wp.vec3d, 3),
+    "se3": (_spatial_motion, _spatial_paired_jvp, Vec4d, Vec6d, 6),
 }
-
-
-def _gradient(
-    kernel: wp.Kernel, inputs: list[wp.array], target: wp.array
-) -> tuple[float, np.ndarray]:
-    """Record one scalar kernel and return its value and one input gradient.
-
-    Args:
-        kernel: Kernel writing a scalar.
-        inputs: Kernel inputs before the output.
-        target: Input whose gradient is returned. Must require gradients.
-
-    Returns:
-        Scalar value and the gradient of ``target``.
-    """
-    out = wp.zeros(1, dtype=wp.float64, device=target.device, requires_grad=True)
-    tape = wp.Tape()
-    with tape:
-        wp.launch(kernel, dim=1, inputs=inputs, outputs=[out], device=target.device)
-    tape.backward(grads={out: wp.ones(1, dtype=wp.float64, device=target.device)})
-    return float(out.numpy()[0]), target.grad.numpy().copy()
+_KERNELS = {name: _kernels(*args) for name, args in _GEOMETRIES.items()}
 
 
 @pytest.mark.parametrize("scale", [0.0, 1e-4, 0.3, -2.5])
 @pytest.mark.parametrize("geometry", ["se2", "se3"])
 def test_local_motion_transpose_matches_reverse_autodiff(
-    geometry: str, scale: float, native_warp_device: wp.context.Device
+    geometry: str, scale: float, native_warp_device: wp.Device
 ) -> None:
-    """Differentiate the forward rule into a transpose action and check it.
+    """Derive ``J^T w`` with ``wp.grad`` and check it against Warp autodiff.
 
     Args:
         geometry: Planar or spatial local motion.
@@ -230,24 +252,40 @@ def test_local_motion_transpose_matches_reverse_autodiff(
         native_warp_device: Warp device selected by the CPU or CUDA fixture.
 
     Returns:
-        None. ``J^T w`` satisfies ``<w, J d> = <J^T w, d>`` and equals the
-        reverse gradient of ``<w, motion(B q, B qd, B qdd)>`` in ``q, qd, qdd``.
+        None. With ``w`` the loss cotangent at the local motion, ``J^T w``
+        satisfies ``<w, J d> = <J^T w, d>`` and equals the reverse gradient of
+        ``loss(motion(B q, B qd, B qdd))`` in ``q, qd, qdd``.
     """
-    pairing, loss, matrix, coordinate, twist, rows, cols = _GEOMETRIES[geometry]
+    matrix, reference, composed_loss = _KERNELS[geometry]
+    coordinate, rows = _GEOMETRIES[geometry][2], _GEOMETRIES[geometry][4]
+    cols = coordinate._length_
     device = native_warp_device
     rng = np.random.default_rng(316)
     basis = wp.array(rng.normal(size=(1, rows, cols)), dtype=matrix, device=device)
     values = rng.normal(size=(3, cols))
     values[0] *= scale
     directions = rng.normal(size=(3, cols))
-    seeds = wp.array(rng.normal(size=(2, rows)), dtype=twist, device=device)
 
-    d = wp.array(directions, dtype=coordinate, device=device, requires_grad=True)
-    q = wp.array(values, dtype=coordinate, device=device)
-    paired, transpose = _gradient(pairing, [basis, q, d, seeds], d)
-    q = wp.array(values, dtype=coordinate, device=device, requires_grad=True)
-    _, gradient = _gradient(loss, [basis, q, seeds], q)
+    x = wp.array(values, dtype=coordinate, device=device)
+    d = wp.array(directions, dtype=coordinate, device=device)
+    transpose = wp.empty(3, dtype=coordinate, device=device)
+    paired = wp.empty(1, dtype=wp.float64, device=device)
+    wp.launch(
+        reference,
+        dim=1,
+        inputs=[basis, x, d],
+        outputs=[transpose, paired],
+        device=device,
+    )
 
-    assert np.abs(transpose).max() > 0
-    assert_allclose(np.sum(transpose * directions), paired, rtol=1e-12, atol=1e-13)
-    assert_allclose(transpose, gradient, rtol=1e-12, atol=1e-13)
+    x = wp.array(values, dtype=coordinate, device=device, requires_grad=True)
+    out = wp.zeros(1, dtype=wp.float64, device=device, requires_grad=True)
+    tape = wp.Tape()
+    with tape:
+        wp.launch(composed_loss, dim=1, inputs=[basis, x], outputs=[out], device=device)
+    tape.backward(grads={out: wp.ones(1, dtype=wp.float64, device=device)})
+
+    vjp = transpose.numpy()
+    assert np.abs(vjp).max() > 0
+    assert_allclose(np.sum(vjp * directions), paired.numpy()[0], rtol=1e-12, atol=1e-13)
+    assert_allclose(vjp, x.grad.numpy(), rtol=1e-11, atol=1e-12)
