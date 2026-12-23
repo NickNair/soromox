@@ -14,7 +14,6 @@ from ...common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_derivatives,
     planar_left_jacobian_second_derivatives,
 )
-from ...common.motion_subspace.se2 import convective_acceleration_and_direction
 from ...common.planar_inertia import planar_momentum_components
 from ...common.se2 import (
     planar_bracket_linear,
@@ -236,35 +235,81 @@ def _planar_parts(vector: J.vec3):
 
 
 @wp.func
-def convective_motion_jet(x: J.vec3, rate: J.vec3, transform: J.mat33):
+def _bracket_value(a: wp.vec3d, b: wp.vec3d) -> wp.vec3d:
+    """Evaluate the planar twist bracket of two FP64 twists.
+
+    Args:
+        a: First planar twist.
+        b: Second planar twist.
+
+    Returns:
+        Lie bracket with a zero angular component.
+    """
+    x, y = planar_bracket_linear(a, b)
+    return wp.vec3d(wp.float64(0.0), x, y)
+
+
+@wp.func
+def convective_motion_jet(
+    x: J.vec3, rate: J.vec3, tanc: J.scalar, coeff: RotationJacobianCoefficients
+):
     """Evaluate the convective acceleration with the analytical SE(2) rule.
 
-    With ``T`` the left tangent of ``x``, the proximal convective acceleration
-    is ``Td rate``. ``convective_acceleration_and_direction`` evaluates it with
-    its direction from one set of tangent coefficients. Jet multiplication by
-    the inverse adjoint ``X`` then adds the frame direction once. ``X Td rate`` equals the time derivative
-    of the right Jacobian applied to ``rate``, because the rotation of the frame
-    contributes ``-ad(X T rate) X T rate = 0``.
+    In the sample frame, the convective acceleration is the time derivative of
+    the right Jacobian applied to the rate, ``dt [x, [x, r]] - dc [x, r] +
+    tanc [r, [x, r]]``, where ``dc`` and ``dt`` are the time derivatives of cosc
+    and tanc and ``ad(r) r = 0``. The rule differentiates each term along the
+    direction of ``x`` and ``r`` and reuses the rotation coefficients shared by
+    all directions of a state, so it needs no frame transport.
 
     Args:
         x: Integrated twist.
         rate: Time derivative of the twist.
-        transform: Inverse adjoint from the segment entrance to the sample.
+        tanc: Tanc coefficient of the right Jacobian and its direction.
+        coeff: Rotation coefficients, slopes and second derivatives at ``x``.
 
     Returns:
         Convective acceleration in the sample frame.
     """
     omega, omega_direction = _planar_parts(x)
-    omega_dot, omega_dot_direction = _planar_parts(rate)
-    value, direction = convective_acceleration_and_direction(
-        omega, omega_dot, omega_direction, omega_dot_direction
+    r, r_direction = _planar_parts(rate)
+    two = wp.float64(2.0)
+    z = omega[0]
+    angle_sq_direction = two * z * omega_direction[0]
+    speed = two * z * r[0]
+    speed_direction = two * (omega_direction[0] * r[0] + z * r_direction[0])
+    slopes = coeff.slopes
+    second = coeff.second_derivatives
+    dc = slopes[0] * speed
+    dt = slopes[1] * speed
+    dc_direction = second[0] * angle_sq_direction * speed + slopes[0] * speed_direction
+    dt_direction = second[1] * angle_sq_direction * speed + slopes[1] * speed_direction
+    cross = _bracket_value(omega, r)
+    cross_direction = _bracket_value(omega_direction, r) + _bracket_value(
+        omega, r_direction
     )
-    proximal = J.make_vec3(
+    first = _bracket_value(omega, cross)
+    first_direction = _bracket_value(omega_direction, cross) + _bracket_value(
+        omega, cross_direction
+    )
+    last = _bracket_value(r, cross)
+    last_direction = _bracket_value(r_direction, cross) + _bracket_value(
+        r, cross_direction
+    )
+    value = dt * first - dc * cross + tanc.value * last
+    direction = (
+        dt_direction * first
+        + dt * first_direction
+        - dc_direction * cross
+        - dc * cross_direction
+        + tanc.grad[0] * last
+        + tanc.value * last_direction
+    )
+    return J.make_vec3(
         J.directional(value[0], direction[0]),
         J.directional(value[1], direction[1]),
         J.directional(value[2], direction[2]),
     )
-    return transform * proximal
 
 
 @wp.struct
@@ -381,7 +426,7 @@ def _segment_motion(
     )
     bias = J.vec3()
     if model.analytical_motion:
-        bias = convective_motion_jet(x, rate, transform)
+        bias = convective_motion_jet(x, rate, tanc, coeff)
     else:
         # Time derivative of the right Jacobian applied to rate. ad(rate) rate = 0.
         dz2 = wp.float64(2.0) * z.value * z.grad[0]

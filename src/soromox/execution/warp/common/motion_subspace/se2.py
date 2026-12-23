@@ -61,65 +61,6 @@ def integrated_twist_directional_derivatives(
 
 
 @wp.func
-def convective_acceleration_and_direction(
-    omega: wp.vec3d,
-    omega_dot: wp.vec3d,
-    omega_direction: wp.vec3d,
-    omega_dot_direction: wp.vec3d,
-) -> tuple[wp.vec3d, wp.vec3d]:
-    """Evaluate the convective acceleration and its variation together.
-
-    With ``T`` the SE(2) left Jacobian, the convective acceleration is
-    ``Td @ omega_dot``. This is the acceleration of
-    ``local_motion_directional_derivatives`` with zero twist acceleration,
-    sharing one evaluation of the tangent coefficients between the value and
-    its direction and skipping the pose and velocity directions.
-
-    Args:
-        omega: Integrated planar twist in angular, x and y order.
-        omega_dot: Integrated twist velocity.
-        omega_direction: Variation of ``omega``.
-        omega_dot_direction: Variation of ``omega_dot``.
-
-    Returns:
-        ``Td @ omega_dot`` and its variation in the proximal frame.
-    """
-    z = omega[0]
-    cutoff = wp.float64(0.0)
-    values = planar_left_jacobian_coefficients(z, cutoff)
-    slopes = planar_left_jacobian_derivatives(z, values)
-    second = planar_left_jacobian_second_derivatives(z, values, slopes, cutoff)
-    A = _small_adjoint(omega)
-    A2 = A * A
-    B = _small_adjoint(omega_dot)
-    D = _small_adjoint(omega_direction)
-    x_dot = wp.float64(2.0) * z * omega_dot[0]
-    dx = wp.float64(2.0) * z * omega_direction[0]
-    dx_dot = wp.float64(2.0) * omega_direction[0] * omega_dot[0]
-    Td = _left_jacobian_directional_derivative(A, A2, B, x_dot, values, slopes)
-    # Td is linear in the rate, so its rate variation reuses the same form.
-    dT_rate = _left_jacobian_directional_derivative(
-        A,
-        A2,
-        _small_adjoint(omega_dot_direction),
-        wp.float64(2.0) * z * omega_dot_direction[0],
-        values,
-        slopes,
-    )
-    mixed = second * (x_dot * dx) + slopes * dx_dot
-    dTd = (
-        mixed[0] * A
-        + mixed[1] * A2
-        + x_dot * (slopes[0] * D + slopes[1] * (D * A + A * D))
-        + dx * (slopes[0] * B + slopes[1] * (B * A + A * B))
-        + values[2] * (D * B + B * D)
-    )
-    value = Td * omega_dot
-    direction = (dTd + dT_rate) * omega_dot + Td * omega_dot_direction
-    return value, direction
-
-
-@wp.func
 def wrench_projection_directional_derivative(
     omega: wp.vec3d, wrench: wp.vec3d, direction: wp.vec3d
 ) -> wp.vec3d:
