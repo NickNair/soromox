@@ -15,13 +15,8 @@ from ...common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_second_derivatives,
 )
 from ...common.magnus import magnus_node, magnus_weights
-from ...common.motion_subspace.se3 import local_motion_directional_derivatives
-from ...common.se3 import (
-    Vec6d,
-    _angular_dot,
-    _left_action,
-    _left_total_derivative_action,
-)
+from ...common.motion_subspace.se3 import local_motion_and_directions
+from ...common.se3 import Vec6d
 from ...common.spatial import spatial_momentum_components
 from ..basis import _basis_slot_value
 from ..strain import RodStrainData, profile
@@ -766,9 +761,10 @@ def local_motion_jets(
     """Evaluate the local motion and bias with the analytical SE(3) rule.
 
     With ``T`` the left tangent of ``x``, the proximal local velocity is
-    ``r = T xd`` and the acceleration bias ``rho = T xdd + Td xd``. Their
-    directions come from ``local_motion_directional_derivatives`` applied to the
-    directions of ``x``, ``xd`` and ``xdd``. Jet transport by the inverse adjoint
+    ``r = T xd`` and the acceleration bias ``rho = T xdd + Td xd``.
+    ``local_motion_and_directions`` evaluates them with their directions along
+    the directions of ``x``, ``xd`` and ``xdd``, and skips the bias unless it is
+    requested. Jet transport by the inverse adjoint
     ``X`` then adds ``d(X) r = -X ad(T d(x)) r`` once. ``X r`` equals
     ``J_r(x) xd`` and ``X rho`` equals the time derivative of ``J_r(x) xd``,
     because the rotation of the frame contributes ``-ad(X r) X r = 0``.
@@ -787,30 +783,20 @@ def local_motion_jets(
     omega, omega_direction = _spatial_parts(x)
     omega_dot, omega_dot_direction = _spatial_parts(xd)
     omega_ddot, omega_ddot_direction = _spatial_parts(xdd)
-    angle_sq = _angular_dot(omega, omega)
-    c = spatial_left_jacobian_coefficients(angle_sq)
-    c_rate = (
-        wp.float64(2.0)
-        * _angular_dot(omega, omega_dot)
-        * spatial_left_jacobian_derivatives(angle_sq)
-    )
-    _, velocity_direction, acceleration_direction = (
-        local_motion_directional_derivatives(
+    velocity, velocity_direction, acceleration, acceleration_direction = (
+        local_motion_and_directions(
             omega,
             omega_dot,
             omega_ddot,
             omega_direction,
             omega_dot_direction,
             omega_ddot_direction,
+            with_bias,
         )
     )
-    velocity = _left_action(omega, omega_dot, c)
     motion = transport_column(x, _spatial_jet(velocity, velocity_direction), inverse)
     bias = SpatialVectorJet()
     if with_bias:
-        acceleration = _left_total_derivative_action(
-            omega, omega_dot, omega_dot, omega_ddot, c, c_rate
-        )
         bias = transport_column(
             x, _spatial_jet(acceleration, acceleration_direction), inverse
         )
