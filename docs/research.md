@@ -1,7 +1,7 @@
 # Paper & Results
 
 SoRoMoX is presented in
-**[“SoRoMoX: Fast, Differentiable, and Parallelizable Soft Robot Models”](https://arxiv.org/abs/2608.06650)**.
+**[“SoRoMoX: Fast, Differentiable, and Scalable Soft Robot Models for Control, Optimization, and Learning”](https://arxiv.org/abs/2608.06650)**.
 
 !!! quote "Using SoRoMoX in research?"
 

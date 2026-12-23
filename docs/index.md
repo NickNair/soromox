@@ -133,7 +133,7 @@ learning, and control.
 ## Citation
 
 If you use SoRoMoX in academic work, please cite
-**[“SoRoMoX: Fast, Differentiable, and Parallelizable Soft Robot Models”](https://arxiv.org/abs/2608.06650)**.
+**[“SoRoMoX: Fast, Differentiable, and Scalable Soft Robot Models for Control, Optimization, and Learning”](https://arxiv.org/abs/2608.06650)**.
 The [Citation](citation.md) page provides copy-ready BibTeX and guidance for
 reporting the exact software version.
 

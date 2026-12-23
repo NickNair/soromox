@@ -6,8 +6,8 @@ If you use SoRoMoX in academic work, please cite the associated preprint:
 
 ```bibtex
 @misc{stolzle2026soromox,
-  title = {{SoRoMoX}: Fast, Differentiable, and Parallelizable Soft Robot Models},
-  author = {Maximilian St{\"o}lzle and Solange Gribonval and Daniel {Feliu-Talegon} and Vito Daniele Perfetta and Michele Martini and Chuhan Zhang and Kiwan Wong and Mohammed Tarnini and Anup Teejo Mathew and Federico Renda and Daniela Rus and Cosimo {Della Santina}},
+  title = {{SoRoMoX}: Fast, Differentiable, and Scalable Soft Robot Models for Control, Optimization, and Learning},
+  author = {Maximilian St{\"o}lzle and Solange Gribonval and Daniel {Feliu-Talegon} and Vito Daniele Perfetta and Michele Martini and Chuhan Zhang and Johanna Probst and Kiwan Wong and Mohammed Tarnini and Anup Teejo Mathew and Federico Renda and Daniela Rus and Cosimo {Della Santina}},
   year = {2026},
   eprint = {2608.06650},
   archivePrefix = {arXiv},

@@ -5,7 +5,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ARXIV_ID = "2608.06650"
 ARXIV_DOI = f"10.48550/arXiv.{ARXIV_ID}"
-PAPER_TITLE = "SoRoMoX: Fast, Differentiable, and Parallelizable Soft Robot Models"
+PAPER_TITLE = (
+    "SoRoMoX: Fast, Differentiable, and Scalable Soft Robot Models "
+    "for Control, Optimization, and Learning"
+)
 
 
 def _extract_bibtex(text: str, entry_type: str, key: str) -> str:
@@ -40,7 +43,9 @@ def test_preprint_is_primary_citation():
     cff = (ROOT / "CITATION.cff").read_text()
     preferred = cff.split("preferred-citation:\n", maxsplit=1)[1]
 
-    assert preferred.count("family-names:") == 12
+    names = re.findall(r'family-names: "([^"]+)"\s+given-names: "([^"]+)"', preferred)
+    assert len(names) == len(set(names)) == 13
+    assert names[5:8] == [("Zhang", "Chuhan"), ("Probst", "Johanna"), ("Wong", "Kiwan")]
     assert PAPER_TITLE in preferred
     assert f'doi: "{ARXIV_DOI}"' in preferred
     assert f'url: "https://arxiv.org/abs/{ARXIV_ID}"' in preferred
@@ -56,6 +61,8 @@ def test_readme_and_docs_share_primary_bibtex_and_badge():
     readme_bibtex = _extract_bibtex(readme, "misc", "stolzle2026soromox")
     docs_bibtex = _extract_bibtex(citation_docs, "misc", "stolzle2026soromox")
     assert readme_bibtex == docs_bibtex
+    assert PAPER_TITLE in readme_bibtex.replace("{SoRoMoX}", "SoRoMoX")
+    assert "Chuhan Zhang and Johanna Probst and Kiwan Wong" in readme_bibtex
     assert ARXIV_ID in readme_bibtex
     assert ARXIV_DOI in readme_bibtex
     assert (
