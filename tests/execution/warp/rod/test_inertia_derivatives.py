@@ -313,14 +313,13 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
     rows = dq.shape[0] // len(samples)
     dyn = WarpEvaluator(
         model, device=native_warp_device, batch_size=len(samples)
-    ).prepare_dynamics_terms()
+    ).dynamics()
+    q_, v_, a_, dq_, dv_, da_ = (
+        wp.array(x, dtype=wp.float64, device=native_warp_device)
+        for x in (q, v, a, dq, dv, da)
+    )
     jet_force, jet_jvp = dyn.prepare_inverse_dynamics_jvp(directions=rows)(
-        *(
-            wp.array(x, dtype=wp.float64, device=native_warp_device)
-            for x in (q, v, dq, dv)
-        ),
-        acceleration=wp.array(a, dtype=wp.float64, device=native_warp_device),
-        d_acceleration=wp.array(da, dtype=wp.float64, device=native_warp_device),
+        q_, v_, a_, dq=dq_, dv=dv_, da=da_
     )
     assert_allclose(force, jet_force.numpy(), rtol=1e-12, atol=1e-14)
     assert_allclose(force_jvp, jet_jvp.numpy(), rtol=1e-12, atol=1e-14)
@@ -565,9 +564,7 @@ def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
     def array(x: np.ndarray) -> wp.array:
         return wp.array(x, dtype=wp.float64, device=device)
 
-    dyn = WarpEvaluator(
-        model, device=device, batch_size=len(samples)
-    ).prepare_dynamics_terms()
+    dyn = WarpEvaluator(model, device=device, batch_size=len(samples)).dynamics()
     grad_q, grad_v = dyn.prepare_vjp(directions=rows)(
         array(q),
         array(v),
