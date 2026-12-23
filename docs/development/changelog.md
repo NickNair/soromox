@@ -14,26 +14,9 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
-- Use `dynamics.prepare_material_jacobian()` to differentiate inertia,
-  bias, gravity and the constant stiffness and damping matrices with respect
-  to every segment's density, moduli and material damping.
-
-- Bind physical designs to `WarpEvaluator` for ordinary evaluations, Warp
-  tapes and forward derivatives across all three rod families.
-
 ### Changed
 
-- Use `dynamics()`, `kinematics()` and `material_response()` with `evaluate()`
-  and keyword directions in `jvp()`. Use `prepare_evaluation()` and
-  `prepare_jvp()` on a design for repeated evaluations.
-- Warp JVPs use `directions` for the number of directions and `dparameters`
-  for physical seeds. Use `a` and `da` for prescribed acceleration and its
-  direction, and `dapplied_force` or `dpassive_force` for force directions.
-
 ### Performance
-
-- Prepared Warp dynamics reuse physical Jet bindings. Material directions
-  share section properties across inertia, stiffness and damping.
 
 ### Deprecated
 
@@ -45,12 +28,12 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Contributors
 
-## [0.8.2] - 2026-12-22
+## [0.8.2] - 2026-12-23
 
 SoRoMoX now supports both forward and reverse mode in Warp for PlanarPCS,
 PCS and GVS. You can differentiate dynamics with respect to the state or
-physical design in several directions at once. If you use the GVS design
-classes, see **Breaking changes** for the new imports.
+physical design in several directions at once. If you use `WarpEvaluator` or
+the GVS design classes, see **Breaking changes** for migration steps.
 **Warp users need `warp-lang>=1.20.0`** (previously 1.16.0).
 See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compare/v0.8.1...v0.8.2).
 
@@ -61,13 +44,21 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
   gravity, or for poses and inertial Jacobians at fixed material points.
   PlanarPCS, PCS and GVS support fixed and floating bases
   ([#313](https://github.com/phi-lab-research/soromox/pull/313)).
-- Use [`RodDesignParameters`](https://phi-lab-research.github.io/soromox/api/execution/warp/#vary-geometry-and-material)
-  to vary geometry, density and material properties in PlanarPCS, PCS and GVS.
-  Pass `design.prepare_jvp(...)` to follow a design change or call
-  `design.prepare()` inside a Warp tape to compute design gradients.
-  `WarpEvaluator.prepare_material_response()` evaluates elastic energy,
-  force and damping and supports both derivative modes
-  ([#322](https://github.com/phi-lab-research/soromox/pull/322)).
+- Bind [`RodDesignParameters`](https://phi-lab-research.github.io/soromox/api/execution/warp/#vary-geometry-and-material)
+  to `WarpEvaluator` with `design_parameters=` to vary geometry, density and
+  material properties in PlanarPCS, PCS and GVS. The same design drives
+  dynamics, kinematics and `material_response()`, which computes elastic
+  energy, elastic force and damping. Call `evaluate()` inside a Warp tape
+  for gradients or pass `dq=`, `dv=` and `dparameters=` to
+  `dynamics.jvp()` to vary state and design together
+  ([#322](https://github.com/phi-lab-research/soromox/pull/322),
+  [#330](https://github.com/phi-lab-research/soromox/pull/330)).
+- Use [`dynamics.prepare_material_jacobian()`](https://phi-lab-research.github.io/soromox/api/execution/warp/#differentiate-each-segments-material-properties)
+  with a bound design to compute how each segment’s density, Young’s modulus,
+  shear modulus and material damping affect inertia, bias, gravity and the
+  constant internal stiffness and damping matrices. At fixed state and
+  geometry, each robot has four columns per segment, grouped by property
+  ([#333](https://github.com/phi-lab-research/soromox/pull/333)).
 - [`WarpEvaluator.from_models`](https://phi-lab-research.github.io/soromox/api/execution/warp/#batch-worlds-and-directions)
   can now mix PlanarPCS, PCS and GVS in one batch. Use
   `RodDesignParametersBatch` to supply a design and several directions per
@@ -77,8 +68,11 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
   to differentiate forward dynamics. All directions for a state share one
   mass matrix factorization. Warp computes the effect of inertia changes
   on acceleration directly. You can also differentiate inverse dynamics,
-  kinetic energy and mass matrix products
-  ([#320](https://github.com/phi-lab-research/soromox/pull/320)).
+  kinetic energy and mass matrix products. Use `a` and `da` for prescribed
+  acceleration and its direction, and `dapplied_force` or `dpassive_force`
+  for force directions
+  ([#320](https://github.com/phi-lab-research/soromox/pull/320),
+  [#330](https://github.com/phi-lab-research/soromox/pull/330)).
 - Use `prepare_jvp` or `prepare_vjp` to batch state directions or output
   seeds for dynamics. Repeated reverse calls reuse the recorded graph.
   When only bias and gravity matter, both modes can skip the mass matrix
@@ -98,6 +92,12 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
 
 ### Changed
 
+- Use `design.prepare_evaluation()` and `design.prepare_jvp(directions=...)`
+  to reuse physical inputs across repeated calls. Pass design directions
+  through `dparameters=`. Material derivatives reuse section properties
+  across inertia, stiffness and damping
+  ([#330](https://github.com/phi-lab-research/soromox/pull/330),
+  [#333](https://github.com/phi-lab-research/soromox/pull/333)).
 - Warp reuses rotation and segment calculations across forward derivatives
   and distributes planar quadrature across GPU threads
   ([#319](https://github.com/phi-lab-research/soromox/pull/319)).
@@ -112,12 +112,22 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
 
 ### Breaking changes
 
+- On [`WarpEvaluator`](https://phi-lab-research.github.io/soromox/api/execution/warp/#evaluate-a-rod),
+  replace `prepare_dynamics_terms()` with `dynamics()` and
+  `prepare_kinematics(...)` with `kinematics(...)`. Replace `launch(...)`
+  on either operation with `evaluate(...)`. Outside a tape, pass `outputs=`
+  to reuse buffers ([#330](https://github.com/phi-lab-research/soromox/pull/330)).
 - For [Warp design parameters](https://github.com/phi-lab-research/soromox/pull/322),
   update imports from `soromox.execution.warp.gvs` or
   `soromox.execution.warp.gvs.parameters` to `soromox.execution.warp`.
   Replace `GVSDesignParameters` with `RodDesignParameters`,
   `GVSDesignParametersBatch` with `RodDesignParametersBatch` and
   `PreparedGVSParameters` with `PreparedRodParameters`.
+- Replace `design.prepare()` or `batch.prepare()` with `evaluate()` on the
+  same object for fresh physical inputs. For reusable buffers, create
+  `refresh = batch.prepare_evaluation()` once. Call `refresh()` in place of
+  `batch.refresh()` or `refresh.record()` in place of `batch.prepare_and_refresh()`
+  ([#330](https://github.com/phi-lab-research/soromox/pull/330)).
 
 ### Fixed
 
@@ -129,6 +139,12 @@ See the [changes since v0.8.1](https://github.com/phi-lab-research/soromox/compa
   derivatives preserve float32 precision on CUDA
   ([#307](https://github.com/phi-lab-research/soromox/pull/307),
   [#308](https://github.com/phi-lab-research/soromox/pull/308)).
+
+### Documentation
+
+- The [paper citation](https://phi-lab-research.github.io/soromox/citation/)
+  now uses the updated title and includes Johanna Probst as a coauthor
+  ([#337](https://github.com/phi-lab-research/soromox/pull/337)).
 
 ### Contributors
 
