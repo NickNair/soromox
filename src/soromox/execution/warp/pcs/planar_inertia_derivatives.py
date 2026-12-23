@@ -1,0 +1,835 @@
+# ruff: noqa: UP018
+"""Analytical inertial force and its JVP for fixed-base PlanarPCS rods.
+
+The kernels evaluate ``I(q, v, a) = M(q) @ a + C(q, v) @ v + G(q)`` for every
+state and its derivative ``DI[dq, dv, da]`` along ``D`` directions per state.
+Direction rows are ordered by state, so row ``e * D + d`` belongs to state
+``e``.
+
+The recurrence follows the planar dynamics. Every quadrature point and the tip
+of a segment is reached directly from the segment entrance through
+``exp(s xi)``, so only the segment entrances form a chain and all points are
+evaluated in parallel. With constant strain ``xi`` and point distance ``s``,
+the twist is ``omega = s xi`` and the motion subspace column is
+``S e = X T B e`` with ``X`` the inverse adjoint, ``T`` the SE(2) left Jacobian
+and ``B e = s scale e`` constant.
+
+Each variation is linear in the segment strain directions ``d(xi)``,
+``d(xi_dot)`` and ``d(xi_ddot)``. The state stages apply the SE(2) directional
+derivatives to unit directions once per point, so a direction row only applies
+3 by 3 maps. The launch runs seven stages:
+
+1. State point terms, per state and point: transport, local motion and the
+   maps from strain directions to the pose and local motion variations.
+2. State entrance sweep, per state: body motion at every segment entrance,
+   through the segment tips only.
+3. State point forces, per state and massive point: the point wrench, its
+   projection and the map of the projection variation.
+4. State wrench sweep, per state: entrance wrenches from tip to base, their
+   projections and the tip maps.
+5. Direction entrance sweep, per direction row: entrance motion variations.
+6. Direction point forces, per direction row and massive point.
+7. Direction wrench sweep, per direction row: wrench and projection
+   variations.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import warp as wp
+
+from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
+    planar_left_jacobian_coefficients,
+    planar_left_jacobian_derivatives,
+)
+from soromox.execution.warp.common.motion_subspace.se2 import (
+    local_motion_directional_derivatives,
+    wrench_projection_directional_derivative,
+)
+from soromox.execution.warp.common.planar_inertia import planar_momentum_components
+from soromox.execution.warp.common.se2 import (
+    _constant_strain_operators,
+    _left_jacobian_directional_derivative,
+    _small_adjoint,
+)
+
+wp.set_module_options({"enable_backward": False})
+
+# Per-point vectors of the state: the twist and the local motion in the segment
+# entrance frame.
+STATE_FIELDS = 3
+_OMEGA = wp.constant(0)
+_VELOCITY = wp.constant(1)
+_ACCELERATION = wp.constant(2)
+# Per-point maps from the segment strain directions to the variations of the
+# pose, local velocity and local acceleration:
+# ``p = P d(xi)``, ``d(r) = K d(xi) + P d(xi_dot)`` and
+# ``d(rho) = L d(xi) + V d(xi_dot) + P d(xi_ddot)``, with ``P = s T``.
+MAP_FIELDS = 4
+_POSE = wp.constant(0)
+_VELOCITY_Q = wp.constant(1)
+_ACCELERATION_Q = wp.constant(2)
+_ACCELERATION_V = wp.constant(3)
+
+
+@wp.struct
+class PlanarInertialForceAndJVPData:
+    """Inputs, workspace and outputs of the planar inertial force kernels.
+
+    Array fields are non-owning views. Dimensions: E = states, D = directions
+    per state, S = segments, P = quadrature points plus the tip per segment,
+    M = massive points per segment and N = velocities.
+
+    Attributes:
+        q: Configurations, shape ``(E, N)``.
+        v: Velocities, shape ``(E, N)``.
+        a: Accelerations, shape ``(E, N)``.
+        dq: Configuration directions, shape ``(E * D, N)``.
+        dv: Velocity directions, shape ``(E * D, N)``.
+        da: Acceleration directions, shape ``(E * D, N)``.
+        indices: Velocity index per strain component, or -1, shape ``(S, 3)``.
+        scales: Basis scale per segment and strain component, shape ``(S, 3)``.
+        reference: Reference strain per segment, shape ``(S,)``.
+        points: Point distances from the segment entrance, the segment length
+            last, shape ``(S, P)``.
+        masses: Weighted planar inertias of the first M points, shape
+            ``(S, M)``.
+        gravity: Gravity in the mount frame, shape ``(1,)``.
+        eps: Tolerances for the exponential map and its tangent.
+        point_transform: Inverse adjoint from the entrance to every point,
+            shape ``(E, S * P)``.
+        point_state: Twist and local motion, shape ``(E, S * P, STATE_FIELDS)``.
+        point_maps: Strain direction maps, shape ``(E, S * P, MAP_FIELDS)``.
+        entrance_motion: Body velocity and acceleration at every segment
+            entrance, shape ``(E, S, 2)``.
+        point_force: Point wrench in the entrance frame, ``X.T F``, shape
+            ``(E, S * M)``.
+        point_projection: Point projection ``s T.T X.T F``, shape ``(E, S * M)``.
+        point_projection_map: Map from ``d(xi)`` to the variation of the
+            projection with ``X.T F`` held fixed, shape ``(E, S * M)``.
+        tip_wrench: Wrench of the next segment at each tip in the entrance
+            frame, ``X_tip.T W_next``, shape ``(E, S)``.
+        tip_projection_map: The same map for ``tip_wrench``, shape ``(E, S)``.
+        entrance_directions: Variations of ``entrance_motion``, shape
+            ``(E * D, S, 2)``.
+        point_force_directions: Variations of ``point_force``, shape
+            ``(E * D, S * M)``.
+        point_projection_directions: Variations of ``point_projection``, shape
+            ``(E * D, S * M)``.
+        force: Output inertial force, shape ``(E, N)``.
+        force_jvp: Output inertial force variation, shape ``(E * D, N)``.
+    """
+
+    q: wp.array2d[wp.float64]
+    v: wp.array2d[wp.float64]
+    a: wp.array2d[wp.float64]
+    dq: wp.array2d[wp.float64]
+    dv: wp.array2d[wp.float64]
+    da: wp.array2d[wp.float64]
+    indices: wp.array2d[wp.int32]
+    scales: wp.array2d[wp.float64]
+    reference: wp.array[wp.vec3d]
+    points: wp.array2d[wp.float64]
+    masses: wp.array2d[wp.mat33d]
+    gravity: wp.array[wp.vec3d]
+    eps: wp.array[wp.float64]
+    point_transform: wp.array2d[wp.mat33d]
+    point_state: wp.array3d[wp.vec3d]
+    point_maps: wp.array3d[wp.mat33d]
+    entrance_motion: wp.array3d[wp.vec3d]
+    point_force: wp.array2d[wp.vec3d]
+    point_projection: wp.array2d[wp.vec3d]
+    point_projection_map: wp.array2d[wp.mat33d]
+    tip_wrench: wp.array2d[wp.vec3d]
+    tip_projection_map: wp.array2d[wp.mat33d]
+    entrance_directions: wp.array3d[wp.vec3d]
+    point_force_directions: wp.array2d[wp.vec3d]
+    point_projection_directions: wp.array2d[wp.vec3d]
+    force: wp.array2d[wp.float64]
+    force_jvp: wp.array2d[wp.float64]
+
+
+@wp.func
+def _directions(data: PlanarInertialForceAndJVPData) -> int:
+    """Directions per state, from the rows of the direction inputs."""
+    return data.dq.shape[0] // data.q.shape[0]
+
+
+@wp.func
+def _strain(
+    data: PlanarInertialForceAndJVPData,
+    values: wp.array2d[wp.float64],
+    row: int,
+    segment: int,
+) -> wp.vec3d:
+    """Apply the strain basis of a segment to one row of coordinate values.
+
+    Args:
+        data: Kernel inputs.
+        values: Configurations, velocities, accelerations or their directions.
+        row: Row of ``values``.
+        segment: Segment index.
+
+    Returns:
+        Strain relative to the reference, or its rate, in angular, x, y order.
+    """
+    result = wp.vec3d()
+    for k in range(3):
+        column = data.indices[segment, k]
+        if column >= 0:
+            result[k] = data.scales[segment, k] * values[row, column]
+    return result
+
+
+@wp.func
+def _projection_map(omega: wp.vec3d, wrench: wp.vec3d, s: wp.float64) -> wp.mat33d:
+    """Map ``d(xi)`` to ``s d(T).T wrench`` along ``d(omega) = s d(xi)``.
+
+    Args:
+        omega: Point twist.
+        wrench: Fixed wrench in the entrance frame.
+        s: Point distance.
+
+    Returns:
+        Matrix whose columns are the variations along unit strain directions.
+    """
+    result = wp.mat33d()
+    for k in range(3):
+        unit = wp.vec3d()
+        unit[k] = s
+        column = s * wrench_projection_directional_derivative(omega, wrench, unit)
+        for row in range(3):
+            result[row, k] = column[row]
+    return result
+
+
+@wp.func
+def planar_inertial_state_terms_at(
+    data: PlanarInertialForceAndJVPData, state: int, node: int
+):
+    """Prepare the transport, local motion and direction maps of one point.
+
+    With ``omega = s xi``, the local velocity is ``T omega_dot`` and the local
+    acceleration is ``T omega_ddot + Td omega_dot``, both in the segment
+    entrance frame. The direction maps apply the SE(2) local motion derivative
+    to unit strain directions.
+
+    Args:
+        data: Kernel inputs and workspace.
+        state: State index.
+        node: Flattened segment and point index.
+
+    Returns:
+        None. Writes ``point_transform``, ``point_state`` and ``point_maps``.
+    """
+    count = data.points.shape[1]
+    segment = node // count
+    s = data.points[segment, node % count]
+    xi = _strain(data, data.q, state, segment) + data.reference[segment]
+    xi_dot = _strain(data, data.v, state, segment)
+    omega = s * xi
+    omega_dot = s * xi_dot
+    omega_ddot = s * _strain(data, data.a, state, segment)
+    # The body tangent and velocity terms are unused here.
+    transform, body_tangent, body_velocity, body_rate = _constant_strain_operators(
+        xi, xi_dot, s, data.eps[0], data.eps[1]
+    )
+    z = omega[0]
+    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
+    slopes = planar_left_jacobian_derivatives(z, values)
+    adjoint = _small_adjoint(omega)
+    adjoint_sq = adjoint * adjoint
+    tangent = (
+        wp.identity(n=3, dtype=wp.float64)
+        + values[1] * adjoint
+        + values[2] * adjoint_sq
+    )
+    tangent_rate = _left_jacobian_directional_derivative(
+        adjoint,
+        adjoint_sq,
+        _small_adjoint(omega_dot),
+        wp.float64(2.0) * z * omega_dot[0],
+        values,
+        slopes,
+    )
+    data.point_transform[state, node] = transform
+    data.point_state[state, node, _OMEGA] = omega
+    data.point_state[state, node, _VELOCITY] = tangent * omega_dot
+    data.point_state[state, node, _ACCELERATION] = (
+        tangent * omega_ddot + tangent_rate * omega_dot
+    )
+    pose = wp.mat33d()
+    velocity_q = wp.mat33d()
+    acceleration_q = wp.mat33d()
+    acceleration_v = wp.mat33d()
+    zero = wp.vec3d()
+    for k in range(3):
+        unit = wp.vec3d()
+        unit[k] = s
+        p, dr, drho = local_motion_directional_derivatives(
+            omega, omega_dot, omega_ddot, unit, zero, zero
+        )
+        rate_p, rate_dr, rate_drho = local_motion_directional_derivatives(
+            omega, omega_dot, omega_ddot, zero, unit, zero
+        )
+        for row in range(3):
+            pose[row, k] = p[row]
+            velocity_q[row, k] = dr[row]
+            acceleration_q[row, k] = drho[row]
+            acceleration_v[row, k] = rate_drho[row]
+    data.point_maps[state, node, _POSE] = pose
+    data.point_maps[state, node, _VELOCITY_Q] = velocity_q
+    data.point_maps[state, node, _ACCELERATION_Q] = acceleration_q
+    data.point_maps[state, node, _ACCELERATION_V] = acceleration_v
+
+
+@wp.func
+def _local_directions(
+    data: PlanarInertialForceAndJVPData,
+    state: int,
+    node: int,
+    xi: wp.vec3d,
+    xi_dot: wp.vec3d,
+    xi_ddot: wp.vec3d,
+):
+    """Apply the direction maps of one point to segment strain directions.
+
+    Args:
+        data: Point maps.
+        state: State index.
+        node: Flattened segment and point index.
+        xi: Strain direction ``d(xi)``.
+        xi_dot: Strain rate direction ``d(xi_dot)``.
+        xi_ddot: Strain acceleration direction ``d(xi_ddot)``.
+
+    Returns:
+        Pose variation and local velocity and acceleration variations.
+    """
+    pose = data.point_maps[state, node, _POSE]
+    return (
+        pose * xi,
+        data.point_maps[state, node, _VELOCITY_Q] * xi + pose * xi_dot,
+        data.point_maps[state, node, _ACCELERATION_Q] * xi
+        + data.point_maps[state, node, _ACCELERATION_V] * xi_dot
+        + pose * xi_ddot,
+    )
+
+
+@wp.func
+def _point_motion(
+    data: PlanarInertialForceAndJVPData,
+    state: int,
+    node: int,
+    velocity: wp.vec3d,
+    acceleration: wp.vec3d,
+):
+    """Move the entrance motion of a state to one point.
+
+    Args:
+        data: Point terms.
+        state: State index.
+        node: Flattened segment and point index.
+        velocity: Entrance body velocity ``eta``.
+        acceleration: Entrance body acceleration ``eta_dot``.
+
+    Returns:
+        ``X (eta + r)`` and ``X (eta_dot + rho + [eta, r])``.
+    """
+    transform = data.point_transform[state, node]
+    r = data.point_state[state, node, _VELOCITY]
+    return transform * (velocity + r), transform * (
+        acceleration
+        + data.point_state[state, node, _ACCELERATION]
+        + _small_adjoint(velocity) * r
+    )
+
+
+@wp.func
+def _point_motion_direction(
+    data: PlanarInertialForceAndJVPData,
+    state: int,
+    node: int,
+    velocity: wp.vec3d,
+    acceleration: wp.vec3d,
+    velocity_direction: wp.vec3d,
+    acceleration_direction: wp.vec3d,
+    p: wp.vec3d,
+    dr: wp.vec3d,
+    drho: wp.vec3d,
+):
+    """Vary the point motion along one direction.
+
+    With pose variation ``p`` and ``d(X) = -X ad(p)``,
+
+    - ``d(eta_p) = X (d(eta) + d(r) - [p, eta + r])``,
+    - ``d(eta_dot_p) = X (d(eta_dot) + d(rho) + [d(eta), r] + [eta, d(r)]
+      - [p, eta_dot + rho + [eta, r]])``.
+
+    Args:
+        data: Point terms.
+        state: State index.
+        node: Flattened segment and point index.
+        velocity: Entrance body velocity ``eta``.
+        acceleration: Entrance body acceleration ``eta_dot``.
+        velocity_direction: Variation of the entrance velocity.
+        acceleration_direction: Variation of the entrance acceleration.
+        p: Pose variation.
+        dr: Local velocity variation.
+        drho: Local acceleration variation.
+
+    Returns:
+        Variations of the body velocity and acceleration at the point.
+    """
+    transform = data.point_transform[state, node]
+    r = data.point_state[state, node, _VELOCITY]
+    entry_velocity = velocity + r
+    entry_acceleration = (
+        acceleration
+        + data.point_state[state, node, _ACCELERATION]
+        + _small_adjoint(velocity) * r
+    )
+    return transform * (
+        velocity_direction + dr - _small_adjoint(p) * entry_velocity
+    ), transform * (
+        acceleration_direction
+        + drho
+        + _small_adjoint(velocity_direction) * r
+        + _small_adjoint(velocity) * dr
+        - _small_adjoint(p) * entry_acceleration
+    )
+
+
+@wp.func
+def _project(
+    data: PlanarInertialForceAndJVPData,
+    output: wp.array2d[wp.float64],
+    row: int,
+    segment: int,
+    column: wp.vec3d,
+):
+    """Write a segment projection ``(B e).T column`` to its coordinates."""
+    for k in range(3):
+        index = data.indices[segment, k]
+        if index >= 0:
+            output[row, index] = data.scales[segment, k] * column[k]
+
+
+@wp.func
+def planar_inertial_state_entrance_sweep_at(
+    data: PlanarInertialForceAndJVPData, state: int, unused: int
+):
+    """Sweep the entrance motion of one state through the segment tips.
+
+    Args:
+        data: Point terms.
+        state: State index.
+        unused: Index of the single lane per state.
+
+    Returns:
+        None. Writes ``entrance_motion``.
+    """
+    count = data.points.shape[1]
+    velocity = wp.vec3d()
+    acceleration = -data.gravity[0]
+    for segment in range(data.points.shape[0]):
+        data.entrance_motion[state, segment, 0] = velocity
+        data.entrance_motion[state, segment, 1] = acceleration
+        velocity, acceleration = _point_motion(
+            data, state, segment * count + count - 1, velocity, acceleration
+        )
+
+
+@wp.func
+def planar_inertial_state_point_forces_at(
+    data: PlanarInertialForceAndJVPData, state: int, index: int
+):
+    """Evaluate the wrench of one massive point and its projection.
+
+    The wrench is ``F = M eta_dot - ad(eta).T M eta``, moved to the entrance as
+    ``X.T F`` and projected as ``s T.T X.T F``.
+
+    Args:
+        data: Point terms and entrance motion.
+        state: State index.
+        index: Flattened segment and massive point index.
+
+    Returns:
+        None. Writes ``point_force``, ``point_projection`` and
+        ``point_projection_map``.
+    """
+    massive = data.masses.shape[1]
+    segment, point = index // massive, index % massive
+    node = segment * data.points.shape[1] + point
+    velocity, acceleration = _point_motion(
+        data,
+        state,
+        node,
+        data.entrance_motion[state, segment, 0],
+        data.entrance_motion[state, segment, 1],
+    )
+    mass = data.masses[segment, point]
+    moment, x, y = planar_momentum_components(velocity, mass * velocity)
+    force = wp.transpose(data.point_transform[state, node]) * (
+        mass * acceleration + wp.vec3d(moment, x, y)
+    )
+    data.point_force[state, index] = force
+    data.point_projection[state, index] = (
+        wp.transpose(data.point_maps[state, node, _POSE]) * force
+    )
+    data.point_projection_map[state, index] = _projection_map(
+        data.point_state[state, node, _OMEGA], force, data.points[segment, point]
+    )
+
+
+@wp.func
+def planar_inertial_state_wrench_sweep_at(
+    data: PlanarInertialForceAndJVPData, state: int, unused: int
+):
+    """Sweep the entrance wrenches of one state from tip to base.
+
+    The entrance wrench is ``W = sum_p X_p.T F_p + X_tip.T W_next``, and
+    segment coordinate ``e`` receives ``(B e).T`` of the point projections
+    plus ``s_tip T_tip.T X_tip.T W_next``.
+
+    Args:
+        data: Point wrenches.
+        state: State index.
+        unused: Index of the single lane per state.
+
+    Returns:
+        None. Writes ``tip_wrench``, ``tip_projection_map`` and ``force``.
+    """
+    segments = data.points.shape[0]
+    count = data.points.shape[1]
+    massive = data.masses.shape[1]
+    for column in range(data.force.shape[1]):
+        data.force[state, column] = wp.float64(0.0)
+    wrench = wp.vec3d()
+    for offset in range(segments):
+        segment = segments - 1 - offset
+        tip = segment * count + count - 1
+        child = wp.transpose(data.point_transform[state, tip]) * wrench
+        data.tip_wrench[state, segment] = child
+        data.tip_projection_map[state, segment] = _projection_map(
+            data.point_state[state, tip, _OMEGA], child, data.points[segment, count - 1]
+        )
+        projected = wp.transpose(data.point_maps[state, tip, _POSE]) * child
+        wrench = child
+        for point in range(massive):
+            index = segment * massive + point
+            wrench += data.point_force[state, index]
+            projected += data.point_projection[state, index]
+        _project(data, data.force, state, segment, projected)
+
+
+@wp.func
+def planar_inertial_direction_entrance_sweep_at(
+    data: PlanarInertialForceAndJVPData, row: int, unused: int
+):
+    """Sweep the entrance motion variation of one direction row.
+
+    Args:
+        data: Point terms and entrance motion.
+        row: Direction row.
+        unused: Index of the single lane per direction row.
+
+    Returns:
+        None. Writes ``entrance_directions``.
+    """
+    count = data.points.shape[1]
+    state = row // _directions(data)
+    # A fixed base has no motion variation.
+    velocity_direction = wp.vec3d()
+    acceleration_direction = wp.vec3d()
+    for segment in range(data.points.shape[0]):
+        data.entrance_directions[row, segment, 0] = velocity_direction
+        data.entrance_directions[row, segment, 1] = acceleration_direction
+        tip = segment * count + count - 1
+        p, dr, drho = _local_directions(
+            data,
+            state,
+            tip,
+            _strain(data, data.dq, row, segment),
+            _strain(data, data.dv, row, segment),
+            _strain(data, data.da, row, segment),
+        )
+        velocity_direction, acceleration_direction = _point_motion_direction(
+            data,
+            state,
+            tip,
+            data.entrance_motion[state, segment, 0],
+            data.entrance_motion[state, segment, 1],
+            velocity_direction,
+            acceleration_direction,
+            p,
+            dr,
+            drho,
+        )
+
+
+@wp.func
+def planar_inertial_direction_point_forces_at(
+    data: PlanarInertialForceAndJVPData, row: int, index: int
+):
+    """Vary the wrench of one massive point and its projection.
+
+    ``d(F) = M d(eta_dot) - ad(d(eta)).T M eta - ad(eta).T M d(eta)``,
+    ``d(X.T F) = X.T d(F) - ad(p).T X.T F``, and the projection varies as
+    ``s T.T d(X.T F) + s d(T).T X.T F``. The basis column is constant for PCS.
+
+    Args:
+        data: Point terms, entrance motion and point wrenches.
+        row: Direction row.
+        index: Flattened segment and massive point index.
+
+    Returns:
+        None. Writes ``point_force_directions`` and
+        ``point_projection_directions``.
+    """
+    massive = data.masses.shape[1]
+    segment, point = index // massive, index % massive
+    node = segment * data.points.shape[1] + point
+    state = row // _directions(data)
+    xi = _strain(data, data.dq, row, segment)
+    p, dr, drho = _local_directions(
+        data,
+        state,
+        node,
+        xi,
+        _strain(data, data.dv, row, segment),
+        _strain(data, data.da, row, segment),
+    )
+    entrance_velocity = data.entrance_motion[state, segment, 0]
+    entrance_acceleration = data.entrance_motion[state, segment, 1]
+    velocity, acceleration = _point_motion(
+        data, state, node, entrance_velocity, entrance_acceleration
+    )
+    velocity_direction, acceleration_direction = _point_motion_direction(
+        data,
+        state,
+        node,
+        entrance_velocity,
+        entrance_acceleration,
+        data.entrance_directions[row, segment, 0],
+        data.entrance_directions[row, segment, 1],
+        p,
+        dr,
+        drho,
+    )
+    mass = data.masses[segment, point]
+    # The convective wrench is bilinear in the velocity and the momentum.
+    moment, x, y = planar_momentum_components(velocity_direction, mass * velocity)
+    moment2, x2, y2 = planar_momentum_components(velocity, mass * velocity_direction)
+    force_direction = (
+        wp.transpose(data.point_transform[state, node])
+        * (mass * acceleration_direction + wp.vec3d(moment + moment2, x + x2, y + y2))
+        - wp.transpose(_small_adjoint(p)) * data.point_force[state, index]
+    )
+    data.point_force_directions[row, index] = force_direction
+    data.point_projection_directions[row, index] = (
+        wp.transpose(data.point_maps[state, node, _POSE]) * force_direction
+        + data.point_projection_map[state, index] * xi
+    )
+
+
+@wp.func
+def planar_inertial_direction_wrench_sweep_at(
+    data: PlanarInertialForceAndJVPData, row: int, unused: int
+):
+    """Sweep the wrench variations of one direction row from tip to base.
+
+    The tip transport varies as ``X_tip.T d(W_next) - ad(p_tip).T X_tip.T
+    W_next``, and its projection as ``s T_tip.T d(X_tip.T W_next) +
+    s d(T_tip).T X_tip.T W_next``.
+
+    Args:
+        data: Point and tip wrenches with their variations.
+        row: Direction row.
+        unused: Index of the single lane per direction row.
+
+    Returns:
+        None. Writes ``force_jvp``.
+    """
+    segments = data.points.shape[0]
+    count = data.points.shape[1]
+    massive = data.masses.shape[1]
+    state = row // _directions(data)
+    for column in range(data.force_jvp.shape[1]):
+        data.force_jvp[row, column] = wp.float64(0.0)
+    wrench_direction = wp.vec3d()
+    for offset in range(segments):
+        segment = segments - 1 - offset
+        tip = segment * count + count - 1
+        xi = _strain(data, data.dq, row, segment)
+        pose = data.point_maps[state, tip, _POSE]
+        wrench_direction = (
+            wp.transpose(data.point_transform[state, tip]) * wrench_direction
+            - wp.transpose(_small_adjoint(pose * xi))
+            * (data.tip_wrench[state, segment])
+        )
+        projected = (
+            wp.transpose(pose) * wrench_direction
+            + data.tip_projection_map[state, segment] * xi
+        )
+        for point in range(massive):
+            index = segment * massive + point
+            wrench_direction += data.point_force_directions[row, index]
+            projected += data.point_projection_directions[row, index]
+        _project(data, data.force_jvp, row, segment, projected)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_state_terms_kernel(data: PlanarInertialForceAndJVPData):
+    """Launch over ``(E, S * P)``: stage 1, the point terms of each state."""
+    state, node = wp.tid()
+    planar_inertial_state_terms_at(data, state, node)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_state_entrance_sweep_kernel(data: PlanarInertialForceAndJVPData):
+    """Launch over ``(E, 1)``: stage 2, the entrance motion of each state."""
+    state, unused = wp.tid()
+    planar_inertial_state_entrance_sweep_at(data, state, unused)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_state_point_forces_kernel(data: PlanarInertialForceAndJVPData):
+    """Launch over ``(E, S * M)``: stage 3, the point wrenches of each state."""
+    state, index = wp.tid()
+    planar_inertial_state_point_forces_at(data, state, index)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_state_wrench_sweep_kernel(data: PlanarInertialForceAndJVPData):
+    """Launch over ``(E, 1)``: stage 4, the wrenches of each state."""
+    state, unused = wp.tid()
+    planar_inertial_state_wrench_sweep_at(data, state, unused)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_direction_entrance_sweep_kernel(
+    data: PlanarInertialForceAndJVPData,
+):
+    """Launch over ``(E * D, 1)``: stage 5, the entrance motion variations."""
+    row, unused = wp.tid()
+    planar_inertial_direction_entrance_sweep_at(data, row, unused)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_direction_point_forces_kernel(
+    data: PlanarInertialForceAndJVPData,
+):
+    """Launch over ``(E * D, S * M)``: stage 6, the point wrench variations."""
+    row, index = wp.tid()
+    planar_inertial_direction_point_forces_at(data, row, index)
+
+
+@wp.kernel(enable_backward=False)
+def planar_inertial_direction_wrench_sweep_kernel(
+    data: PlanarInertialForceAndJVPData,
+):
+    """Launch over ``(E * D, 1)``: stage 7, the wrench variations."""
+    row, unused = wp.tid()
+    planar_inertial_direction_wrench_sweep_at(data, row, unused)
+
+
+def prepared_planar_inertial_force_and_jvp(
+    recording, batch_size: int, device, directions: int = 1
+) -> Callable[..., None]:
+    """Allocate the planar inertial JVP workspace on the recording constants.
+
+    Args:
+        recording: Fixed-base planar recording, which owns the coordinate maps,
+            quadrature and weighted inertias of the Jet path.
+        batch_size: Number of states.
+        device: Target Warp device.
+        directions: Directions per state.
+
+    Returns:
+        Callable taking ``q, v, a`` of shape ``(E, N)``, ``dq, dv, da`` of
+        shape ``(E * D, N)`` and the pair of force ``(E, N)`` and force
+        variation ``(E * D, N)`` outputs.
+    """
+    segments, count = recording.points.shape
+    massive = recording.masses.shape[1]
+    nodes = segments * count
+    rows = batch_size * directions
+    data = PlanarInertialForceAndJVPData()
+    for name in (
+        "indices",
+        "scales",
+        "reference",
+        "points",
+        "masses",
+        "gravity",
+        "eps",
+    ):
+        setattr(data, name, getattr(recording, name))
+
+    def empty(shape, dtype=wp.vec3d):
+        return wp.empty(shape, dtype=dtype, device=device)
+
+    data.point_transform = empty((batch_size, nodes), wp.mat33d)
+    data.point_state = empty((batch_size, nodes, STATE_FIELDS))
+    data.point_maps = empty((batch_size, nodes, MAP_FIELDS), wp.mat33d)
+    data.entrance_motion = empty((batch_size, segments, 2))
+    data.point_force = empty((batch_size, segments * massive))
+    data.point_projection = empty((batch_size, segments * massive))
+    data.point_projection_map = empty((batch_size, segments * massive), wp.mat33d)
+    data.tip_wrench = empty((batch_size, segments))
+    data.tip_projection_map = empty((batch_size, segments), wp.mat33d)
+    data.entrance_directions = empty((rows, segments, 2))
+    data.point_force_directions = empty((rows, segments * massive))
+    data.point_projection_directions = empty((rows, segments * massive))
+    stages = (
+        (planar_inertial_state_terms_kernel, (batch_size, nodes)),
+        (planar_inertial_state_entrance_sweep_kernel, (batch_size, 1)),
+        (planar_inertial_state_point_forces_kernel, (batch_size, segments * massive)),
+        (planar_inertial_state_wrench_sweep_kernel, (batch_size, 1)),
+        (planar_inertial_direction_entrance_sweep_kernel, (rows, 1)),
+        (planar_inertial_direction_point_forces_kernel, (rows, segments * massive)),
+        (planar_inertial_direction_wrench_sweep_kernel, (rows, 1)),
+    )
+
+    def launch(q, v, a, dq, dv, da, outputs):
+        """Write the inertial force and its variation along every direction.
+
+        Args:
+            q: Configurations.
+            v: Velocities.
+            a: Accelerations.
+            dq: Configuration directions, grouped by state.
+            dv: Velocity directions, grouped by state.
+            da: Acceleration directions, grouped by state.
+            outputs: Inertial force and force variation arrays.
+
+        Returns:
+            None. Writes both output arrays.
+        """
+        data.q, data.v, data.a, data.dq, data.dv, data.da = q, v, a, dq, dv, da
+        data.force, data.force_jvp = outputs
+        for kernel, dim in stages:
+            wp.launch(kernel, dim=dim, inputs=[data])
+
+    return launch
+
+
+__all__ = [
+    "PlanarInertialForceAndJVPData",
+    "planar_inertial_direction_entrance_sweep_at",
+    "planar_inertial_direction_entrance_sweep_kernel",
+    "planar_inertial_direction_point_forces_at",
+    "planar_inertial_direction_point_forces_kernel",
+    "planar_inertial_direction_wrench_sweep_at",
+    "planar_inertial_direction_wrench_sweep_kernel",
+    "planar_inertial_state_entrance_sweep_at",
+    "planar_inertial_state_entrance_sweep_kernel",
+    "planar_inertial_state_point_forces_at",
+    "planar_inertial_state_point_forces_kernel",
+    "planar_inertial_state_terms_at",
+    "planar_inertial_state_terms_kernel",
+    "planar_inertial_state_wrench_sweep_at",
+    "planar_inertial_state_wrench_sweep_kernel",
+    "prepared_planar_inertial_force_and_jvp",
+]

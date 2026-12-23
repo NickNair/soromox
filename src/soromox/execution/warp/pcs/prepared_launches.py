@@ -30,6 +30,8 @@ from .operands import (
     dynamics_operands,
     recorded_dynamics_operands,
 )
+from .planar_inertia_derivatives import prepared_planar_inertial_force_and_jvp
+from .planar_recording import PlanarRecording
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
 
@@ -156,10 +158,13 @@ def dynamics(model, batch_size, device):
 
 
 def inertial_force_and_jvp(model, batch_size, device, directions=1):
-    """Prepare the analytical inertial force JVP of a fixed-base spatial PCS.
+    """Prepare the analytical inertial force JVP of a fixed-base PCS.
+
+    Planar rods use the native SE(2) recurrence on the constants of the planar
+    Jet path. Spatial rods use the SE(3) recurrence shared with GVS.
 
     Args:
-        model: Spatial PCS model with a fixed base.
+        model: Planar or spatial PCS model with a fixed base.
         batch_size: Number of states.
         device: Target Warp device.
         directions: Directions per state, sharing the state terms.
@@ -169,11 +174,15 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
         ``(E * directions, N)`` into supplied arrays.
 
     Raises:
-        NotImplementedError: For planar PCS or a floating base.
+        NotImplementedError: For a floating base.
     """
-    if model.is_planar or model.floating_base:
+    if model.floating_base:
         raise NotImplementedError(
-            "The analytical inertial force JVP supports fixed-base spatial PCS"
+            "The analytical inertial force JVP supports fixed-base PCS"
+        )
+    if model.is_planar:
+        return prepared_planar_inertial_force_and_jvp(
+            PlanarRecording(model, device), batch_size, device, directions
         )
     return prepared_inertial_force_and_jvp(
         recorded_dynamics_operands(model, device), batch_size, device, directions

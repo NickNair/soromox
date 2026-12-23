@@ -13,6 +13,7 @@ import warp as wp
 from numpy.testing import assert_allclose
 
 from soromox.autodiff import custom_jvp_mode
+from soromox.execution.warp import WarpEvaluator
 from soromox.execution.warp.gvs import prepared_launches as gvs_launches
 from soromox.execution.warp.gvs.operands import dynamics_operands
 from soromox.execution.warp.pcs import prepared_launches as pcs_launches
@@ -22,10 +23,12 @@ from soromox.systems import (
     FixedBasisStrainParameterization,
     GVSSegment,
     JointSpec,
+    PlanarPCS,
 )
 from soromox.systems._inertia_derivatives import inertial_force_with_directions
+from soromox.systems.pcs.structures import PlanarPCSStructure
 
-from ..conftest import ModelFactory, _spatial_link
+from ..conftest import ModelFactory, _planar_link, _spatial_link
 
 _PCS_STRAINS = ("kappa_x", "kappa_z", "sigma_x", "sigma_z")
 
@@ -83,8 +86,43 @@ def _constant_strain_gvs() -> GVS:
     )
 
 
+def _planar_model(variant: str, make_planar_pcs_model: ModelFactory) -> PlanarPCS:
+    """Build one fixed-base PlanarPCS case.
+
+    Args:
+        variant: The fixture with curvature and shear, all three strains, or
+            all three strains with an offset tip body on every segment.
+        make_planar_pcs_model: Planar PCS model factory.
+
+    Returns:
+        Model evaluated with JAX for the reference.
+    """
+    if variant == "planar":
+        return make_planar_pcs_model("jax")
+    model = PlanarPCS.from_links(
+        (_planar_link(0.12), _planar_link(0.09)),
+        base_pose=jnp.asarray([0.73, 0.03, -0.02], dtype=jnp.float64),
+        gravity=jnp.asarray([0.2, -9.81], dtype=jnp.float64),
+        structure=PlanarPCSStructure(
+            num_gauss_points=4,
+            strain_components=("kappa_z", "sigma_x", "sigma_y"),
+            scale_rotational_basis_by_length=True,
+        ),
+        backend="jax",
+    )
+    if variant == "planar_tip_inertia":
+        # Angular-first inertia of a 10 g body with an offset center of mass.
+        mass, offset = 0.01, np.array([0.005, 0.002])
+        tip = np.diag([2e-6 + mass * offset @ offset, mass, mass])
+        tip[0, 1:] = tip[1:, 0] = mass * np.array([-offset[1], offset[0]])
+        model = model.update_link_params(
+            tip_inertia=jnp.asarray(np.stack([tip, 0.5 * tip]))
+        )
+    return model
+
+
 def _launch(
-    model: PCS | GVS,
+    model: PCS | GVS | PlanarPCS,
     device: wp.context.Device,
     q: np.ndarray,
     v: np.ndarray,
@@ -96,7 +134,7 @@ def _launch(
     """Evaluate the inertial force and its directions with Warp.
 
     Args:
-        model: Fixed-base spatial PCS or GVS model.
+        model: Fixed-base PlanarPCS, spatial PCS or GVS model.
         device: Warp device.
         q: Configurations, shape ``(E, N)``.
         v: Velocities, shape ``(E, N)``.
@@ -231,6 +269,80 @@ def test_inertial_force_and_jvp_match_jax(
         assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
 
 
+@pytest.mark.parametrize(
+    "variant", ["planar", "planar_all_strains", "planar_tip_inertia"]
+)
+def test_planar_inertial_force_and_jvp_match_jax_and_jets(
+    variant: str,
+    make_planar_pcs_model: ModelFactory,
+    native_warp_device: wp.context.Device,
+) -> None:
+    """The native SE(2) recurrence matches JAX autodiff and the Jet path.
+
+    Args:
+        variant: Strain selection and inertia layout of the planar rod.
+        make_planar_pcs_model: Planar PCS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. Two states share the evaluation of their isolated and mixed
+        directions. The force and every direction column match JAX autodiff
+        and the prepared Jet path on the same quadrature, and acceleration
+        directions reproduce the mass matrix. JAX has no analytical planar
+        recurrence to compare with.
+    """
+    model = _planar_model(variant, make_planar_pcs_model)
+
+    def effort(q: Any, v: Any, a: Any) -> Any:
+        m, c, g = model._assemble_dynamics_terms(q, v)
+        return m @ a + c + g
+
+    n = model.num_velocities
+    samples = [_directions(n, seed) for seed in (6, 7)]
+    q, v, a, dq, dv, da = (
+        np.stack(x) if i < 3 else np.concatenate(x)
+        for i, x in enumerate(zip(*samples, strict=True))
+    )
+    force, force_jvp = _launch(model, native_warp_device, q, v, a, dq, dv, da)
+
+    rows = dq.shape[0] // len(samples)
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=len(samples)
+    ).prepare_dynamics_terms()
+    jet_force, jet_jvp = dyn.prepare_inverse_dynamics_jvp(directions=rows)(
+        *(
+            wp.array(x, dtype=wp.float64, device=native_warp_device)
+            for x in (q, v, dq, dv)
+        ),
+        acceleration=wp.array(a, dtype=wp.float64, device=native_warp_device),
+        d_acceleration=wp.array(da, dtype=wp.float64, device=native_warp_device),
+    )
+    assert_allclose(force, jet_force.numpy(), rtol=1e-12, atol=1e-14)
+    assert_allclose(force_jvp, jet_jvp.numpy(), rtol=1e-12, atol=1e-14)
+
+    for e, (qe, ve, ae, dqe, dve, dae) in enumerate(samples):
+        x = tuple(jnp.asarray(value) for value in (qe, ve, ae))
+        jvp = force_jvp[e * rows : (e + 1) * rows]
+        with custom_jvp_mode(False):
+            mass = model._assemble_dynamics_terms(x[0], x[1])[0]
+            value = effort(*x)
+            autodiff = jax.vmap(lambda d, e, f, x=x: jax.jvp(effort, x, (d, e, f))[1])(
+                *(jnp.asarray(d) for d in (dqe, dve, dae))
+            )
+        assert_allclose(force[e], value, rtol=1e-10, atol=1e-12)
+        assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
+        # DI[0, 0, da] = M da along the acceleration unit directions.
+        assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+
+    # Sharing a state across directions equals one direction per state.
+    single = _per_world(*samples[0])
+    alone = _launch(model, native_warp_device, *single)
+    assert_allclose(alone[1], force_jvp[:rows], rtol=1e-12, atol=1e-14)
+    assert_allclose(
+        alone[0], np.repeat(force[:1], rows, axis=0), rtol=1e-12, atol=1e-14
+    )
+
+
 def test_pcs_matches_constant_strain_gvs_on_identical_grids(
     make_pcs_model: ModelFactory, native_warp_device: wp.context.Device
 ) -> None:
@@ -269,9 +381,14 @@ def test_pcs_matches_constant_strain_gvs_on_identical_grids(
             "fixed strain basis",
         ),
         (lambda pcs, planar, gvs: gvs("jax", floating_base=True), "fixed base"),
-        (lambda pcs, planar, gvs: planar("jax"), "fixed-base spatial PCS"),
+        (
+            lambda pcs, planar, gvs: PlanarPCS.from_links(
+                (_planar_link(0.12),), floating_base=True, backend="jax"
+            ),
+            "fixed-base PCS",
+        ),
     ],
-    ids=["strain_parameterization", "floating_gvs", "planar_pcs"],
+    ids=["strain_parameterization", "floating_gvs", "floating_planar_pcs"],
 )
 def test_inertial_force_and_jvp_reject_unsupported_models(
     build: Callable[..., PCS | GVS],
@@ -281,7 +398,7 @@ def test_inertial_force_and_jvp_reject_unsupported_models(
     make_gvs_model: ModelFactory,
     native_warp_device: wp.context.Device,
 ) -> None:
-    """Strain fields, floating bases and planar rods are reported as unsupported.
+    """Strain fields and floating bases are reported as unsupported.
 
     Args:
         build: Constructs the unsupported model from the factories.
