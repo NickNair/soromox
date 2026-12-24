@@ -14,10 +14,10 @@ from ...common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_derivatives,
     planar_left_jacobian_second_derivatives,
 )
+from ...common.motion_subspace.se2 import body_bias_and_direction
 from ...common.planar_inertia import planar_momentum_components
-from ...common.se2 import (
-    planar_bracket_linear,
-)
+from ...common.se2 import planar_bracket_linear
+from ...derivative_method import DerivativeMethod
 from .common import (
     InertiaAction,
     J,
@@ -48,7 +48,7 @@ class PlanarRodJetData:
         gravity: Gravity in the mount frame, or world frame for a floating base.
         base: Fixed mount pose in angle, x, y order, or None for a floating base.
         eps: Tolerances for the exponential map and its tangent.
-        analytical_motion: Differentiate the convective acceleration of every
+        use_analytical_derivatives: Differentiate the convective acceleration of every
             sample with the analytical SE(2) rule instead of Jet arithmetic.
     """
 
@@ -61,7 +61,7 @@ class PlanarRodJetData:
     gravity: wp.array[wp.vec3d]
     base: wp.array[wp.vec3d]
     eps: wp.array[wp.float64]
-    analytical_motion: bool
+    use_analytical_derivatives: bool
 
 
 @wp.struct
@@ -80,47 +80,53 @@ class _PlanarConstants:
     gravity: wp.array[wp.vec3d]
     base: wp.array[wp.vec3d]
     eps: wp.array[wp.float64]
-    analytical_motion: bool
+    use_analytical_derivatives: bool
 
 
-def state_data(recorder, *, analytical_motion=False):
+def state_data(recorder, *, derivative_method=DerivativeMethod.AUTODIFF):
     """Bind primal geometry directly when differentiating only the state.
 
     Args:
         recorder: Planar recording constants.
-        analytical_motion: Use the analytical SE(2) rule for local motion.
+        derivative_method: Rule for the planar convective acceleration.
 
     Returns:
         A descriptor sharing all existing physical arrays.
     """
     rod = _PlanarConstants()
     for name in _PlanarConstants.vars:
-        if name != "analytical_motion":
+        if name != "use_analytical_derivatives":
             setattr(rod, name, getattr(recorder, name))
-    rod.analytical_motion = analytical_motion
+    rod.use_analytical_derivatives = (
+        DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL
+    )
     return rod
 
 
-def model_data(recorder, parameters, *, bindings=None, analytical_motion=False):
+def model_data(
+    recorder, parameters, *, bindings=None, derivative_method=DerivativeMethod.AUTODIFF
+):
     """Bind the same segment geometry and masses used by the planar recorder.
 
     Args:
         recorder: Planar recorder that owns the constant arrays.
         parameters: Optional physical lengths and mass operands.
         bindings: Optional list collecting deferred planar conversions.
-        analytical_motion: Use the analytical SE(2) rule for local motion.
+        derivative_method: Rule for the planar convective acceleration.
 
     Returns:
         Planar rod data referencing the existing device arrays.
     """
     rod = PlanarRodJetData()
     for name in PlanarRodJetData.vars:
-        if name not in ("scales", "points", "masses", "analytical_motion"):
+        if name not in ("scales", "points", "masses", "use_analytical_derivatives"):
             setattr(rod, name, getattr(recorder, name))
     rod.scales, rod.points, rod.masses = recorder.prepare_physical_operands(
         parameters, jets=True, bindings=bindings
     )
-    rod.analytical_motion = analytical_motion
+    rod.use_analytical_derivatives = (
+        DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL
+    )
     return rod
 
 
@@ -226,84 +232,35 @@ def _planar_parts(vector: J.vec3):
     Returns:
         Value and direction in angular, x, y order.
     """
-    value, direction = wp.vec3d(), wp.vec3d()
-    for row in range(3):
-        entry = vector[row]
-        value[row] = entry.value
-        direction[row] = entry.grad[0]
-    return value, direction
-
-
-@wp.func
-def _bracket_value(a: wp.vec3d, b: wp.vec3d) -> wp.vec3d:
-    """Evaluate the planar twist bracket of two FP64 twists.
-
-    Args:
-        a: First planar twist.
-        b: Second planar twist.
-
-    Returns:
-        Lie bracket with a zero angular component.
-    """
-    x, y = planar_bracket_linear(a, b)
-    return wp.vec3d(wp.float64(0.0), x, y)
+    return (
+        wp.vec3d(vector[0].value, vector[1].value, vector[2].value),
+        wp.vec3d(vector[0].grad[0], vector[1].grad[0], vector[2].grad[0]),
+    )
 
 
 @wp.func
 def convective_motion_jet(
-    x: J.vec3, rate: J.vec3, tanc: J.scalar, coeff: RotationJacobianCoefficients
+    x: J.vec3, rate: J.vec3, coefficients: RotationJacobianCoefficients
 ):
-    """Evaluate the convective acceleration with the analytical SE(2) rule.
-
-    In the sample frame, the convective acceleration is the time derivative of
-    the right Jacobian applied to the rate, ``dt [x, [x, r]] - dc [x, r] +
-    tanc [r, [x, r]]``, where ``dc`` and ``dt`` are the time derivatives of cosc
-    and tanc and ``ad(r) r = 0``. The rule differentiates each term along the
-    direction of ``x`` and ``r`` and reuses the rotation coefficients shared by
-    all directions of a state, so it needs no frame transport.
+    """Wrap the analytical SE(2) body bias in the incoming Jet direction.
 
     Args:
-        x: Integrated twist.
+        x: Integrated planar twist.
         rate: Time derivative of the twist.
-        tanc: Tanc coefficient of the right Jacobian and its direction.
-        coeff: Rotation coefficients, slopes and second derivatives at ``x``.
+        coefficients: Rotation values and slopes shared with the tangent.
 
     Returns:
         Convective acceleration in the sample frame.
     """
     omega, omega_direction = _planar_parts(x)
-    r, r_direction = _planar_parts(rate)
-    two = wp.float64(2.0)
-    z = omega[0]
-    angle_sq_direction = two * z * omega_direction[0]
-    speed = two * z * r[0]
-    speed_direction = two * (omega_direction[0] * r[0] + z * r_direction[0])
-    slopes = coeff.slopes
-    second = coeff.second_derivatives
-    dc = slopes[0] * speed
-    dt = slopes[1] * speed
-    dc_direction = second[0] * angle_sq_direction * speed + slopes[0] * speed_direction
-    dt_direction = second[1] * angle_sq_direction * speed + slopes[1] * speed_direction
-    cross = _bracket_value(omega, r)
-    cross_direction = _bracket_value(omega_direction, r) + _bracket_value(
-        omega, r_direction
-    )
-    first = _bracket_value(omega, cross)
-    first_direction = _bracket_value(omega_direction, cross) + _bracket_value(
-        omega, cross_direction
-    )
-    last = _bracket_value(r, cross)
-    last_direction = _bracket_value(r_direction, cross) + _bracket_value(
-        r, cross_direction
-    )
-    value = dt * first - dc * cross + tanc.value * last
-    direction = (
-        dt_direction * first
-        + dt * first_direction
-        - dc_direction * cross
-        - dc * cross_direction
-        + tanc.grad[0] * last
-        + tanc.value * last_direction
+    omega_dot, omega_dot_direction = _planar_parts(rate)
+    value, direction = body_bias_and_direction(
+        omega,
+        omega_dot,
+        omega_direction,
+        omega_dot_direction,
+        coefficients.values,
+        coefficients.slopes,
     )
     return J.make_vec3(
         J.directional(value[0], direction[0]),
@@ -334,7 +291,7 @@ def rotation_coefficients(angle: wp.float64, cutoff: wp.float64, with_rates: boo
     Args:
         angle: Integrated planar rotation.
         cutoff: Small angle threshold.
-        with_rates: Include second derivatives for convective acceleration.
+        with_rates: Include second derivatives for the Jet bias calculation.
             Pose and body tangent evaluation only require the first derivatives.
 
     Returns:
@@ -370,7 +327,9 @@ def _cache_rotation_coefficients(
     length = as_jet(model.points[i, p]).value
     z = length * (segment_strain(model, q, row, i)[0].value + model.reference[i][0])
     cache[state, i, p] = rotation_coefficients(
-        z, length * wp.max(model.eps[0], model.eps[1]), True
+        z,
+        length * wp.max(model.eps[0], model.eps[1]),
+        not model.use_analytical_derivatives,
     )
 
 
@@ -407,7 +366,9 @@ def _segment_motion(
     if cache:
         coeff = cache[environment // (q.shape[0] // cache.shape[0]), i, p]
     else:
-        coeff = rotation_coefficients(z.value, cutoff, True)
+        coeff = rotation_coefficients(
+            z.value, cutoff, not model.use_analytical_derivatives
+        )
     pose, tangent, tanc = segment_step(x, length, coeff)
     # Recover the signed planar rotation from the same sinc and cosc.
     sine = z.value * coeff.values[0]
@@ -425,8 +386,8 @@ def _segment_motion(
         J.make_vec3(zero, s, c),
     )
     bias = J.vec3()
-    if model.analytical_motion:
-        bias = convective_motion_jet(x, rate, tanc, coeff)
+    if model.use_analytical_derivatives:
+        bias = convective_motion_jet(x, rate, coeff)
     else:
         # Time derivative of the right Jacobian applied to rate. ad(rate) rate = 0.
         dz2 = wp.float64(2.0) * z.value * z.grad[0]

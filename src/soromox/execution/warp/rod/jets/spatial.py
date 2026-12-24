@@ -15,9 +15,10 @@ from ...common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_second_derivatives,
 )
 from ...common.magnus import magnus_node, magnus_weights
-from ...common.motion_subspace.se3 import local_motion_and_directions
+from ...common.motion_subspace.se3 import body_motion_and_directions
 from ...common.se3 import Vec6d
 from ...common.spatial import spatial_momentum_components
+from ...derivative_method import DerivativeMethod
 from ..basis import _basis_slot_value
 from ..strain import RodStrainData, profile
 from .common import (
@@ -72,7 +73,7 @@ class RodJetData:
         weighted_masses: Weighted diagonal or full spatial inertias at mass samples.
         gravity: Root gravity in spatial coordinates.
         strain: Coefficients and coordinate maps for nonlinear strain fields.
-        analytical_motion: Differentiate the local motion of every joint and cell
+        use_analytical_derivatives: Differentiate the local motion of every joint and cell
             with the analytical SE(3) rule instead of Jet arithmetic.
     """
 
@@ -94,7 +95,7 @@ class RodJetData:
     weighted_masses: wp.array2d[J.scalar]
     gravity: wp.array[wp.float64]
     strain: RodStrainData
-    analytical_motion: bool
+    use_analytical_derivatives: bool
 
 
 @wp.func
@@ -717,12 +718,50 @@ def _spatial_parts(vector: SpatialVectorJet):
     Returns:
         Value and direction in angular, linear order.
     """
-    value, direction = Vec6d(), Vec6d()
-    for row in range(6):
-        entry = component(vector, row)
-        value[row] = entry.value
-        direction[row] = entry.grad[0]
-    return value, direction
+    return (
+        Vec6d(
+            vector.w[0].value,
+            vector.w[1].value,
+            vector.w[2].value,
+            vector.u[0].value,
+            vector.u[1].value,
+            vector.u[2].value,
+        ),
+        Vec6d(
+            vector.w[0].grad[0],
+            vector.w[1].grad[0],
+            vector.w[2].grad[0],
+            vector.u[0].grad[0],
+            vector.u[1].grad[0],
+            vector.u[2].grad[0],
+        ),
+    )
+
+
+@wp.func
+def _weight_parts(weights: _AdjointPolynomialWeights):
+    """Split the right tangent coefficients into values and directions.
+
+    Args:
+        weights: Reduced polynomial coefficients or their time derivatives.
+
+    Returns:
+        Two vectors ordered as A, A², L A and L A².
+    """
+    return (
+        wp.vec4d(
+            weights.first.value,
+            weights.second.value,
+            weights.lower_first.value,
+            weights.lower_second.value,
+        ),
+        wp.vec4d(
+            weights.first.grad[0],
+            weights.second.grad[0],
+            weights.lower_first.grad[0],
+            weights.lower_second.grad[0],
+        ),
+    )
 
 
 @wp.func
@@ -755,52 +794,46 @@ def local_motion_jets(
     x: SpatialVectorJet,
     xd: SpatialVectorJet,
     xdd: SpatialVectorJet,
-    inverse: _AdjointPolynomialWeights,
+    tangent: _AdjointPolynomialWeights,
+    rate: _AdjointPolynomialWeights,
     with_bias: bool,
 ):
-    """Evaluate the local motion and bias with the analytical SE(3) rule.
-
-    With ``T`` the left tangent of ``x``, the proximal local velocity is
-    ``r = T xd`` and the acceleration bias ``rho = T xdd + Td xd``.
-    ``local_motion_and_directions`` evaluates them with their directions along
-    the directions of ``x``, ``xd`` and ``xdd``, and skips the bias unless it is
-    requested. Jet transport by the inverse adjoint
-    ``X`` then adds ``d(X) r = -X ad(T d(x)) r`` once. ``X r`` equals
-    ``J_r(x) xd`` and ``X rho`` equals the time derivative of ``J_r(x) xd``,
-    because the rotation of the frame contributes ``-ad(X r) X r = 0``.
+    """Reuse the right tangent and its rate for analytical SE(3) motion.
 
     Args:
         x: Integrated twist.
         xd: Time derivative of the twist.
         xdd: Acceleration bias of the twist.
-        inverse: Inverse adjoint weights of ``x``.
-        with_bias: Whether to transport the acceleration bias.
+        tangent: Right tangent weights used to transport the local columns.
+        rate: Time derivative of the tangent weights.
+        with_bias: Whether to evaluate the acceleration bias.
 
     Returns:
-        Motion and acceleration bias in the cell frame. The bias is zero unless
-        requested.
+        Body motion and bias with the incoming Jet direction.
     """
     omega, omega_direction = _spatial_parts(x)
     omega_dot, omega_dot_direction = _spatial_parts(xd)
     omega_ddot, omega_ddot_direction = _spatial_parts(xdd)
-    velocity, velocity_direction, acceleration, acceleration_direction = (
-        local_motion_and_directions(
+    weights, weights_direction = _weight_parts(tangent)
+    weights_dot, weights_dot_direction = _weight_parts(rate)
+    velocity, acceleration, velocity_direction, acceleration_direction = (
+        body_motion_and_directions(
             omega,
             omega_dot,
             omega_ddot,
+            weights,
+            weights_dot,
             omega_direction,
             omega_dot_direction,
             omega_ddot_direction,
+            weights_direction,
+            weights_dot_direction,
             with_bias,
         )
     )
-    motion = transport_column(x, _spatial_jet(velocity, velocity_direction), inverse)
-    bias = SpatialVectorJet()
-    if with_bias:
-        bias = transport_column(
-            x, _spatial_jet(acceleration, acceleration_direction), inverse
-        )
-    return motion, bias
+    return _spatial_jet(velocity, velocity_direction), _spatial_jet(
+        acceleration, acceleration_direction
+    )
 
 
 @wp.func
@@ -843,8 +876,10 @@ def transform_cell(
     inverse, tangent, rate = transport_weights(x, xd)
     if slot < 4:
         bias = SpatialVectorJet()
-        if model.analytical_motion:
-            motion, bias = local_motion_jets(x, xd, xdd, inverse, slot < 0 or slot == 3)
+        if model.use_analytical_derivatives:
+            motion, bias = local_motion_jets(
+                x, xd, xdd, tangent, rate, slot < 0 or slot == 3
+            )
         else:
             # The local velocity is J_r(x) xd. Differentiate its two brackets
             # and the coefficients separately to obtain the convective bias.
@@ -1351,20 +1386,22 @@ def physical_operand(parameters, name, default):
     return x
 
 
-def model_data(recorder, parameters, *, analytical_motion=False):
+def model_data(recorder, parameters, *, derivative_method=DerivativeMethod.AUTODIFF):
     """Bind immutable topology and the current physical arrays.
 
     Args:
         recorder: Spatial dynamics recorder that owns the topology.
         parameters: Optional prepared physical operands.
-        analytical_motion: Use the analytical SE(3) rule for local motion.
+        derivative_method: Rule for spatial velocity and acceleration bias.
 
     Returns:
         Rod descriptor with directions on physical operands.
     """
     m = RodJetData()
     m.floating, m.cells, m.points = recorder.floating, recorder.cells, recorder.points
-    m.analytical_motion = analytical_motion
+    m.use_analytical_derivatives = (
+        DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL
+    )
     m.gravity, m.strain = recorder.gravity, recorder.strain
     arrays = recorder.arrays
     for name in RodJetData.vars:

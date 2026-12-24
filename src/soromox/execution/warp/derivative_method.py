@@ -9,6 +9,8 @@ class DerivativeMethod(Enum):
     The operation itself fixes the direction of differentiation through
     ``prepare_jvp`` or ``prepare_vjp``. This selection is internal until the
     analytical rules cover the corresponding public operations.
+    Only dynamics, inverse dynamics and acceleration use local motion bias.
+    Inertia products, kinetic energy and recorded VJPs reject ANALYTICAL.
 
     Attributes:
         AUTODIFF: Differentiate every stage with Warp Jets or the recorded tape.

@@ -358,18 +358,22 @@ def _bind_group(owner, group, rows, operation=None):
 class PreparedDynamicsJVP:
     """Bind physical inputs and one dynamics workspace per distinct batch row layout."""
 
-    def __init__(self, dynamics, directions, include_inertia, method):
+    def __init__(self, dynamics, directions, include_inertia, *, derivative_method):
         self.directions = PhysicalDirections(dynamics.owner, directions)
         self.children = None
         if dynamics.owner._rods:
             # Every rod receives the selection before the group is launched.
             self.children = [
-                PreparedDynamicsJVP(op, directions, include_inertia, method)
+                PreparedDynamicsJVP(
+                    op, directions, include_inertia, derivative_method=derivative_method
+                )
                 for op in dynamics._children
             ]
         else:
             self.kernel = dynamics._prepare_jvp(
-                dynamics._direction_rows(directions), include_inertia, method=method
+                dynamics._direction_rows(directions),
+                include_inertia,
+                derivative_method=derivative_method,
             )
 
     def __call__(self, q, v, *, dq=None, dv=None, parameters=None, dparameters=None):
@@ -516,7 +520,10 @@ class DynamicsEvaluator:
                 overlapping calls.
         """
         return PreparedDynamicsJVP(
-            self, directions, include_inertia, DerivativeMethod(derivative_method)
+            self,
+            directions,
+            include_inertia,
+            derivative_method=DerivativeMethod(derivative_method),
         )
 
     def prepare_material_jacobian(
@@ -549,16 +556,20 @@ class DynamicsEvaluator:
 
         Args:
             directions: Consecutive seed rows per state.
-            derivative_method: Internal selection of the local motion rule.
+            derivative_method: Only autodiff supports inertia derivatives.
 
         Returns:
-            A callable accepting q, x, dq and optional dx. It returns M x per
-            state and (dM) x + M dx per direction, reusing its output buffers.
+            A callable accepting q, x and keyword directions dq and dx.
+            It returns M x per state and (dM) x + M dx per direction in
+            reusable buffers.
             Omit dx to obtain (dM) x alone.
         """
-        return InertiaActionJVP(
-            self, self._direction_rows(directions), DerivativeMethod(derivative_method)
-        )
+        if DerivativeMethod(derivative_method) is not DerivativeMethod.AUTODIFF:
+            raise NotImplementedError(
+                "prepare_inertia_action_jvp requires an inertia derivative. "
+                "The analytical local motion rule only contributes to velocity bias."
+            )
+        return InertiaActionJVP(self, self._direction_rows(directions))
 
     def prepare_inverse_dynamics_jvp(
         self,
@@ -573,13 +584,15 @@ class DynamicsEvaluator:
             derivative_method: Internal selection of the local motion rule.
 
         Returns:
-            A callable accepting q, v, a and optional directions dq, dv and da.
+            A callable accepting q, v, a and keyword directions dq, dv and da.
             It returns M a + bias + gravity and its directions in reusable arrays.
             Supply passive_force and dpassive_force to include passive effort
             as in model.inverse_dynamics.
         """
         return InverseDynamicsJVP(
-            self, self._direction_rows(directions), DerivativeMethod(derivative_method)
+            self,
+            self._direction_rows(directions),
+            derivative_method=DerivativeMethod(derivative_method),
         )
 
     def prepare_kinetic_energy_jvp(
@@ -592,15 +605,19 @@ class DynamicsEvaluator:
 
         Args:
             directions: Consecutive seed rows per state.
-            derivative_method: Internal selection of the local motion rule.
+            derivative_method: Only autodiff supports inertia derivatives.
 
         Returns:
-            A callable accepting q, v, dq, dv and returning one energy per
-            state and one scalar per direction in reusable arrays.
+            A callable accepting q, v and keyword directions dq and dv.
+            It returns one energy per state and one scalar per direction
+            in reusable arrays.
         """
-        return KineticEnergyJVP(
-            self, self._direction_rows(directions), DerivativeMethod(derivative_method)
-        )
+        if DerivativeMethod(derivative_method) is not DerivativeMethod.AUTODIFF:
+            raise NotImplementedError(
+                "prepare_kinetic_energy_jvp requires an inertia derivative. "
+                "The analytical local motion rule only contributes to velocity bias."
+            )
+        return KineticEnergyJVP(self, self._direction_rows(directions))
 
     def prepare_acceleration_jvp(
         self,
@@ -610,7 +627,7 @@ class DynamicsEvaluator:
     ) -> AccelerationJVP:
         """Prepare forward dynamics and its derivatives for a dense batch.
 
-        Call the result with the same ``q, v, dq, dv`` as ``prepare_jvp``
+        Call the result with ``q, v`` and keyword directions ``dq, dv``
         and supply ``applied_force`` and ``dapplied_force`` by keyword.
         The applied force is actuation plus external force minus passive force.
         The solver includes bias and gravity and requires a positive definite
@@ -626,14 +643,16 @@ class DynamicsEvaluator:
             direction. Its two output arrays are reused on subsequent calls.
         """
         rows = self._direction_rows(directions)
-        return AccelerationJVP(self, rows, DerivativeMethod(derivative_method))
+        return AccelerationJVP(
+            self, rows, derivative_method=DerivativeMethod(derivative_method)
+        )
 
     def _prepare_jvp(
         self,
         rows,
         include_inertia,
         *,
-        method=DerivativeMethod.AUTODIFF,
+        derivative_method=DerivativeMethod.AUTODIFF,
         action=None,
         primal=None,
         action_only=False,
@@ -643,7 +662,7 @@ class DynamicsEvaluator:
         Args:
             rows: Total number of direction rows.
             include_inertia: Whether to project the entire inertia matrix.
-            method: Local motion rule bound into every Jet descriptor.
+            derivative_method: Local motion rule bound into every Jet descriptor.
             action: Optional generalized vector and its directions.
             primal: Optional terms and solve for implicit derivatives.
             action_only: Project M x alone, skipping bias and gravity.
@@ -669,14 +688,15 @@ class DynamicsEvaluator:
                 )
                 for _ in range(2)
             )
-        analytical = method is DerivativeMethod.ANALYTICAL
         state_data = None
         if self.owner.model.is_planar:
             recorder, kernels = self.owner._planar_recording, planar_jets
-            state_data = partial(kernels.state_data, analytical_motion=analytical)
+            state_data = partial(
+                kernels.state_data, derivative_method=derivative_method
+            )
         else:
             recorder, kernels = self.owner._recorders[0], spatial_jets
-        model_data = partial(kernels.model_data, analytical_motion=analytical)
+        model_data = partial(kernels.model_data, derivative_method=derivative_method)
         return DynamicsJVP(
             recorder,
             self._q,

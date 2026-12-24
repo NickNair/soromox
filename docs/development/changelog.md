@@ -16,11 +16,10 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Changed
 
-- Warp Jet derivatives can compose the analytical SE(2) and SE(3) local motion
-  rules for PlanarPCS, PCS and GVS, verified against the Jet path, JAX and Warp
-  reverse mode. Jets remain the default because the local motion is a small
-  share of the derivative cost
-  ([PR #336](https://github.com/phi-lab-research/soromox/pull/336)).
+- Warp Jets can propagate analytical local motion derivatives through
+  dynamics, inverse dynamics and acceleration for PlanarPCS, PCS and GVS.
+  Autodiff remains the default
+  ([#336](https://github.com/phi-lab-research/soromox/pull/336)).
 
 ### Performance
 
