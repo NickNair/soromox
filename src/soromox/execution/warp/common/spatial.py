@@ -125,6 +125,20 @@ def _flattened_matrix_transpose_action(
 
 
 @wp.func
+def _rotate_spatial_vector(rotation: wp.mat33d, x: Vec6d) -> Vec6d:
+    """Change the axes of the angular and linear parts at a common origin."""
+    angular = rotation * wp.vec3d(x[0], x[1], x[2])
+    linear = rotation * wp.vec3d(x[3], x[4], x[5])
+    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+
+
+@wp.func
+def _swap_halves(x: Vec6d) -> Vec6d:
+    """Exchange the angular and linear parts to apply a transposed tangent."""
+    return Vec6d(x[3], x[4], x[5], x[0], x[1], x[2])
+
+
+@wp.func
 def _rotate_spatial_to_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
     """Rotate a body-frame spatial vector into the inertial frame.
 

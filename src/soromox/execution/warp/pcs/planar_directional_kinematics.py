@@ -7,12 +7,10 @@ import warp as wp
 
 from soromox.execution.warp.common.se2 import (
     _constant_strain_operators,
+    _rotate_planar_vector,
     planar_pose_step,
 )
-from soromox.execution.warp.common.so2 import (
-    _rotate_vector,
-    _rotate_vector_transpose,
-)
+from soromox.execution.warp.common.so2 import _rotate_vector_transpose
 from soromox.execution.warp.pcs.planar_kinematics import (
     planar_pose_segment_states_kernel,
 )
@@ -196,12 +194,7 @@ def planar_pose_twist_samples_kernel(
         )
         + local_velocity
     )
-    inertial_linear = _rotate_vector(pose[0], wp.vec2d(body_twist[1], body_twist[2]))
-    inertial_twist = wp.vec3d(
-        body_twist[0],
-        inertial_linear[0],
-        inertial_linear[1],
-    )
+    inertial_twist = _rotate_planar_vector(pose[0], body_twist)
     row = int(0)
     while row < PLANAR_DIM:
         poses[environment, sample, row] = pose[row]

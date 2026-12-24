@@ -32,6 +32,7 @@ from soromox.execution.warp.common.floating_base import (
     _root_gravity,
     _root_motion,
     _root_rotation,
+    _root_rotation_direction,
 )
 from soromox.execution.warp.common.joints import (
     _joint_basis_column,
@@ -53,13 +54,18 @@ from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
     _angular_dot,
-    _forward_coefficients,
+    _exponential_blocks,
     _left_action,
     _left_total_derivative_action,
-    _translation,
+    _transport_motion,
+    _transport_wrench,
 )
-from soromox.execution.warp.common.so3 import _rotation_entry
-from soromox.execution.warp.common.spatial import momentum_wrench
+from soromox.execution.warp.common.spatial import (
+    _load_spatial_vector,
+    _rotate_spatial_vector,
+    _swap_halves,
+    momentum_wrench,
+)
 from soromox.execution.warp.common.spatial_inertia import spatial_mass_action
 from soromox.execution.warp.rod.cell import (
     _ALPHA,
@@ -75,7 +81,7 @@ from soromox.execution.warp.rod.cell import (
 )
 from soromox.execution.warp.rod.operands import FloatingRodOperands, RodOperands
 
-from .common import direction_rows, prepare_launch
+from .inverse_dynamics import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -300,54 +306,6 @@ def _cell_rates(
 
 
 @wp.func
-def _node_transform(omega: Vec6d):
-    """Compute the two blocks needed for motion and wrench transport.
-
-    Args:
-        omega: Integrated twist.
-
-    Returns:
-        Inverse rotation and translation in proximal axes.
-    """
-    rotation = wp.vec3d(omega[0], omega[1], omega[2])
-    angle_sq = wp.dot(rotation, rotation)
-    coefficients = _forward_coefficients(angle_sq)
-    translation = _translation(
-        rotation, wp.vec3d(omega[3], omega[4], omega[5]), coefficients
-    )
-    inverse = wp.mat33d()
-    for row in range(3):
-        for column in range(3):
-            inverse[row, column] = _rotation_entry(
-                rotation, angle_sq, coefficients, column, row
-            )
-    return inverse, translation
-
-
-@wp.func
-def _transport(rotation: wp.mat33d, translation: wp.vec3d, x: Vec6d) -> Vec6d:
-    """Apply the inverse adjoint X to motion using the two pose blocks."""
-    w = wp.vec3d(x[0], x[1], x[2])
-    u = wp.vec3d(x[3], x[4], x[5])
-    linear = rotation * (u - wp.cross(translation, w))
-    angular = rotation * w
-    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
-
-
-@wp.func
-def _transport_wrench(
-    data: SpatialInertialForceAndJVPData, state: int, node: int, x: Vec6d
-) -> Vec6d:
-    """Apply X.T to a wrench, including the moment of the translated force."""
-    rotation = wp.transpose(data.node_rotation[state, node])
-    force = rotation * wp.vec3d(x[3], x[4], x[5])
-    moment = rotation * wp.vec3d(x[0], x[1], x[2]) + wp.cross(
-        data.node_translation[state, node], force
-    )
-    return Vec6d(moment[0], moment[1], moment[2], force[0], force[1], force[2])
-
-
-@wp.func
 def inertial_state_terms_at(
     data: SpatialInertialForceAndJVPData, state: int, node: int
 ):
@@ -427,8 +385,8 @@ def inertial_state_terms_at(
         * _angular_dot(omega, omega_dot)
         * spatial_left_jacobian_derivatives(angle_sq)
     )
-    inverse, translation = _node_transform(omega)
-    data.node_rotation[state, node] = inverse
+    rotation, translation = _exponential_blocks(omega)
+    data.node_rotation[state, node] = wp.transpose(rotation)
     data.node_translation[state, node] = translation
     data.node_state[state, node, _OMEGA] = omega
     data.node_state[state, node, _OMEGA_DOT] = omega_dot
@@ -540,48 +498,12 @@ def inertial_direction_terms_at(
 
 
 @wp.func
-def _rotate(rotation: wp.mat33d, x: Vec6d):
-    """Change the axes of the angular and linear parts at a common origin."""
-    angular = rotation * wp.vec3d(x[0], x[1], x[2])
-    linear = rotation * wp.vec3d(x[3], x[4], x[5])
-    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
-
-
-@wp.func
-def _base_vector(x: wp.array2d[wp.float64], row: int):
-    """Load a world velocity, acceleration or variation."""
-    return Vec6d(x[row, 0], x[row, 1], x[row, 2], x[row, 3], x[row, 4], x[row, 5])
-
-
-@wp.func
-def _rotation_direction(data: SpatialInertialForceAndJVPData, state: int, row: int):
-    """Body angular variation of a normalized scalar-last quaternion.
-
-    The imaginary part of 2 * inverse(q) * dq includes the derivative
-    of normalization. At zero use the rotation helper's identity fallback.
-    """
-    q, dq = data.q, data.dq
-    xyz = wp.vec3d(q[state, 0], q[state, 1], q[state, 2])
-    w = q[state, 3]
-    norm_sq = wp.dot(xyz, xyz) + w * w
-    result = Vec6d()
-    if norm_sq > wp.float64(0.0):
-        dxyz = wp.vec3d(dq[row, 0], dq[row, 1], dq[row, 2])
-        angle = (wp.float64(2.0) / norm_sq) * (
-            w * dxyz - dq[row, 3] * xyz - wp.cross(xyz, dxyz)
-        )
-        for k in range(3):
-            result[k] = angle[k]
-    return result
-
-
-@wp.func
 def _root_state(data: SpatialInertialForceAndJVPData, state: int, rotation: wp.mat33d):
     """Combine world acceleration and gravity before adding the rotating-frame bias."""
     velocity, bias = _root_motion(rotation, data.v, state)
-    acceleration = _rotate(rotation, _base_vector(data.a, state)) - _root_gravity(
-        rotation, data.gravity
-    )
+    acceleration = _rotate_spatial_vector(
+        rotation, _load_spatial_vector(data.a, state)
+    ) - _root_gravity(rotation, data.gravity)
     return velocity, acceleration, bias
 
 
@@ -622,10 +544,10 @@ def inertial_state_chain_at(
         translation = data.node_translation[state, node]
         r = data.node_state[state, node, _VELOCITY]
         rho = data.node_state[state, node, _ACCELERATION]
-        acceleration = _transport(
+        acceleration = _transport_motion(
             inverse, translation, acceleration + rho + _ad_action(velocity, r)
         )
-        velocity = _transport(inverse, translation, velocity + r)
+        velocity = _transport_motion(inverse, translation, velocity + r)
         force = Vec6d()
         item = data.chain[slot][1]
         if item >= 0:
@@ -639,12 +561,14 @@ def inertial_state_chain_at(
     for offset in range(nodes):
         node = data.chain[nodes - 1 - offset][0]
         wrench = _transport_wrench(
-            data, state, node, wrench + data.node_motion[state, node, _FORCE]
+            data.node_rotation[state, node],
+            data.node_translation[state, node],
+            wrench + data.node_motion[state, node, _FORCE],
         )
         data.node_motion[state, node, _WRENCH] = wrench
     if data.floating:
         data.root_wrench[state] = wrench
-        world = _rotate(wp.transpose(rotation), wrench)
+        world = _rotate_spatial_vector(wp.transpose(rotation), wrench)
         for k in range(6):
             data.force[state, k] = world[k]
 
@@ -686,14 +610,14 @@ def inertial_direction_chain_at(
     angle = Vec6d()
     if data.floating:
         rotation = _root_rotation(data.q, state)
-        angle = _rotation_direction(data, state, row)
+        angle = _root_rotation_direction(data.q, data.dq, state, row)
         velocity, rotated, bias = _root_state(data, state, rotation)
         acceleration = rotated + bias
-        velocity_direction = _rotate(rotation, _base_vector(data.dv, row)) - _ad_action(
-            angle, velocity
-        )
-        acceleration_direction = _rotate(
-            rotation, _base_vector(data.da, row)
+        velocity_direction = _rotate_spatial_vector(
+            rotation, _load_spatial_vector(data.dv, row)
+        ) - _ad_action(angle, velocity)
+        acceleration_direction = _rotate_spatial_vector(
+            rotation, _load_spatial_vector(data.da, row)
         ) - _ad_action(angle, rotated)
         # Differentiate -omega x u in the moving base frame.
         omega = wp.vec3d(velocity[0], velocity[1], velocity[2])
@@ -730,10 +654,12 @@ def inertial_direction_chain_at(
             + _ad_action(velocity, dr)
             - _ad_action(p, entry_acceleration)
         )
-        velocity = _transport(inverse, translation, entry_velocity)
-        acceleration = _transport(inverse, translation, entry_acceleration)
-        velocity_direction = _transport(inverse, translation, entry_velocity_direction)
-        acceleration_direction = _transport(
+        velocity = _transport_motion(inverse, translation, entry_velocity)
+        acceleration = _transport_motion(inverse, translation, entry_acceleration)
+        velocity_direction = _transport_motion(
+            inverse, translation, entry_velocity_direction
+        )
+        acceleration_direction = _transport_motion(
             inverse, translation, entry_acceleration_direction
         )
         force_direction = Vec6d()
@@ -757,23 +683,19 @@ def inertial_direction_chain_at(
         wrench = data.node_motion[state, node, _WRENCH]
         # momentum_wrench(p, W) = -ad(p).T W.
         wrench_direction = _transport_wrench(
-            data, state, node, wrench_direction + data.node_force_directions[row, node]
+            data.node_rotation[state, node],
+            data.node_translation[state, node],
+            wrench_direction + data.node_force_directions[row, node],
         ) + momentum_wrench(data.node_directions[row, node, _POSE_DIRECTION], wrench)
         data.node_force_directions[row, node] = wrench_direction
     if data.floating:
         # Both the accumulated wrench and its world axes vary.
-        world = _rotate(
+        world = _rotate_spatial_vector(
             wp.transpose(rotation),
             wrench_direction + _ad_action(angle, data.root_wrench[state]),
         )
         for k in range(6):
             data.force_jvp[row, k] = world[k]
-
-
-@wp.func
-def _swap_halves(x: Vec6d) -> Vec6d:
-    """Exchange the angular and linear parts to apply a transposed tangent."""
-    return Vec6d(x[3], x[4], x[5], x[0], x[1], x[2])
 
 
 @wp.kernel(enable_backward=False)

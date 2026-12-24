@@ -1,17 +1,29 @@
-"""Matrix-free PCS inertial-Jacobian product tests."""
+"""PCS kinematics and inverse dynamics derivatives."""
 
 from __future__ import annotations
 
 from typing import Any
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
+try:
+    import warp as wp
+except ImportError:
+    pytest.skip("Warp is required for native derivative tests", allow_module_level=True)
+
+from soromox.execution.warp import WarpEvaluator
+from soromox.execution.warp.derivative_method import DerivativeMethod
 from soromox.execution.warp.pcs.operands import (
     PCSKinematicsOperands,
     PCSKinematicsShapes,
 )
+from soromox.systems import PCS, PCSStructure, PlanarPCS, PlanarPCSStructure
+
+from .._equivalence import assert_inverse_dynamics_jvp
+from ..conftest import ModelFactory, _planar_link, _spatial_link
 
 
 def _warp_array(wp: Any, value: Any, *, device: Any) -> Any:
@@ -263,7 +275,6 @@ def test_spatial_pcs_directional_products_match_dense_jacobians(
 ) -> None:
     """Match spatial PCS JVPs, VJPs, and virtual-work duality."""
 
-    wp = pytest.importorskip("warp")
     monkeypatch.setenv("WARP_CACHE_PATH", str(tmp_path / "pcs-directional-cache"))
     model = make_pcs_model("jax")
     devices = [wp.get_device("cpu")]
@@ -281,7 +292,6 @@ def test_planar_pcs_directional_products_match_dense_jacobians(
 ) -> None:
     """Match PlanarPCS JVPs, VJPs, and virtual-work duality."""
 
-    wp = pytest.importorskip("warp")
     monkeypatch.setenv(
         "WARP_CACHE_PATH",
         str(tmp_path / "planar-pcs-directional-cache"),
@@ -301,7 +311,6 @@ def test_planar_floating_directional_composition_matches_dense(
 ) -> None:
     """Match planar floating JVP/VJP composition to augmented Jacobians."""
 
-    wp = pytest.importorskip("warp")
     monkeypatch.setenv(
         "WARP_CACHE_PATH",
         str(tmp_path / "planar-floating-directional-cache"),
@@ -400,3 +409,100 @@ def test_planar_floating_directional_composition_matches_dense(
         rtol=3e-12,
         atol=3e-12,
     )
+
+
+def _planar_model(variant: str, make_planar_pcs_model: ModelFactory) -> PlanarPCS:
+    """Build one PlanarPCS case.
+
+    Args:
+        variant: The fixture with curvature and shear, all three strains, or
+            all three strains with an offset tip body on every segment.
+        make_planar_pcs_model: Planar PCS model factory.
+
+    Returns:
+        Model evaluated with JAX for the reference.
+    """
+    if variant == "floating_planar":
+        return PlanarPCS(make_planar_pcs_model("jax").params, floating_base=True)
+    if variant == "planar":
+        return make_planar_pcs_model("jax")
+    links = (_planar_link(0.12), _planar_link(0.09))
+    model = PlanarPCS.from_links(
+        links[:1] if variant == "planar_single_segment" else links,
+        base_pose=jnp.asarray([0.73, 0.03, -0.02], dtype=jnp.float64),
+        gravity=jnp.asarray([0.2, -9.81], dtype=jnp.float64),
+        structure=PlanarPCSStructure(
+            num_gauss_points=4,
+            strain_components=("kappa_z", "sigma_x", "sigma_y"),
+            scale_rotational_basis_by_length=True,
+        ),
+        backend="jax",
+    )
+    if variant == "planar_tip_inertia":
+        # Angular-first inertia of a 10 g body with an offset center of mass.
+        mass, offset = 0.01, np.array([0.005, 0.002])
+        tip = np.diag([2e-6 + mass * offset @ offset, mass, mass])
+        tip[0, 1:] = tip[1:, 0] = mass * np.array([-offset[1], offset[0]])
+        model = model.update_link_params(
+            tip_inertia=jnp.asarray(np.stack([tip, 0.5 * tip]))
+        )
+    return model
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "planar",
+        "floating_planar",
+        "planar_single_segment",
+        "planar_all_strains",
+        "planar_tip_inertia",
+    ],
+)
+def test_planar_inertial_force_and_jvp_match_jax_and_jets(
+    variant, make_planar_pcs_model, native_warp_device
+):
+    """Check the planar recurrence with different strain selections and tip masses."""
+    model = _planar_model(variant, make_planar_pcs_model)
+    assert_inverse_dynamics_jvp(
+        model, native_warp_device, check_curvature=variant == "planar_all_strains"
+    )
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
+    floating, make_pcs_model, native_warp_device
+):
+    """Check straight and curved fixed rods as well as floating rods."""
+    model = make_pcs_model("jax")
+    if floating:
+        model = PCS(model.params, floating_base=True)
+    assert_inverse_dynamics_jvp(model, native_warp_device, check_curvature=not floating)
+
+
+@pytest.mark.parametrize(
+    ("rod", "structure", "link"),
+    [(PlanarPCS, PlanarPCSStructure, _planar_link), (PCS, PCSStructure, _spatial_link)],
+)
+def test_analytical_inverse_dynamics_rigid_rod(
+    rod, structure, link, native_warp_device
+):
+    """A fixed rigid rod has no generalized forces or force directions."""
+    model = rod.from_links(
+        [link(0.1)],
+        structure=structure(strain_components=(), num_gauss_points=3),
+        backend="jax",
+    )
+    device = native_warp_device
+    dynamics = WarpEvaluator(model, batch_size=2, device=device).dynamics()
+    inverse = dynamics.prepare_inverse_dynamics_jvp(
+        directions=3, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    state = wp.empty((2, 0), dtype=wp.float64, device=device)
+    seed = wp.empty((6, 0), dtype=wp.float64, device=device)
+    force, dforce = inverse(state, state, state)
+    assert force.shape == (2, 0)
+    assert dforce.shape == (6, 0)
+    inverse(state, state, state, dq=seed, passive_force=state, dpassive_force=seed)
+    with pytest.raises(ValueError, match="shape"):
+        inverse(state, state, state, dv=state)

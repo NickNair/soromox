@@ -4,6 +4,7 @@ import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
+from ..rod import spatial_inverse_dynamics
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -19,6 +20,7 @@ from . import (
     launch_spatial_kinematics,
     launch_spatial_local_operators,
     launch_spatial_persistent_chain,
+    planar_inverse_dynamics,
 )
 from .operands import (
     PCSFloatingKinematicsOperands,
@@ -29,6 +31,7 @@ from .operands import (
     dynamics_operands,
     recorded_dynamics_operands,
 )
+from .planar_recording import PlanarRecording
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
 
@@ -172,15 +175,10 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
     """
     device = wp.get_device(device)
     if model.is_planar:
-        from ..rod.inertia_derivatives import planar
-        from .planar_recording import PlanarRecording
-
-        return planar.prepare_inertial_force_and_jvp(
+        return planar_inverse_dynamics.prepare_inertial_force_and_jvp(
             PlanarRecording(model, device), batch_size, device, directions=directions
         )
-    from ..rod.inertia_derivatives import spatial
-
-    return spatial.prepare_inertial_force_and_jvp(
+    return spatial_inverse_dynamics.prepare_inertial_force_and_jvp(
         recorded_dynamics_operands(model, device),
         batch_size,
         device,

@@ -37,7 +37,7 @@ from .recording.dynamics import (
 )
 from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
 from .recording.vjp import DynamicsVJP
-from .rod.inertia_derivatives.common import AnalyticalInverseDynamicsJVP
+from .rod.inverse_dynamics import AnalyticalInverseDynamicsJVP
 from .rod.jets import (
     DynamicsJVP,
     J,

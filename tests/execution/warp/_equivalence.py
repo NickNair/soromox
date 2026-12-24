@@ -6,7 +6,25 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from numpy.testing import assert_allclose
+
+from soromox.autodiff import custom_jvp_mode
+from soromox.systems import GVS, PCS, PlanarPCS
+from soromox.systems._inertia_derivatives import inertial_force_with_directions
+
+# Operand tests also import this module when Warp is unavailable.
+try:
+    import warp as wp
+except ImportError:
+    wp = None
+else:
+    from soromox.execution.warp import WarpEvaluator
+    from soromox.execution.warp.derivative_method import DerivativeMethod
+    from soromox.execution.warp.gvs import prepared_launches as gvs_launches
+    from soromox.execution.warp.pcs import prepared_launches as pcs_launches
+    from soromox.execution.warp.rod.inverse_dynamics import AnalyticalInverseDynamicsJVP
+    from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
 
 
 def assert_backend_equivalence(
@@ -83,4 +101,179 @@ def assert_backend_equivalence(
     )
 
 
-__all__ = ["assert_backend_equivalence"]
+def inertial_force_jvp(
+    model: PCS | GVS | PlanarPCS,
+    device: wp.context.Device,
+    q: np.ndarray,
+    v: np.ndarray,
+    a: np.ndarray,
+    dq: np.ndarray,
+    dv: np.ndarray,
+    da: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate the inertial force and its directions with Warp.
+
+    Args:
+        model: Fixed or floating PlanarPCS, spatial PCS or GVS model.
+        device: Warp device.
+        q: Configurations, shape ``(E, Nq)``.
+        v: Velocities, shape ``(E, N)``.
+        a: Accelerations, shape ``(E, N)``.
+        dq: Configuration directions grouped by state, shape ``(E * D, Nq)``.
+        dv: Velocity directions grouped by state, shape ``(E * D, N)``.
+        da: Acceleration directions grouped by state, shape ``(E * D, N)``.
+
+    Returns:
+        Inertial force of shape ``(E, N)`` and its variations of shape
+        ``(E * D, N)``.
+    """
+    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    states = q.shape[0]
+    launch = family.inertial_force_and_jvp(
+        model, states, device, directions=dq.shape[0] // states
+    )
+    outputs = tuple(wp.empty(x.shape, dtype=wp.float64, device=device) for x in (v, dv))
+    launch(
+        *(wp.array(x, dtype=wp.float64, device=device) for x in (q, v, a, dq, dv, da)),
+        outputs,
+    )
+    return tuple(output.numpy() for output in outputs)
+
+
+def _check_jet_methods(model, device, inputs, force, force_jvp):
+    """Check the full recurrence against both methods from the prepared evaluator.
+
+    Args:
+        model: Fixed or floating PlanarPCS, PCS or GVS.
+        device: Warp device.
+        inputs: State and direction arrays in state order.
+        force: Force from the recurrence.
+        force_jvp: Force directions from the recurrence.
+
+    Returns:
+        None. Checks the primal and every direction for each method.
+    """
+    q, v, a, dq, dv, da = (wp.array(x, dtype=wp.float64, device=device) for x in inputs)
+    dyn = WarpEvaluator(model, device=device, batch_size=q.shape[0]).dynamics()
+    directions = dq.shape[0] // q.shape[0]
+    jets = dyn.prepare_inverse_dynamics_jvp(directions=directions)
+    local = InverseDynamicsJVP(
+        dyn, dq.shape[0], derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    recurrence = dyn.prepare_inverse_dynamics_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    assert isinstance(jets, InverseDynamicsJVP)
+    assert isinstance(recurrence, AnalyticalInverseDynamicsJVP)
+    for inverse in (jets, local, recurrence):
+        value, direction = inverse(q, v, a, dq=dq, dv=dv, da=da)
+        assert_allclose(force, value.numpy(), rtol=1e-12, atol=1e-14)
+        assert_allclose(force_jvp, direction.numpy(), rtol=1e-12, atol=1e-14)
+
+
+def inertial_directions(
+    n: int, seed: int, nq: int | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Draw one state and its isolated and mixed directions.
+
+    Args:
+        n: Number of velocities.
+        seed: Random seed.
+        nq: Configuration width. Defaults to the velocity width.
+
+    Returns:
+        A state, then unit seeds for q, v and a, two mixed seeds and a zero seed.
+    """
+    rng = np.random.default_rng(seed)
+    nq = n if nq is None else nq
+    q = rng.uniform(-0.3, 0.3, nq)
+    if nq != n:
+        # The base quaternion is normalized inside the model.
+        q[:4] *= (0.6 if seed % 2 else 1.8) / np.linalg.norm(q[:4])
+    v, a = rng.normal(size=(2, n))
+    width = nq + 2 * n
+    seeds = np.vstack((np.eye(width), rng.normal(size=(2, width)), np.zeros(width)))
+    dq, dv, da = np.split(seeds, (nq, nq + n), axis=1)
+    return q, v, a, dq, dv, da
+
+
+def one_direction_per_world(*state: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Repeat one state for every direction row, one direction per world.
+
+    Args:
+        state: ``q, v, a`` of shape ``(N,)`` and ``dq, dv, da`` of shape
+            ``(E, N)``.
+
+    Returns:
+        ``q, v, a, dq, dv, da``, each of shape ``(E, N)``.
+    """
+    q, v, a, dq, dv, da = state
+    worlds = dq.shape[0]
+    return (*(np.repeat(x[None], worlds, axis=0) for x in (q, v, a)), dq, dv, da)
+
+
+def assert_inverse_dynamics_jvp(model, device, *, check_curvature=False):
+    """Compare both Warp methods with JAX and check the mass matrix columns."""
+
+    def effort(q, v, a):
+        m, c, g = model._assemble_dynamics_terms(q, v)
+        return m @ a + c + g
+
+    n = model.num_velocities
+    seeds = (6, 7) if model.is_planar else (3, 4)
+    samples = [inertial_directions(n, seed, model.num_coordinates) for seed in seeds]
+    if check_curvature:
+        # Exercise the straight limit and the trigonometric branch.
+        samples[0][0][:] = 0.0
+        samples[1][0][0] = 4.2
+    inputs = tuple(
+        np.stack(x) if i < 3 else np.concatenate(x)
+        for i, x in enumerate(zip(*samples, strict=True))
+    )
+    force, force_jvp = inertial_force_jvp(model, device, *inputs)
+    _check_jet_methods(model, device, inputs, force, force_jvp)
+    rows = len(force_jvp) // len(samples)
+    for e, (qe, ve, ae, dqe, dve, dae) in enumerate(samples):
+        x = tuple(jnp.asarray(value) for value in (qe, ve, ae))
+        jvp = force_jvp[e * rows : (e + 1) * rows]
+        if not model.is_planar:
+            value, directions = inertial_force_with_directions(
+                model, *x, *(jnp.asarray(d.T) for d in (dqe, dve, dae))
+            )
+            assert_allclose(force[e], value, rtol=1e-12, atol=1e-14)
+            assert_allclose(jvp, directions.T, rtol=1e-12, atol=1e-14)
+        with custom_jvp_mode(False):
+            mass = model._assemble_dynamics_terms(x[0], x[1])[0]
+            value = effort(*x)
+            autodiff = jax.vmap(lambda d, e, f, x=x: jax.jvp(effort, x, (d, e, f))[1])(
+                *(jnp.asarray(d) for d in (dqe, dve, dae))
+            )
+        assert_allclose(force[e], value, rtol=1e-10, atol=1e-12)
+        assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
+        start = model.num_coordinates + n
+        assert_allclose(jvp[start : start + n].T, mass, rtol=1e-12, atol=1e-14)
+        if model.floating_base:
+            base = 3 if model.is_planar else 6
+            assert np.linalg.norm(mass[:base, base:]) > 0
+            if model.is_planar:
+                assert not jvp[1:3].any()
+            else:
+                assert_allclose(qe[:4] @ jvp[:4], 0, atol=1e-13)
+                assert not jvp[4:7].any()
+        assert not jvp[-1].any()
+
+    # Compare shared state terms with one independent state per direction.
+    alone = inertial_force_jvp(model, device, *one_direction_per_world(*samples[0]))
+    assert_allclose(alone[1], force_jvp[:rows], rtol=1e-12, atol=1e-14)
+    assert_allclose(
+        alone[0], np.repeat(force[:1], rows, axis=0), rtol=1e-12, atol=1e-14
+    )
+
+
+__all__ = [
+    "assert_backend_equivalence",
+    "assert_inverse_dynamics_jvp",
+    "inertial_directions",
+    "inertial_force_jvp",
+    "one_direction_per_world",
+]

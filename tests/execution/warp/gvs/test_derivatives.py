@@ -1,4 +1,4 @@
-"""Matrix-free GVS inertial-Jacobian product tests."""
+"""GVS kinematics and inverse dynamics derivatives."""
 
 from __future__ import annotations
 
@@ -9,12 +9,31 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
+try:
+    import warp as wp
+except ImportError:
+    pytest.skip("Warp is required for native derivative tests", allow_module_level=True)
+
+from soromox.execution.warp import WarpEvaluator
+from soromox.execution.warp.derivative_method import DerivativeMethod
+from soromox.execution.warp.gvs import prepared_launches as gvs_launches
 from soromox.execution.warp.gvs.executor import _local_dynamics_terms
 from soromox.execution.warp.gvs.operands import (
     GVSKinematicsOperands,
     GVSKinematicsShapes,
     GVSOperands,
+    dynamics_operands,
 )
+from soromox.execution.warp.rod import spatial_inverse_dynamics
+from soromox.systems import GVS, FixedBasisStrainParameterization, GVSSegment, JointSpec
+
+from .._equivalence import (
+    assert_inverse_dynamics_jvp,
+    inertial_directions,
+    inertial_force_jvp,
+    one_direction_per_world,
+)
+from ..conftest import ModelFactory, _spatial_link
 
 
 def _warp_array(wp: Any, value: Any, *, device: Any) -> Any:
@@ -36,7 +55,6 @@ def test_directional_gvs_products_match_dense_jacobians(
 ) -> None:
     """Match batched JVP/VJP products and their virtual-work duality."""
 
-    wp = pytest.importorskip("warp")
     if device_alias.startswith("cuda") and not wp.is_cuda_available():
         pytest.skip("CUDA directional kinematics requires a CUDA device.")
     monkeypatch.setenv("WARP_CACHE_PATH", str(tmp_path / "gvs-directional-cache"))
@@ -336,7 +354,6 @@ def test_spatial_floating_directional_composition_matches_dense(
 ) -> None:
     """Match common floating JVP/VJP composition to augmented Jacobians."""
 
-    wp = pytest.importorskip("warp")
     if device_alias == "cuda:0" and not wp.is_cuda_available():
         pytest.skip("Floating directional CUDA composition requires CUDA.")
     cache_name = f"floating-directional-cache-{device_alias.replace(':', '-')}"
@@ -437,3 +454,143 @@ def test_spatial_floating_directional_composition_matches_dense(
         rtol=3e-12,
         atol=3e-12,
     )
+
+
+_PCS_STRAINS = ("kappa_x", "kappa_z", "sigma_x", "sigma_z")
+
+
+def _full_inertia(model: GVS) -> GVS:
+    """Give every link an anisotropic full sectional inertia and a tip inertia.
+
+    Args:
+        model: GVS model with diagonal inertias.
+
+    Returns:
+        Model whose weighted inertias use full row-major storage.
+    """
+    sectional = np.asarray(model.inner_mass_matrices).copy()
+    rotational = np.random.default_rng(5).normal(size=sectional[..., :3, :3].shape)
+    sectional[..., :3, :3] += (
+        0.3
+        * np.abs(sectional[..., :3, :3]).max()
+        * np.einsum("...ij,...kj->...ik", rotational, rotational)
+    )
+    tip = np.tile(
+        np.diag([1e-5, 2e-5, 3e-5, 0.01, 0.01, 0.01]), (model.num_segments, 1, 1)
+    )
+    return model.update_link_params(
+        sectional_inertia=jnp.asarray(sectional), tip_inertia=jnp.asarray(tip)
+    )
+
+
+def _constant_strain_gvs() -> GVS:
+    """Build the GVS counterpart of the spatial PCS test model.
+
+    Returns:
+        GVS model with fixed joints and order zero strain on the PCS
+        components, with the links, quadrature, base pose and gravity of
+        ``make_pcs_model``.
+    """
+    return GVS.from_segments(
+        tuple(
+            GVSSegment(
+                link=_spatial_link(length),
+                joint=JointSpec.fixed(),
+                strain_parameterization=FixedBasisStrainParameterization(
+                    family="legendre", strain_components=_PCS_STRAINS, order=0
+                ),
+                num_gauss_points=5,
+            )
+            for length in (0.12, 0.09)
+        ),
+        base_pose=jnp.asarray(
+            [0.0, 2**-0.5, 0.0, 2**-0.5, 0.03, -0.02, 0.01], dtype=jnp.float64
+        ),
+        gravity=jnp.asarray([0.2, -0.1, -9.81], dtype=jnp.float64),
+        scale_rotational_basis_by_length=True,
+        backend="jax",
+    )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["floating_gvs", "linear", "alternate_orders", "constant_segment", "full_inertia"],
+)
+def test_inertial_force_and_jvp_match_jax_and_jets(
+    variant, make_gvs_model, native_warp_device
+):
+    """Check the spatial recurrence with varying strain bases and inertia layouts."""
+    model = make_gvs_model(
+        "jax",
+        floating_base=variant == "floating_gvs",
+        fixed_mount=variant == "floating_gvs",
+        alternate_orders=variant == "alternate_orders",
+        constant_segments=(1,) if variant == "constant_segment" else (),
+    )
+    if variant == "full_inertia":
+        model = _full_inertia(model)
+    # At least one segment must exercise the varying strain projection.
+    operands = dynamics_operands(model, native_warp_device)
+    assert not np.asarray(operands.link_constant_strain).all()
+    assert_inverse_dynamics_jvp(model, native_warp_device)
+
+
+def test_pcs_matches_constant_strain_gvs_on_identical_grids(
+    make_pcs_model: ModelFactory, native_warp_device: wp.context.Device
+) -> None:
+    """Spatial PCS equals GVS with fixed joints and order zero strain.
+
+    Args:
+        make_pcs_model: Spatial PCS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. Both families give the same force and directions, with one
+        direction per state. Sharing one state across all directions gives
+        the same directions as one direction per state.
+    """
+    pcs = make_pcs_model("jax")
+    gvs = _constant_strain_gvs()
+    assert gvs.num_velocities == pcs.num_velocities
+    sample = inertial_directions(pcs.num_velocities, seed=5)
+    states = one_direction_per_world(*sample)
+    expected = inertial_force_jvp(pcs, native_warp_device, *states)
+    actual = inertial_force_jvp(gvs, native_warp_device, *states)
+    for left, right in zip(actual, expected, strict=True):
+        assert_allclose(left, right, rtol=1e-12, atol=1e-14)
+    shared = (*(x[None] for x in sample[:3]), *sample[3:])
+    for model in (pcs, gvs):
+        force, force_jvp = inertial_force_jvp(model, native_warp_device, *shared)
+        assert_allclose(force[0], expected[0][0], rtol=1e-12, atol=1e-14)
+        assert_allclose(force_jvp, expected[1], rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("strain", ["sigmoid", "gaussian", "mixed"])
+@pytest.mark.parametrize("floating", [False, True])
+def test_inertial_force_and_jvp_reject_unsupported_models(
+    strain, floating, make_gvs_model, native_warp_device
+):
+    """Reject nonlinear strain fields at every analytical entry point.
+
+    Args:
+        strain: Nonlinear strain parameterization.
+        floating: Whether the rod has a free base.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Only the default autodiff method accepts these fields.
+    """
+    model = make_gvs_model(
+        "jax", strain=strain, floating_base=floating, fixed_mount=floating
+    )
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=1).dynamics()
+    dyn.prepare_inverse_dynamics_jvp()
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        gvs_launches.inertial_force_and_jvp(model, 1, device)
+    operands = dynamics_operands(model, device)
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        spatial_inverse_dynamics.prepare_inertial_force_and_jvp(operands, 1, device)

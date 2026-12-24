@@ -2,7 +2,7 @@
 
 import warp as wp
 
-from ...common.buffers import _check_array, _require_forward_mode
+from ..common.buffers import _check_array, _require_forward_mode
 
 
 def direction_rows(batch_size: int, directions: int) -> int:

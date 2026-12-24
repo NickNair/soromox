@@ -47,11 +47,13 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
 from soromox.execution.warp.common.planar_inertia import planar_momentum_components
 from soromox.execution.warp.common.se2 import (
     _inverse_adjoint,
+    _load_planar_vector,
+    _planar_spin,
+    _rotate_planar_vector,
     _small_adjoint,
 )
-from soromox.execution.warp.common.so2 import _rotate_vector
 
-from .common import direction_rows, prepare_launch
+from ..rod.inverse_dynamics import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -445,25 +447,6 @@ def _project(
 
 
 @wp.func
-def _base_vector(values: wp.array2d[wp.float64], row: int) -> wp.vec3d:
-    """Read the angular and two linear components of a base vector."""
-    return wp.vec3d(values[row, 0], values[row, 1], values[row, 2])
-
-
-@wp.func
-def _rotate(angle: wp.float64, x: wp.vec3d) -> wp.vec3d:
-    """Rotate the linear components of a planar twist or wrench."""
-    linear = _rotate_vector(angle, wp.vec2d(x[1], x[2]))
-    return wp.vec3d(x[0], linear[0], linear[1])
-
-
-@wp.func
-def _spin(rate: wp.float64, x: wp.vec3d) -> wp.vec3d:
-    """Apply the infinitesimal rotation to the linear components."""
-    return wp.vec3d(wp.float64(0.0), -rate * x[2], rate * x[1])
-
-
-@wp.func
 def planar_inertial_state_entrance_sweep_at(
     data: PlanarInertialForceAndJVPData, state: int, unused: int
 ):
@@ -482,9 +465,11 @@ def planar_inertial_state_entrance_sweep_at(
     acceleration = -data.gravity[0]
     if data.floating:
         theta = data.q[state, 0]
-        velocity = _rotate(-theta, _base_vector(data.v, state))
-        rotated = _rotate(-theta, _base_vector(data.a, state) - data.gravity[0])
-        acceleration = rotated - _spin(velocity[0], velocity)
+        velocity = _rotate_planar_vector(-theta, _load_planar_vector(data.v, state))
+        rotated = _rotate_planar_vector(
+            -theta, _load_planar_vector(data.a, state) - data.gravity[0]
+        )
+        acceleration = rotated - _planar_spin(velocity[0], velocity)
     for segment in range(data.points.shape[0]):
         data.entrance_motion[state, segment, 0] = velocity
         data.entrance_motion[state, segment, 1] = acceleration
@@ -577,7 +562,7 @@ def planar_inertial_state_wrench_sweep_at(
         _project(data, data.force, state, segment, projected)
     if data.floating:
         data.root_wrench[state] = wrench
-        world = _rotate(data.q[state, 0], wrench)
+        world = _rotate_planar_vector(data.q[state, 0], wrench)
         for k in range(3):
             data.force[state, k] = world[k]
 
@@ -605,15 +590,17 @@ def planar_inertial_direction_entrance_sweep_at(
         theta = data.q[state, 0]
         angle = data.dq[row, 0]
         velocity = data.entrance_motion[state, 0, 0]
-        rotated = data.entrance_motion[state, 0, 1] + _spin(velocity[0], velocity)
-        velocity_direction = _rotate(-theta, _base_vector(data.dv, row)) - _spin(
-            angle, velocity
+        rotated = data.entrance_motion[state, 0, 1] + _planar_spin(
+            velocity[0], velocity
         )
+        velocity_direction = _rotate_planar_vector(
+            -theta, _load_planar_vector(data.dv, row)
+        ) - _planar_spin(angle, velocity)
         acceleration_direction = (
-            _rotate(-theta, _base_vector(data.da, row))
-            - _spin(angle, rotated)
-            - _spin(velocity_direction[0], velocity)
-            - _spin(velocity[0], velocity_direction)
+            _rotate_planar_vector(-theta, _load_planar_vector(data.da, row))
+            - _planar_spin(angle, rotated)
+            - _planar_spin(velocity_direction[0], velocity)
+            - _planar_spin(velocity[0], velocity_direction)
         )
     for segment in range(data.points.shape[0]):
         data.entrance_directions[row, segment, 0] = velocity_direction
@@ -754,9 +741,9 @@ def planar_inertial_direction_wrench_sweep_at(
             projected += data.point_projection_directions[row, index]
         _project(data, data.force_jvp, row, segment, projected)
     if data.floating:
-        world = _rotate(
+        world = _rotate_planar_vector(
             data.q[state, 0],
-            wrench_direction + _spin(data.dq[row, 0], data.root_wrench[state]),
+            wrench_direction + _planar_spin(data.dq[row, 0], data.root_wrench[state]),
         )
         for k in range(3):
             data.force_jvp[row, k] = world[k]

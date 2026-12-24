@@ -11,8 +11,28 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_coefficients,
     planar_left_jacobian_derivatives,
 )
+from soromox.execution.warp.common.so2 import _rotate_vector
 
 wp.set_module_options({"enable_backward": False})
+
+
+@wp.func
+def _load_planar_vector(values: wp.array2d[wp.float64], row: int) -> wp.vec3d:
+    """Read the angular and two linear components of a base vector."""
+    return wp.vec3d(values[row, 0], values[row, 1], values[row, 2])
+
+
+@wp.func
+def _rotate_planar_vector(angle: wp.float64, x: wp.vec3d) -> wp.vec3d:
+    """Rotate the linear components of a planar twist or wrench."""
+    linear = _rotate_vector(angle, wp.vec2d(x[1], x[2]))
+    return wp.vec3d(x[0], linear[0], linear[1])
+
+
+@wp.func
+def _planar_spin(rate: wp.float64, x: wp.vec3d) -> wp.vec3d:
+    """Apply the infinitesimal rotation to the linear components."""
+    return wp.vec3d(wp.float64(0.0), -rate * x[2], rate * x[1])
 
 
 @wp.func

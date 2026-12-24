@@ -148,38 +148,11 @@ Supply `passive_force` and `dpassive_force` to include passive effort as in
 `model.inverse_dynamics`. Products, energies, accelerations and forces have
 one value per state and one derivative per direction.
 
-Inverse dynamics uses Warp Jets by default. For PlanarPCS, PCS and GVS with
-a fixed strain basis, you can request the analytical derivative of the full
-inertial force. Create an evaluator with the model’s own physical parameters.
-The calculation shares state terms across directions. Here the first direction
-scales velocity and the second scales acceleration, with two consecutive seed
-rows per state.
-
-```python
-import warp as wp
-
-from soromox.execution.warp import WarpEvaluator
-from soromox.execution.warp.derivative_method import DerivativeMethod
-
-rod = WarpEvaluator(model, batch_size=q.shape[0], device=q.device)
-inverse = rod.dynamics().prepare_inverse_dynamics_jvp(
-    directions=2, derivative_method=DerivativeMethod.ANALYTICAL
-)
-dv = wp.zeros((2 * v.shape[0], v.shape[1]), dtype=wp.float64, device=q.device)
-da = wp.zeros_like(dv)
-dv[::2].assign(v)
-da[1::2].assign(a)
-force, dforce = inverse(q, v, a, dv=dv, da=da)
-```
-
-Both fixed and floating bases are supported. For a floating spatial rod,
-`dq` includes all four quaternion components. The derivative accounts for
-quaternion normalization. Use `Nq` columns for `q` and `dq`, and `Nv` for
-velocities, accelerations, forces and their directions. Omitted seeds are zero.
-
-Use the default `AUTODIFF` for nonlinear strain fields, bound design parameters
-or physical inputs passed through `parameters` or `dparameters`. Explicit
-analytical requests raise `NotImplementedError` in these cases.
+Inverse dynamics uses Warp Jets by default. For a fixed strain basis and
+fixed physical parameters, pass `derivative_method="analytical"` to
+`prepare_inverse_dynamics_jvp` on an evaluator without a bound design.
+This works with fixed and floating bases. For a floating spatial base,
+include all four quaternion components in `dq`.
 
 ## Batch worlds and directions
 
