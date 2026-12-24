@@ -1,5 +1,5 @@
 # ruff: noqa: UP018
-"""Analytical inertial force and its JVP for fixed and floating PlanarPCS rods.
+"""Analytical inertial force and its JVP for fixed and floating planar rods.
 
 The kernels evaluate ``I(q, v, a) = M(q) @ a + C(q, v) @ v + G(q)`` for every
 state and its derivative ``DI[dq, dv, da]`` along ``D`` directions per state.
@@ -54,6 +54,7 @@ from soromox.execution.warp.common.se2 import (
 )
 
 from .inverse_dynamics import direction_rows, prepare_launch
+from .operands import PlanarRodOperands
 
 wp.set_module_options({"enable_backward": False})
 
@@ -829,13 +830,12 @@ def _single_wrench_kernel(data: PlanarInertialForceAndJVPData):
 
 
 def prepare_inertial_force_and_jvp(
-    recording, batch_size: int, device, *, directions: int = 1
+    operands: PlanarRodOperands, batch_size: int, device, *, directions: int = 1
 ) -> Callable[..., None]:
-    """Allocate the planar inertial JVP workspace on the recording constants.
+    """Bind planar rod operands and allocate the inertial JVP workspace.
 
     Args:
-        recording: Planar recording, which owns the coordinate maps,
-            quadrature and weighted inertias of the Jet path.
+        operands: Device arrays for a planar rod with constant strain per segment.
         batch_size: Number of states.
         device: Target Warp device.
         directions: Directions per state.
@@ -845,16 +845,14 @@ def prepare_inertial_force_and_jvp(
         shape ``(E * D, N)`` and the pair of force ``(E, N)`` and force
         variation ``(E * D, N)`` outputs.
     """
-    segments, count = recording.points.shape
-    massive = recording.masses.shape[1]
+    segments, count = operands.points.shape
+    massive = operands.masses.shape[1]
     # Keep the final tip only when it carries mass. It has no successor.
     nodes = segments * count - int(massive < count)
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
-    if wp.get_device(recording.device) != device:
-        raise ValueError("Recording and launch must use the same device")
     data = PlanarInertialForceAndJVPData()
-    data.floating = recording.floating
+    data.floating = operands.floating
     if data.floating:
         data.root_wrench = wp.empty(batch_size, dtype=wp.vec3d, device=device)
     for name in (
@@ -866,7 +864,10 @@ def prepare_inertial_force_and_jvp(
         "gravity",
         "eps",
     ):
-        setattr(data, name, getattr(recording, name))
+        values = getattr(operands, name)
+        if values.device != device:
+            raise ValueError(f"Expected planar {name} on {device}")
+        setattr(data, name, values)
 
     def empty(shape, dtype=wp.vec3d):
         return wp.empty(shape, dtype=dtype, device=device)
@@ -903,7 +904,7 @@ def prepare_inertial_force_and_jvp(
             (_single_wrench_kernel, (batch_size, 1)),
         )
 
-    nv = recording.active.shape[0]
+    nv = operands.num_velocities
     return prepare_launch(data, stages, device, batch_size, rows, nv, nv)
 
 

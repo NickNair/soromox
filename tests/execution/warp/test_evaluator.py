@@ -26,7 +26,9 @@ from soromox.execution.warp.recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
+from soromox.execution.warp.rod import planar_inverse_dynamics
 from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
+from soromox.execution.warp.rod.operands import PlanarRodOperands
 from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
 
 from ._equivalence import inertial_directions, inertial_force_jvp
@@ -529,6 +531,37 @@ def test_prepared_jvp_bindings(request, factory, native_warp_device, monkeypatch
             a=x,
             da=wp.zeros(x.shape, device=device, dtype=wp.float32),
         )
+
+
+def test_planar_inverse_dynamics_from_operands(native_warp_device):
+    """Run the SE(2) recurrence directly from arrays without a model or recorder."""
+    device = native_warp_device
+
+    def array(values, dtype=wp.float64):
+        return wp.array(np.asarray(values), dtype=dtype, device=device)
+
+    # A 2 kg mass halfway along a unit rod with a single extension coordinate.
+    # The effective inertia is 2 * 0.5**2, independent of the extension.
+    operands = PlanarRodOperands(
+        num_velocities=1,
+        floating=False,
+        indices=array([[-1, 0, -1]], wp.int32),
+        scales=array([[0.0, 1.0, 0.0]]),
+        reference=array([[0.0, 1.0, 0.0]], wp.vec3d),
+        points=array([[0.5, 1.0]]),
+        masses=array(np.diag([0.0, 2.0, 2.0])[None, None], wp.mat33d),
+        gravity=array([[0.0, 0.0, 0.0]], wp.vec3d),
+        eps=array([1e-6, 1e-6]),
+    )
+    launch = planar_inverse_dynamics.prepare_inertial_force_and_jvp(
+        operands, 1, device, directions=2
+    )
+    q, v, a = array([[0.1]]), array([[0.0]]), array([[3.0]])
+    dq, dv, da = array([[1.0], [0.0]]), array([[0.0], [0.0]]), array([[0.0], [2.0]])
+    force, dforce = wp.empty_like(a), wp.empty_like(da)
+    launch(q, v, a, dq, dv, da, (force, dforce))
+    assert_allclose(force.numpy(), [[1.5]])
+    assert_allclose(dforce.numpy(), [[0.0], [1.0]])
 
 
 def test_inertial_force_jvp_launch_contract(fixed_basis_rod, native_warp_device):

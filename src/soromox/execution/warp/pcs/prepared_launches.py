@@ -30,7 +30,7 @@ from .operands import (
     dynamics_operands,
     recorded_dynamics_operands,
 )
-from .planar_recording import PlanarRecording
+from .planar import planar_rod_operands
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
 
@@ -175,7 +175,10 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
     device = wp.get_device(device)
     if model.is_planar:
         return planar_inverse_dynamics.prepare_inertial_force_and_jvp(
-            PlanarRecording(model, device), batch_size, device, directions=directions
+            planar_rod_operands(model, device),
+            batch_size,
+            device,
+            directions=directions,
         )
     return spatial_inverse_dynamics.prepare_inertial_force_and_jvp(
         recorded_dynamics_operands(model, device),

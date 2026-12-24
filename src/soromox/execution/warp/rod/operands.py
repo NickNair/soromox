@@ -1,10 +1,37 @@
-"""Spatial rod arrays shared by the forward and recorded Warp paths."""
+"""Rod arrays shared by the forward and derivative Warp paths."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 from jax import Array
 from numpy.typing import ArrayLike
+
+if TYPE_CHECKING:
+    import warp as wp
+
+
+@dataclass(frozen=True, slots=True)
+class PlanarRodOperands:
+    """Device arrays for the constant-strain SE(2) recurrence.
+
+    Each segment has one strain sample in angular, x, y order. Each active
+    component maps to a distinct velocity column. Indices include any base
+    offset, with -1 for inactive components. Points include the segment tip.
+    Gravity uses world axes for floating rods and mount axes for fixed rods.
+    """
+
+    num_velocities: int
+    floating: bool
+    indices: wp.array2d[wp.int32]
+    scales: wp.array2d[wp.float64]
+    reference: wp.array[wp.vec3d]
+    points: wp.array2d[wp.float64]
+    masses: wp.array2d[wp.mat33d]
+    gravity: wp.array[wp.vec3d]
+    eps: wp.array[wp.float64]
 
 
 class RodOperands(eqx.Module):
