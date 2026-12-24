@@ -4,7 +4,7 @@ import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
-from ..rod import spatial_inverse_dynamics
+from ..rod import planar_inverse_dynamics, spatial_inverse_dynamics
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -20,7 +20,6 @@ from . import (
     launch_spatial_kinematics,
     launch_spatial_local_operators,
     launch_spatial_persistent_chain,
-    planar_inverse_dynamics,
 )
 from .operands import (
     PCSFloatingKinematicsOperands,
