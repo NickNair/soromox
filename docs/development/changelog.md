@@ -14,20 +14,37 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
-### Changed
+- Warp supports analytical motion derivatives for PlanarPCS, PCS and GVS
+  with fixed or floating bases. Dynamics and acceleration can combine the
+  local derivatives with Jets. The inverse dynamics JVP can differentiate
+  the full inertial force analytically for a fixed strain basis and fixed
+  physical parameters. It shares state calculations across directions.
+  Autodiff remains the default
+  ([#336](https://github.com/phi-lab-research/soromox/pull/336),
+  [#339](https://github.com/phi-lab-research/soromox/pull/339)).
 
-- Warp Jets can propagate analytical local motion derivatives through
-  dynamics, inverse dynamics and acceleration for PlanarPCS, PCS and GVS.
-  Autodiff remains the default. Custom Warp kernels can import the spatial
-  rod descriptor as `SpatialRodJetData`. The original `RodJetData` name
-  remains available as an alias
-  ([#336](https://github.com/phi-lab-research/soromox/pull/336)).
+### Changed
 
 ### Performance
 
 ### Deprecated
 
 ### Breaking changes
+
+- Replace direct imports of `InverseDynamicsJVP` from `rod.jets.inertia`
+  with `JetInverseDynamicsJVP` from `rod.inverse_dynamics`. Pass
+  `directions` per state by keyword. The public
+  `dynamics.prepare_inverse_dynamics_jvp()` already uses this convention
+  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
+- In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
+  `SpatialRodOperands` and `FloatingRodOperands` with `FloatingSpatialRodOperands`
+  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
+- Custom Warp kernels should import `SpatialRodJetData` from
+  `soromox.execution.warp.rod.jets` in place of `RodJetData`. For spatial
+  sampling, replace `rod.samples._DirectionalSamples` with
+  `rod.jets.spatial_samples._SpatialSamplingData`
+  ([#336](https://github.com/phi-lab-research/soromox/pull/336),
+  [#339](https://github.com/phi-lab-research/soromox/pull/339)).
 
 ### Fixed
 

@@ -11,8 +11,28 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_coefficients,
     planar_left_jacobian_derivatives,
 )
+from soromox.execution.warp.common.so2 import _rotate_vector
 
 wp.set_module_options({"enable_backward": False})
+
+
+@wp.func
+def _load_planar_vector(values: wp.array2d[wp.float64], row: int) -> wp.vec3d:
+    """Read the angular and two linear components of a base vector."""
+    return wp.vec3d(values[row, 0], values[row, 1], values[row, 2])
+
+
+@wp.func
+def _rotate_planar_vector(angle: wp.float64, x: wp.vec3d) -> wp.vec3d:
+    """Rotate the linear components of a planar twist or wrench."""
+    linear = _rotate_vector(angle, wp.vec2d(x[1], x[2]))
+    return wp.vec3d(x[0], linear[0], linear[1])
+
+
+@wp.func
+def _planar_spin(rate: wp.float64, x: wp.vec3d) -> wp.vec3d:
+    """Apply the infinitesimal rotation to the linear components."""
+    return wp.vec3d(wp.float64(0.0), -rate * x[2], rate * x[1])
 
 
 @wp.func
@@ -79,6 +99,44 @@ def _left_jacobian_directional_derivative(
 
 
 @wp.func
+def _inverse_adjoint(xi: wp.vec3d, s: wp.float64, coefficients: wp.vec3d) -> wp.mat33d:
+    """Build the inverse adjoint with the same coefficients as the tangent.
+
+    Args:
+        xi: Strain in angular, x and y order.
+        s: Point distance from the segment entrance.
+        coefficients: Planar left Jacobian coefficients at the point.
+
+    Returns:
+        Motion transport from the entrance into the point frame.
+    """
+    z = s * xi[0]
+    sinc = coefficients[0]
+    cosc = coefficients[1]
+    cosine = wp.float64(1.0) - z * z * cosc
+    sine = z * sinc
+    adjoint_translation = wp.vec2d(
+        s * (sinc * xi[2] + z * cosc * xi[1]),
+        s * (-sinc * xi[1] + z * cosc * xi[2]),
+    )
+
+    adjoint_inverse = wp.mat33d()
+    adjoint_inverse[0, 0] = wp.float64(1.0)
+    adjoint_inverse[1, 0] = -(
+        cosine * adjoint_translation[0] + sine * adjoint_translation[1]
+    )
+    adjoint_inverse[1, 1] = cosine
+    adjoint_inverse[1, 2] = sine
+    adjoint_inverse[2, 0] = (
+        sine * adjoint_translation[0] - cosine * adjoint_translation[1]
+    )
+    adjoint_inverse[2, 1] = -sine
+    adjoint_inverse[2, 2] = cosine
+
+    return adjoint_inverse
+
+
+@wp.func
 def _constant_strain_operators(
     xi: wp.vec3d,
     xid: wp.vec3d,
@@ -107,26 +165,7 @@ def _constant_strain_operators(
     sinc = coefficients[0]
     cosc = coefficients[1]
     tanc = coefficients[2]
-    cosine = wp.float64(1.0) - z * z * cosc
-    sine = z * sinc
-    adjoint_translation = wp.vec2d(
-        s * (sinc * xi[2] + z * cosc * xi[1]),
-        s * (-sinc * xi[1] + z * cosc * xi[2]),
-    )
-
-    adjoint_inverse = wp.mat33d()
-    adjoint_inverse[0, 0] = wp.float64(1.0)
-    adjoint_inverse[1, 0] = -(
-        cosine * adjoint_translation[0] + sine * adjoint_translation[1]
-    )
-    adjoint_inverse[1, 1] = cosine
-    adjoint_inverse[1, 2] = sine
-    adjoint_inverse[2, 0] = (
-        sine * adjoint_translation[0] - cosine * adjoint_translation[1]
-    )
-    adjoint_inverse[2, 1] = -sine
-    adjoint_inverse[2, 2] = cosine
-
+    adjoint_inverse = _inverse_adjoint(xi, s, coefficients)
     coefficient_x_derivatives = planar_left_jacobian_derivatives(z, coefficients)
     accumulated_x = s * xi[1]
     accumulated_y = s * xi[2]

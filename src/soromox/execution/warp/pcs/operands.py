@@ -11,9 +11,9 @@ from jax import Array
 
 from soromox.execution.config import PCSBackendParams
 from soromox.execution.warp.rod.operands import (
-    FloatingRodOperands,
+    FloatingSpatialRodOperands,
     RodKinematicsOperands,
-    RodOperands,
+    SpatialRodOperands,
 )
 
 
@@ -694,7 +694,9 @@ def _cell_endpoints(model):
     return np.asarray(model.dynamics_local_points) / np.asarray(model.L)[:, None]
 
 
-def recorded_dynamics_operands(model, device) -> RodOperands | FloatingRodOperands:
+def recorded_dynamics_operands(
+    model, device
+) -> SpatialRodOperands | FloatingSpatialRodOperands:
     """Build the shared spatial recording operands from the PCS quadrature grid.
 
     Args:
@@ -761,13 +763,13 @@ def recorded_dynamics_operands(model, device) -> RodOperands | FloatingRodOperan
         "weighted_inertias": masses,
     }
     if model.floating_base:
-        return FloatingRodOperands(
+        return FloatingSpatialRodOperands(
             **common,
             num_internal_dofs=dofs,
             num_velocities=dofs + 6,
             gravity_world=gravity,
         )
-    return RodOperands(**common, num_dofs=dofs, gravity_base=gravity)
+    return SpatialRodOperands(**common, num_dofs=dofs, gravity_base=gravity)
 
 
 def recorded_kinematics_operands(model) -> RodKinematicsOperands:

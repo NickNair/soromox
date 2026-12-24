@@ -42,6 +42,36 @@ def integrated_twist_directional_derivatives(
     values = planar_left_jacobian_coefficients(z, cutoff)
     slopes = planar_left_jacobian_derivatives(z, values)
     second = planar_left_jacobian_second_derivatives(z, values, slopes, cutoff)
+    return _twist_derivatives_from_coefficients(
+        omega, omega_dot, omega_ddot, direction, values, slopes, second
+    )
+
+
+@wp.func
+def _twist_derivatives_from_coefficients(
+    omega: wp.vec3d,
+    omega_dot: wp.vec3d,
+    omega_ddot: wp.vec3d,
+    direction: wp.vec3d,
+    values: wp.vec3d,
+    slopes: wp.vec2d,
+    second: wp.vec2d,
+) -> tuple[wp.vec3d, wp.vec3d, wp.vec3d]:
+    """Reuse the planar Jacobian coefficients across twist directions.
+
+    Args:
+        omega: Integrated planar twist.
+        omega_dot: Integrated twist velocity.
+        omega_ddot: Integrated twist acceleration.
+        direction: Change in the integrated twist.
+        values: Left Jacobian coefficients.
+        slopes: First derivatives with respect to the squared angle.
+        second: Second derivatives with respect to the squared angle.
+
+    Returns:
+        Variations of velocity, acceleration without bias and convective acceleration.
+    """
+    z = omega[0]
     A = _small_adjoint(omega)
     A2 = A * A
     B = _small_adjoint(omega_dot)
@@ -114,12 +144,14 @@ def local_motion_directional_derivatives(
         Pose direction ``T @ omega_direction`` and the variations of local
         velocity and acceleration in the proximal frame.
     """
-    velocity_q, acceleration_q, convective_q = integrated_twist_directional_derivatives(
-        omega, omega_dot, omega_ddot, omega_direction
-    )
     z = omega[0]
-    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
+    cutoff = wp.float64(0.0)
+    values = planar_left_jacobian_coefficients(z, cutoff)
     slopes = planar_left_jacobian_derivatives(z, values)
+    second = planar_left_jacobian_second_derivatives(z, values, slopes, cutoff)
+    velocity_q, acceleration_q, convective_q = _twist_derivatives_from_coefficients(
+        omega, omega_dot, omega_ddot, omega_direction, values, slopes, second
+    )
     A = _small_adjoint(omega)
     A2 = A * A
     T = wp.identity(n=3, dtype=wp.float64) + values[1] * A + values[2] * A2

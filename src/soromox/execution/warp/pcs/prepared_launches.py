@@ -4,6 +4,7 @@ import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
+from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -27,7 +28,9 @@ from .operands import (
     PCSKinematicsShapes,
     PCSPipelineShapes,
     dynamics_operands,
+    recorded_dynamics_operands,
 )
+from .planar import planar_rod_operands
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
 
@@ -151,6 +154,33 @@ def dynamics(model, batch_size, device):
             chain(*prefix, v, *suffix, *outputs)
 
     return launch
+
+
+def inertial_force_and_jvp(model, batch_size, device, directions=1):
+    """Prepare the analytical inertial force JVP of a fixed or floating PCS.
+
+    Planar rods use the native SE(2) recurrence on the constants of the planar
+    Jet path. Spatial rods use the SE(3) recurrence shared with GVS.
+
+    Args:
+        model: Planar or spatial PCS model.
+        batch_size: Number of states.
+        device: Target Warp device or alias.
+        directions: Directions per state, sharing the state terms.
+
+    Returns:
+        Callable writing the inertial force ``(E, N)`` and its variations
+        ``(E * directions, N)`` into supplied arrays.
+    """
+    device = wp.get_device(device)
+    operands = (
+        planar_rod_operands(model, device)
+        if model.is_planar
+        else recorded_dynamics_operands(model, device)
+    )
+    return prepare_inertial_force_and_jvp(
+        operands, batch_size, device, directions=directions
+    )
 
 
 def kinematics(model, batch_size, device, count, operation):

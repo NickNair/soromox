@@ -29,6 +29,29 @@ def _root_rotation(base_pose: wp.array2d[wp.float64], environment: int) -> wp.ma
 
 
 @wp.func
+def _root_rotation_direction(
+    q: wp.array2d[wp.float64], dq: wp.array2d[wp.float64], state: int, row: int
+) -> Vec6d:
+    """Body angular variation of a normalized scalar-last quaternion.
+
+    The imaginary part of 2 * inverse(q) * dq includes the derivative
+    of normalization. At zero use the rotation helper's identity fallback.
+    """
+    xyz = wp.vec3d(q[state, 0], q[state, 1], q[state, 2])
+    w = q[state, 3]
+    norm_sq = wp.dot(xyz, xyz) + w * w
+    result = Vec6d()
+    if norm_sq > wp.float64(0.0):
+        dxyz = wp.vec3d(dq[row, 0], dq[row, 1], dq[row, 2])
+        angle = (wp.float64(2.0) / norm_sq) * (
+            w * dxyz - dq[row, 3] * xyz - wp.cross(xyz, dxyz)
+        )
+        for k in range(3):
+            result[k] = angle[k]
+    return result
+
+
+@wp.func
 def _root_jacobian_column(rotation: wp.mat33d, column: int) -> Vec6d:
     """Return a column of the angular and linear velocity map diag(R.T, R.T).
 

@@ -11,19 +11,29 @@ try:
 except ImportError:
     pytest.skip("Warp is required for native evaluator tests", allow_module_level=True)
 
+from soromox.autodiff import custom_jvp_mode
 from soromox.execution.warp import RodDesignParameters, WarpEvaluator
 from soromox.execution.warp.common.recorded import RecordedGraph
 from soromox.execution.warp.derivative_method import (
     DerivativeMethod,
     derivative_method_code,
 )
+from soromox.execution.warp.gvs import prepared_launches as gvs_launches
 from soromox.execution.warp.gvs import recording as gvs_recording
+from soromox.execution.warp.pcs import prepared_launches as pcs_launches
 from soromox.execution.warp.recording.dynamics import (
     DenseDynamicsBatch,
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
-from soromox.systems import PCSStructure, PlanarPCSStructure
+from soromox.execution.warp.rod.inverse_dynamics import (
+    JetInverseDynamicsJVP,
+    prepare_inertial_force_and_jvp,
+)
+from soromox.execution.warp.rod.operands import PlanarRodOperands
+from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
+
+from ._equivalence import inertial_directions, inertial_force_jvp
 
 
 @pytest.mark.parametrize(
@@ -525,11 +535,175 @@ def test_prepared_jvp_bindings(request, factory, native_warp_device, monkeypatch
         )
 
 
+def test_planar_inertial_force_and_jvp_from_operands(native_warp_device):
+    """Run the SE(2) recurrence directly from arrays without a model or recorder."""
+    device = native_warp_device
+
+    def array(values, dtype=wp.float64):
+        return wp.array(np.asarray(values), dtype=dtype, device=device)
+
+    # A 2 kg mass halfway along a unit rod with a single extension coordinate.
+    # The effective inertia is 2 * 0.5**2, independent of the extension.
+    operands = PlanarRodOperands(
+        num_velocities=1,
+        floating=False,
+        indices=array([[-1, 0, -1]], wp.int32),
+        scales=array([[0.0, 1.0, 0.0]]),
+        reference=array([[0.0, 1.0, 0.0]], wp.vec3d),
+        points=array([[0.5, 1.0]]),
+        masses=array(np.diag([0.0, 2.0, 2.0])[None, None], wp.mat33d),
+        gravity=array([[0.0, 0.0, 0.0]], wp.vec3d),
+        eps=array([1e-6, 1e-6]),
+    )
+    launch = prepare_inertial_force_and_jvp(operands, 1, device, directions=2)
+    q, v, a = array([[0.1]]), array([[0.0]]), array([[3.0]])
+    dq, dv, da = array([[1.0], [0.0]]), array([[0.0], [0.0]]), array([[0.0], [2.0]])
+    force, dforce = wp.empty_like(a), wp.empty_like(da)
+    launch(q, v, a, dq, dv, da, (force, dforce))
+    assert_allclose(force.numpy(), [[1.5]])
+    assert_allclose(dforce.numpy(), [[0.0], [1.0]])
+
+
+def test_inertial_force_jvp_launch_contract(fixed_basis_rod, native_warp_device):
+    """Reject invalid dimensions, overlapping buffers and tape recording."""
+    model = fixed_basis_rod
+    prepare = (
+        gvs_launches if isinstance(model, GVS) else pcs_launches
+    ).inertial_force_and_jvp
+    device = native_warp_device
+    with pytest.raises(ValueError, match="batch_size"):
+        prepare(model, 0, device)
+    with pytest.raises(ValueError, match="directions"):
+        prepare(model, 1, device, directions=0)
+    launch = prepare(model, 1, str(device), directions=2)
+    n = model.num_velocities
+    q = wp.ones((1, model.num_coordinates), dtype=wp.float64, device=device)
+    dq = wp.zeros((2, model.num_coordinates), dtype=wp.float64, device=device)
+    state = wp.zeros((1, n), dtype=wp.float64, device=device)
+    storage = wp.zeros((3, n), dtype=wp.float64, device=device)
+    direction = storage[:2]
+    outputs = (wp.empty_like(state), wp.empty_like(direction))
+    with pytest.raises(ValueError, match="shape"):
+        launch(q, state, state, dq, direction, state, outputs)
+    with pytest.raises(ValueError, match="shape"):
+        launch(q, state, state, dq, direction, direction, outputs[::-1])
+    args = (q, state, state, dq, direction, direction)
+    for invalid in (
+        (state, outputs[1]),
+        (outputs[0], storage[1:]),
+        (storage[2:], storage[1:]),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            launch(*args, invalid)
+    if n == model.num_coordinates:
+        with pytest.raises(ValueError, match="overlap"):
+            launch(*args, (dq[:1], outputs[1]))
+    # Input buffers can alias. An already bound launch must still reject tapes.
+    launch(*args, outputs)
+    with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
+        launch(*args, outputs)
+
+
+@pytest.mark.parametrize("derivative_method", ["autodiff", "analytical"])
+def test_inverse_dynamics_jvp_optional_inputs(
+    fixed_basis_rod, native_warp_device, derivative_method
+):
+    """Check omitted seeds, passive terms, output aliasing and unsupported inputs."""
+    model = fixed_basis_rod
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=2).dynamics()
+    inverse = dyn.prepare_inverse_dynamics_jvp(
+        directions=3, derivative_method=derivative_method
+    )
+    rng = np.random.default_rng(25)
+    q, v, a, passive, dpassive = (
+        wp.array(rng.normal(size=(rows, n)), dtype=wp.float64, device=device)
+        for rows, n in [
+            (2, model.num_coordinates),
+            *[(2, model.num_velocities)] * 3,
+            (6, model.num_velocities),
+        ]
+    )
+    value, tangent = inverse(q, v, a)
+    original = value.numpy().copy()
+    assert not tangent.numpy().any()
+    for p, dp in ((passive, None), (None, dpassive), (passive, dpassive), (None, None)):
+        value, tangent = inverse(q, v, a, passive_force=p, dpassive_force=dp)
+        assert_allclose(value.numpy(), original + (0 if p is None else p.numpy()))
+        assert_allclose(tangent.numpy(), 0 if dp is None else dp.numpy())
+    if derivative_method == "analytical":
+        with pytest.raises(ValueError, match="overlap"):
+            inverse(q, v, a, passive_force=value)
+        for name in ("parameters", "dparameters"):
+            with pytest.raises(NotImplementedError, match="physical parameters"):
+                inverse(q, v, a, **{name: object()})
+
+
+def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
+    fixed_basis_rod, native_warp_device
+):
+    """Replay the low-level multi-direction launch with updated and replaced arrays."""
+    model = fixed_basis_rod
+    device = native_warp_device
+    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    n = model.num_velocities
+    samples = [
+        inertial_directions(n, seed, model.num_coordinates) for seed in (8, 9, 10)
+    ]
+
+    def inputs(sample: tuple[np.ndarray, ...]) -> list[np.ndarray]:
+        q, v, a, dq, dv, da = sample
+        return [q[None], v[None], a[None], dq, dv, da]
+
+    def array(x: np.ndarray) -> wp.array:
+        return wp.array(x, dtype=wp.float64, device=device)
+
+    rows = samples[0][3].shape[0]
+    launch = family.inertial_force_and_jvp(model, 1, device, directions=rows)
+    outputs = (
+        wp.empty((1, n), dtype=wp.float64, device=device),
+        wp.empty((rows, n), dtype=wp.float64, device=device),
+    )
+
+    def call(arrays: list[wp.array]) -> tuple[np.ndarray, ...]:
+        launch(*arrays, outputs)
+        return tuple(output.numpy() for output in outputs)
+
+    def check(actual: tuple[np.ndarray, ...], x: list[np.ndarray]) -> None:
+        for got, want in zip(
+            actual, inertial_force_jvp(model, device, *x), strict=True
+        ):
+            assert_allclose(got, want, rtol=1e-14, atol=1e-15)
+
+    first = inputs(samples[0])
+    buffers = [array(x) for x in first]
+    check(call(buffers), first)
+
+    changed = inputs(samples[1])
+    for buffer, x in zip(buffers, changed, strict=True):
+        buffer.assign(x)
+    check(call(buffers), changed)
+
+    replaced = inputs(samples[2])
+    check(call([array(x) for x in replaced]), replaced)
+
+    if device.is_cuda:
+        call(buffers)
+        with wp.ScopedCapture(device=device) as capture:
+            launch(*buffers, outputs)
+        for buffer, x in zip(buffers, first, strict=True):
+            buffer.assign(x)
+        for output in outputs:
+            output.zero_()
+        wp.capture_launch(capture.graph)
+        check(tuple(output.numpy() for output in outputs), first)
+
+
 def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_device):
     """Check changed values, replaced arrays, an omitted seed and CUDA replay.
 
     Args:
-        rod_jvp_case: Rod and states for the inverse dynamics calls.
+        rod_jvp_case: Rod and states for the inverse dynamics JVPs.
         native_warp_device: CPU or CUDA device.
 
     Returns:
@@ -538,9 +712,15 @@ def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_dev
     model, states, _ = rod_jvp_case
     device = native_warp_device
     dyn = WarpEvaluator(model, device=device, batch_size=len(states[0])).dynamics()
-    inverse = dyn.prepare_inverse_dynamics_jvp(
-        derivative_method=DerivativeMethod.ANALYTICAL
-    )
+    if getattr(model, "_uses_fixed_strain_basis", True):
+        inverse = dyn.prepare_inverse_dynamics_jvp(
+            derivative_method=DerivativeMethod.ANALYTICAL
+        )
+    else:
+        # Nonlinear fields can use the local rule inside Jets.
+        inverse = JetInverseDynamicsJVP(
+            dyn, derivative_method=DerivativeMethod.ANALYTICAL
+        )
     rng = np.random.default_rng(37)
 
     def inputs(shift):
@@ -1403,6 +1583,51 @@ def _adjoint_products(dots, seeds, dq, dv, gq, gv):
         axis=1
     )
     return product, transpose
+
+
+def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
+    fixed_basis_rod, native_warp_device
+):
+    """Pair DI with w and compare with the recorded VJP seeded by w a.T, w and w."""
+    model = fixed_basis_rod
+    device = native_warp_device
+    n = model.num_velocities
+    samples = [inertial_directions(n, seed, model.num_coordinates) for seed in (11, 12)]
+    q, v, a, dq, dv, da = (
+        np.stack(x) if i < 3 else np.concatenate(x)
+        for i, x in enumerate(zip(*samples, strict=True))
+    )
+    _, force_jvp = inertial_force_jvp(model, device, q, v, a, dq, dv, da)
+    rows = dq.shape[0] // len(samples)
+    w = np.random.default_rng(13).normal(size=dv.shape)
+    state = np.repeat(np.arange(len(samples)), rows)
+
+    def array(x: np.ndarray) -> wp.array:
+        return wp.array(x, dtype=wp.float64, device=device)
+
+    dyn = WarpEvaluator(model, device=device, batch_size=len(samples)).dynamics()
+    grad_q, grad_v = dyn.prepare_vjp(directions=rows)(
+        array(q),
+        array(v),
+        inertia=array(np.einsum("ri,rj->rij", w, a[state])),
+        bias=array(w),
+        gravity=array(w),
+    )
+    with custom_jvp_mode(False):
+        mass = np.stack(
+            [np.asarray(model._assemble_dynamics_terms(x, y)[0]) for x, y in zip(q, v)]
+        )
+    paired = np.sum(w * force_jvp, axis=1)
+    transposed = (
+        np.sum(grad_q.numpy() * dq, axis=1)
+        + np.sum(grad_v.numpy() * dv, axis=1)
+        + np.einsum("ri,rij,rj->r", w, mass[state], da)
+    )
+    assert_allclose(paired, transposed, rtol=1e-10, atol=1e-10)
+    assert not paired[rows - 1 :: rows].any()
+    assert (np.abs(paired.reshape(-1, rows)[:, -3:-1]) > 0).all()
+    if not model.floating_base:
+        assert (np.abs(paired.reshape(-1, rows)[:, :-1]) > 0).all()
 
 
 def test_analytical_jvp_is_adjoint_to_recorded_vjp(rod_jvp_case, native_warp_device):

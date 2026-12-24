@@ -9,16 +9,17 @@ class DerivativeMethod(Enum):
     """How a prepared Warp operation differentiates the stages that offer a choice.
 
     The operation itself fixes the direction of differentiation through
-    ``prepare_jvp`` or ``prepare_vjp``. This selection is internal until the
-    analytical rules cover the corresponding public operations.
-    Only dynamics, inverse dynamics and acceleration use local motion bias.
+    ``prepare_jvp`` or ``prepare_vjp``. The selected method controls which
+    derivative rules the operation uses.
     Inertia products, kinetic energy and recorded VJPs reject ANALYTICAL.
 
     Attributes:
         AUTODIFF: Differentiate every stage with Warp Jets or the recorded tape.
-        ANALYTICAL: Differentiate the local motion of each rod sample with the
-            analytical SE(2) or SE(3) rule. Jets carry inputs into the rule and
-            propagate its outputs through the remaining stages.
+        ANALYTICAL: For the inverse dynamics JVP, differentiate the inertial
+            force recurrence with fixed strain bases and physical parameters.
+            For dynamics and acceleration JVPs, compose analytical SE(2) or
+            SE(3) local motion with Jets. Unsupported operations raise
+            NotImplementedError.
     """
 
     AUTODIFF = "autodiff"

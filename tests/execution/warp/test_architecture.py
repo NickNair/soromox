@@ -731,8 +731,33 @@ def test_warp_model_import_boundaries() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_spatial_rod_operands() -> None:
+    """GVS extends the same fixed and floating spatial layouts used by PCS."""
+    from soromox.execution.warp.gvs.operands import GVSFloatingOperands, GVSOperands
+    from soromox.execution.warp.rod import operands
+
+    assert issubclass(GVSOperands, operands.SpatialRodOperands)
+    assert issubclass(GVSFloatingOperands, operands.FloatingSpatialRodOperands)
+    assert not hasattr(operands, "RodOperands")
+    assert not hasattr(operands, "FloatingRodOperands")
+
+
+def test_rod_jet_descriptor_names() -> None:
+    """Expose the canonical spatial descriptor without compatibility aliases."""
+    pytest.importorskip("warp")
+    from soromox.execution.warp.rod import jets, samples
+    from soromox.execution.warp.rod.jets import spatial
+
+    assert jets.SpatialRodJetData is spatial.SpatialRodJetData
+    assert "SpatialRodJetData" in jets.__all__
+    assert "RodJetData" not in jets.__all__
+    assert not hasattr(jets, "RodJetData")
+    assert not hasattr(spatial, "RodJetData")
+    assert not hasattr(samples, "_DirectionalSamples")
+
+
 def test_rod_jet_derivative_method() -> None:
-    """Check the shared method representation and spatial import compatibility.
+    """Check the shared derivative method representation.
 
     Returns:
         None. All rod descriptors default to autodiff and store a method code.
@@ -743,11 +768,8 @@ def test_rod_jet_derivative_method() -> None:
         DERIVATIVE_METHOD_AUTODIFF,
         derivative_method_code,
     )
-    from soromox.execution.warp.rod import jets
     from soromox.execution.warp.rod.jets import planar, spatial
 
-    assert jets.SpatialRodJetData is spatial.SpatialRodJetData
-    assert jets.RodJetData is spatial.RodJetData is jets.SpatialRodJetData
     assert derivative_method_code("autodiff") == DERIVATIVE_METHOD_AUTODIFF
     assert derivative_method_code("analytical") == DERIVATIVE_METHOD_ANALYTICAL
     assert DERIVATIVE_METHOD_AUTODIFF != DERIVATIVE_METHOD_ANALYTICAL
@@ -768,6 +790,7 @@ def test_rod_derivative_docstrings() -> None:
     """
     pytest.importorskip("warp")
     from soromox.execution.warp.recording import vjp
+    from soromox.execution.warp.rod.inverse_dynamics import jvp
     from soromox.execution.warp.rod.jets import (
         acceleration,
         common,
@@ -781,7 +804,8 @@ def test_rod_derivative_docstrings() -> None:
     functions = [
         acceleration.AccelerationJVP.__call__,
         inertia.InertiaActionJVP.__call__,
-        inertia.InverseDynamicsJVP.__call__,
+        jvp.AnalyticalInverseDynamicsJVP.__call__,
+        jvp.JetInverseDynamicsJVP.__call__,
         inertia.KineticEnergyJVP.__call__,
         common.DynamicsJVP.__call__,
         vjp.DynamicsVJP.__call__,
@@ -790,6 +814,7 @@ def test_rod_derivative_docstrings() -> None:
         acceleration,
         common,
         inertia,
+        jvp,
         planar,
         planar_samples,
         spatial,

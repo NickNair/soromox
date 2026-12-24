@@ -324,32 +324,18 @@ def state_batch() -> Callable[[Any], tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray
     return make
 
 
-@pytest.fixture(
-    params=[
-        "planar",
-        "planar_floating",
-        "pcs",
-        "pcs_floating",
-        "gvs",
-        "sigmoid",
-        "gvs_floating",
-    ]
+_FIXED_BASIS_RODS = (
+    "planar",
+    "planar_floating",
+    "pcs",
+    "pcs_floating",
+    "gvs",
+    "gvs_floating",
 )
-def rod_jvp_case(request, make_planar_pcs_model, make_pcs_model, make_gvs_model):
-    """Build rod states at zero, small and ordinary rotations.
 
-    Args:
-        request: Rod family and base configuration.
-        make_planar_pcs_model: Planar PCS factory.
-        make_pcs_model: Spatial PCS factory.
-        make_gvs_model: GVS factory.
 
-    Returns:
-        Model, states (q, v, a) and directions (dq, dv, da). Each state has
-        three consecutive directions covering zero, configuration alone and
-        all three inputs together.
-    """
-    family = request.param
+def _jvp_model(family, make_planar_pcs_model, make_pcs_model, make_gvs_model):
+    """Build one of the fixed or floating rods used by the JVP tests."""
     floating = family.endswith("_floating")
     if family.startswith(("planar", "pcs")):
         factory = (
@@ -365,6 +351,34 @@ def rod_jvp_case(request, make_planar_pcs_model, make_pcs_model, make_gvs_model)
             floating_base=floating,
             fixed_mount=floating,
         )
+    return model
+
+
+@pytest.fixture(params=_FIXED_BASIS_RODS)
+def fixed_basis_rod(request, make_planar_pcs_model, make_pcs_model, make_gvs_model):
+    """A model supported by both inverse dynamics JVP methods."""
+    return _jvp_model(
+        request.param, make_planar_pcs_model, make_pcs_model, make_gvs_model
+    )
+
+
+@pytest.fixture(params=[*_FIXED_BASIS_RODS, "sigmoid"])
+def rod_jvp_case(request, make_planar_pcs_model, make_pcs_model, make_gvs_model):
+    """Build rod states at zero, small and ordinary rotations.
+
+    Args:
+        request: Rod family and base configuration.
+        make_planar_pcs_model: Planar PCS factory.
+        make_pcs_model: Spatial PCS factory.
+        make_gvs_model: GVS factory.
+
+    Returns:
+        Model, states (q, v, a) and directions (dq, dv, da). Each state has
+        three consecutive directions covering zero, configuration alone and
+        all three inputs together.
+    """
+    family = request.param
+    model = _jvp_model(family, make_planar_pcs_model, make_pcs_model, make_gvs_model)
     rng = np.random.default_rng(23)
     nq, n = model.num_coordinates, model.num_velocities
     scales = np.array([0.0, 1e-7, 0.3])[:, None]

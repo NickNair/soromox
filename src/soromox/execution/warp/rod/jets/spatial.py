@@ -15,7 +15,7 @@ from ...common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_second_derivatives,
 )
 from ...common.magnus import magnus_node, magnus_weights
-from ...common.motion_subspace.se3 import body_motion_and_directions
+from ...common.motion_subspace.se3 import motion_and_directions
 from ...common.se3 import Vec6d
 from ...common.spatial import spatial_momentum_components
 from ...derivative_method import (
@@ -99,10 +99,6 @@ class SpatialRodJetData:
     gravity: wp.array[wp.float64]
     strain: RodStrainData
     derivative_method: int
-
-
-# Keep the original import available to packed Warp integrations.
-RodJetData = SpatialRodJetData
 
 
 @wp.func
@@ -824,7 +820,7 @@ def local_motion_jets(
     weights, weights_direction = _weight_parts(tangent)
     weights_dot, weights_dot_direction = _weight_parts(rate)
     velocity, acceleration, velocity_direction, acceleration_direction = (
-        body_motion_and_directions(
+        motion_and_directions(
             omega,
             omega_dot,
             omega_ddot,

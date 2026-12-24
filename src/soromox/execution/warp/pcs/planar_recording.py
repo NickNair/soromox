@@ -17,7 +17,7 @@ from ..common.recorded import (
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
 from ..rod.jets import J, seeded
-from .operands import dynamics_operands
+from .planar import planar_rod_operands
 from .serial_chain import _planar_point_motion
 
 
@@ -597,39 +597,26 @@ class PlanarRecording:
         Returns:
             None. Stores the constant arrays shared by all batch rows.
         """
-        op = dynamics_operands(model, device)
+        op = planar_rod_operands(model, device)
         self.device = device
-        self.floating = model.floating_base
-        self.count = op.num_segments
+        self.floating = op.floating
+        self.count = model.num_segments
         self._layouts = {}
+        self.indices, self.scales = op.indices, op.scales
+        self.points, self.masses = op.points, op.masses
+        self.reference, self.gravity, self.eps = op.reference, op.gravity, op.eps
         self.scale_rotation = model.scale_rotational_basis_by_length
         self.normalized = array(
-            np.asarray(op.local_points) / np.asarray(model.L)[:, None], device
+            np.asarray(model.dynamics_local_points) / np.asarray(model.L)[:, None],
+            device,
         )
         self.lengths = array(model.L, device)
         self.ends = np.cumsum(np.asarray(model.L))
-        indices = np.asarray(op.active_strain_indices)
-        if self.floating:
-            indices = np.where(indices >= 0, indices + 3, indices)
-        self.indices = array(indices, device)
-        active = np.full((model.num_velocities, 2), -1, dtype=np.int32)
-        active[indices[indices >= 0]] = np.argwhere(indices >= 0)
+        indices = np.asarray(model.active_strain_indices)
+        active = np.full((op.num_velocities, 2), -1, dtype=np.int32)
+        offset = 3 if op.floating else 0
+        active[offset + indices[indices >= 0]] = np.argwhere(indices >= 0)
         self.active = wp.array(active, dtype=wp.vec2i, device=device)
-        self.scales = array(op.active_strain_scales, device)
-        self.points = array(op.local_points, device)
-        self.eps = array([op.global_eps, op.tangent_eps], device)
-        self.reference = wp.array(
-            np.asarray(op.reference_strain).reshape(-1, 3),
-            dtype=wp.vec3d,
-            device=device,
-        )
-        self.gravity = wp.array(
-            np.asarray(op.gravity_world if self.floating else op.gravity_base).reshape(
-                1, 3
-            ),
-            dtype=wp.vec3d,
-            device=device,
-        )
         self.base = (
             None
             if self.floating
@@ -639,13 +626,8 @@ class PlanarRecording:
                 device=device,
             )
         )
-        masses = np.asarray(op.weighted_inertias)
+        masses = np.asarray(model.weighted_inertias)
         self.weighted = array(masses.reshape(-1, masses.shape[-1]), device)
-        if masses.shape[-1] == 3:
-            masses = masses[..., None] * np.eye(3)
-        self.masses = wp.array(
-            masses.reshape(self.count, -1, 3, 3), dtype=wp.mat33d, device=device
-        )
 
     def jet_conversion(self, bindings):
         """Bind one reusable launch to the distinct designs in a batch.

@@ -37,6 +37,7 @@ from .recording.dynamics import (
 )
 from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
 from .recording.vjp import DynamicsVJP
+from .rod import inverse_dynamics
 from .rod.jets import (
     DynamicsJVP,
     J,
@@ -46,7 +47,7 @@ from .rod.jets import (
 from .rod.jets import planar as planar_jets
 from .rod.jets import spatial as spatial_jets
 from .rod.jets.acceleration import AccelerationJVP
-from .rod.jets.inertia import InertiaActionJVP, InverseDynamicsJVP, KineticEnergyJVP
+from .rod.jets.inertia import InertiaActionJVP, KineticEnergyJVP
 
 if TYPE_CHECKING:
     from .gvs.operands import GVSOperandSource
@@ -576,23 +577,30 @@ class DynamicsEvaluator:
         *,
         directions: int = 1,
         derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
-    ) -> InverseDynamicsJVP:
+    ) -> (
+        inverse_dynamics.JetInverseDynamicsJVP
+        | inverse_dynamics.AnalyticalInverseDynamicsJVP
+    ):
         """Prepare the effort for a prescribed acceleration and its derivative.
 
         Args:
             directions: Consecutive seed rows per state.
-            derivative_method: Internal selection of the local motion rule.
+            derivative_method: AUTODIFF uses Jets. ANALYTICAL uses the complete
+                inertial force recurrence for fixed or floating rods with a
+                fixed strain basis and fixed physical parameters.
 
         Returns:
             A callable accepting q, v, a and keyword directions dq, dv and da.
             It returns M a + bias + gravity and its directions in reusable arrays.
             Supply passive_force and dpassive_force to include passive effort
             as in model.inverse_dynamics.
+
+        Raises:
+            NotImplementedError: Analytical requests with nonlinear strain or
+                design parameters. Per-call physical inputs fail at binding.
         """
-        return InverseDynamicsJVP(
-            self,
-            self._direction_rows(directions),
-            derivative_method=DerivativeMethod(derivative_method),
+        return inverse_dynamics.prepare_inverse_dynamics_jvp(
+            self, directions=directions, derivative_method=derivative_method
         )
 
     def prepare_kinetic_energy_jvp(

@@ -27,7 +27,7 @@ class _VectorProjection:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
             action_only: Skip bias and gravity when only M x is needed.
-            derivative_method: Local motion rule for inverse dynamics.
+            derivative_method: Local motion rule for the velocity bias.
 
         Returns:
             None. Records the projection and expected input shapes.
@@ -94,135 +94,6 @@ class InertiaActionJVP(_VectorProjection):
         dq = self.directions.state(q, dq)
         self.bind(x, dx)
         return self.project(q, None, dq, None, parameters=parameters)
-
-
-@wp.kernel
-def _required_force(
-    bias: wp.array2d[wp.float64],
-    gravity_inertia: wp.array2d[wp.float64],
-    passive_force: wp.array2d[wp.float64],
-    dbias: wp.array2d[wp.float64],
-    dgravity_inertia: wp.array2d[wp.float64],
-    dpassive_force: wp.array2d[wp.float64],
-    force: wp.array2d[wp.float64],
-    dforce: wp.array2d[wp.float64],
-):
-    """Assemble generalized effort and its total variation.
-
-    Args:
-        bias: Convective force.
-        gravity_inertia: Gravity plus M a.
-        passive_force: Optional passive forces by state.
-        dbias: Convective force variation.
-        dgravity_inertia: Variation of gravity plus M a.
-        dpassive_force: Optional passive force variations.
-        force: Required effort per state.
-        dforce: Required effort directions.
-
-    Returns:
-        None. Writes one effort per state and one variation per direction.
-    """
-    row, i = wp.tid()
-    directions = dforce.shape[0] // force.shape[0]
-    state = row // directions
-    if row % directions == 0:
-        value = bias[row, i] + gravity_inertia[row, i]
-        if passive_force:
-            value += passive_force[state, i]
-        force[state, i] = value
-    delta = dbias[row, i] + dgravity_inertia[row, i]
-    if dpassive_force:
-        delta += dpassive_force[row, i]
-    dforce[row, i] = delta
-
-
-class InverseDynamicsJVP(_VectorProjection):
-    """Prepared generalized effort for a prescribed acceleration."""
-
-    def __init__(self, dynamics, rows, *, derivative_method):
-        """Prepare the force projection with a variable acceleration.
-
-        Args:
-            dynamics: Dense rod dynamics evaluator.
-            rows: Total number of directions.
-            derivative_method: Local motion rule used for velocity bias.
-
-        Returns:
-            None. Allocates reusable effort and direction buffers.
-        """
-        super().__init__(
-            dynamics, rows, action_only=False, derivative_method=derivative_method
-        )
-        self._value = wp.empty(self.vector_shape, dtype=wp.float64, device=self.device)
-        self._tangent = wp.empty(
-            self.tangent_shape, dtype=wp.float64, device=self.device
-        )
-        terms, dots = self.project.results
-        self._assemble = wp.launch(
-            _required_force,
-            self.tangent_shape,
-            [
-                terms.bias,
-                terms.gravity,
-                None,
-                dots.bias,
-                dots.gravity,
-                None,
-                self._value,
-                self._tangent,
-            ],
-            device=self.device,
-            record_cmd=True,
-        )
-        self._passive = LaunchInput(self._assemble, 2)
-        self._dpassive = LaunchInput(self._assemble, 5)
-
-    def __call__(
-        self,
-        q,
-        v,
-        a,
-        *,
-        dq=None,
-        dv=None,
-        da=None,
-        passive_force=None,
-        dpassive_force=None,
-        parameters=None,
-        dparameters=None,
-    ):
-        """Evaluate M a + bias + gravity and optionally add passive effort.
-
-        Args:
-            q: Configurations shaped (E, Nq).
-            v: Velocities shaped (E, Nv).
-            a: Prescribed acceleration shaped (E, Nv).
-            dq: Configuration directions shaped (E * D, Nq).
-            dv: Velocity directions shaped (E * D, Nv).
-            da: Optional acceleration directions (E * D, Nv).
-            passive_force: Optional passive force shaped (E, Nv).
-            dpassive_force: Total passive force directions (E * D, Nv).
-                Omitted directions are zero.
-            parameters: Precomputed physical Jets or ordinary operands.
-            dparameters: Optional seeds for bound designs.
-
-        Returns:
-            Reusable effort (E, Nv) and derivative (E * D, Nv) arrays.
-        """
-        device = self._value.device
-        if passive_force is not None:
-            _check_array(passive_force, self._value.shape, device)
-        if dpassive_force is not None:
-            _check_array(dpassive_force, self._tangent.shape, device)
-        parameters = self.directions.resolve(parameters, dparameters)
-        dq = self.directions.state(q, dq)
-        dv = self.directions.state(v, dv)
-        self.bind(a, da)
-        self._passive.bind(passive_force)
-        self._dpassive.bind(dpassive_force)
-        self.project(q, v, dq, dv, parameters=parameters)
-        self._assemble.launch()
-        return self._value, self._tangent
 
 
 @wp.kernel

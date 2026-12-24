@@ -14,6 +14,7 @@ from soromox.execution.warp.common.floating_kinematics import (
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
 
 from ..config import gvs_block_dim
+from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from . import (
     launch_homogeneous_cell_terms,
     launch_homogeneous_cooperative_joint_terms,
@@ -265,6 +266,28 @@ def dynamics(model, batch_size, device):
             launch_homogeneous_persistent_chain(v, *args, *outputs)
 
     return launch
+
+
+def inertial_force_and_jvp(model, batch_size, device, directions=1):
+    """Prepare the analytical inertial force JVP of a fixed or floating GVS rod.
+
+    Args:
+        model: GVS model with a fixed strain basis.
+        batch_size: Number of states.
+        device: Target Warp device or alias.
+        directions: Directions per state, sharing the state terms.
+
+    Returns:
+        Callable writing the inertial force ``(E, N)`` and its variations
+        ``(E * directions, N)`` into supplied arrays.
+
+    Raises:
+        NotImplementedError: For configuration-dependent strain.
+    """
+    device = wp.get_device(device)
+    return prepare_inertial_force_and_jvp(
+        dynamics_operands(model, device), batch_size, device, directions=directions
+    )
 
 
 def kinematics(model, batch_size, device, count, operation):

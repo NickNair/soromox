@@ -1,9 +1,43 @@
-"""Lift planar base states and project spatial dynamics and samples to the plane."""
+"""Prepare planar rod data and map between planar and spatial coordinates."""
 
 import numpy as np
 import warp as wp
 
 from soromox.execution.warp.common.buffers import array
+from soromox.execution.warp.rod.operands import PlanarRodOperands
+
+from .operands import dynamics_operands
+
+
+def planar_rod_operands(model, device) -> PlanarRodOperands:
+    """Map a planar PCS model to the SE(2) arrays used by all derivative paths."""
+    op = dynamics_operands(model, device)
+    indices = np.asarray(op.active_strain_indices)
+    if model.floating_base:
+        indices = np.where(indices >= 0, indices + 3, indices)
+    masses = np.asarray(op.weighted_inertias)
+    if masses.shape[-1] == 3:
+        masses = masses[..., None] * np.eye(3)
+    gravity = op.gravity_world if model.floating_base else op.gravity_base
+    return PlanarRodOperands(
+        num_velocities=model.num_velocities,
+        floating=model.floating_base,
+        indices=array(indices, device),
+        scales=array(op.active_strain_scales, device),
+        reference=wp.array(
+            np.asarray(op.reference_strain).reshape(-1, 3),
+            dtype=wp.vec3d,
+            device=device,
+        ),
+        points=array(op.local_points, device),
+        masses=wp.array(
+            masses.reshape(op.num_segments, -1, 3, 3), dtype=wp.mat33d, device=device
+        ),
+        gravity=wp.array(
+            np.asarray(gravity).reshape(1, 3), dtype=wp.vec3d, device=device
+        ),
+        eps=array([op.global_eps, op.tangent_eps], device),
+    )
 
 
 @wp.func

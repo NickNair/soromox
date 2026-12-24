@@ -234,6 +234,48 @@ def _translation(
 
 
 @wp.func
+def _exponential_blocks(xi: Vec6d):
+    """Compute the two blocks needed for motion and wrench transport.
+
+    Args:
+        xi: Integrated twist.
+
+    Returns:
+        Rotation and translation of exp(xi) in proximal axes.
+    """
+    rotation = wp.vec3d(xi[0], xi[1], xi[2])
+    angle_sq = wp.dot(rotation, rotation)
+    coefficients = _forward_coefficients(angle_sq)
+    translation = _translation(rotation, wp.vec3d(xi[3], xi[4], xi[5]), coefficients)
+    matrix = wp.mat33d()
+    for row in range(3):
+        for column in range(3):
+            matrix[row, column] = _rotation_entry(
+                rotation, angle_sq, coefficients, row, column
+            )
+    return matrix, translation
+
+
+@wp.func
+def _transport_motion(rotation: wp.mat33d, translation: wp.vec3d, x: Vec6d) -> Vec6d:
+    """Map motion to child axes using the inverse rotation and parent-frame offset."""
+    w = wp.vec3d(x[0], x[1], x[2])
+    u = wp.vec3d(x[3], x[4], x[5])
+    linear = rotation * (u - wp.cross(translation, w))
+    angular = rotation * w
+    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+
+
+@wp.func
+def _transport_wrench(rotation: wp.mat33d, translation: wp.vec3d, x: Vec6d) -> Vec6d:
+    """Map a child wrench to its parent using the same blocks as _transport_motion."""
+    forward = wp.transpose(rotation)
+    force = forward * wp.vec3d(x[3], x[4], x[5])
+    moment = forward * wp.vec3d(x[0], x[1], x[2]) + wp.cross(translation, force)
+    return Vec6d(moment[0], moment[1], moment[2], force[0], force[1], force[2])
+
+
+@wp.func
 def _exponential_transform(xi: Vec6d) -> wp.mat44d:
     """Evaluate the homogeneous SE(3) exponential of a spatial coordinate.
 
@@ -246,21 +288,11 @@ def _exponential_transform(xi: Vec6d) -> wp.mat44d:
     Returns:
         Homogeneous transform ``exp(xi)``.
     """
-    omega = wp.vec3d(xi[0], xi[1], xi[2])
-    linear = wp.vec3d(xi[3], xi[4], xi[5])
-    angle_sq = wp.dot(omega, omega)
-    exponential_coefficients = _forward_coefficients(angle_sq)
-    translation = _translation(omega, linear, exponential_coefficients)
+    rotation, translation = _exponential_blocks(xi)
     transform = wp.mat44d()
     for row in range(3):
         for column in range(3):
-            transform[row, column] = _rotation_entry(
-                omega,
-                angle_sq,
-                exponential_coefficients,
-                row,
-                column,
-            )
+            transform[row, column] = rotation[row, column]
         transform[row, 3] = translation[row]
     transform[3, 3] = wp.float64(1.0)
     return transform
