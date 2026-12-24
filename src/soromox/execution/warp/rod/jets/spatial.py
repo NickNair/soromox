@@ -18,7 +18,11 @@ from ...common.magnus import magnus_node, magnus_weights
 from ...common.motion_subspace.se3 import body_motion_and_directions
 from ...common.se3 import Vec6d
 from ...common.spatial import spatial_momentum_components
-from ...derivative_method import DerivativeMethod
+from ...derivative_method import (
+    DERIVATIVE_METHOD_ANALYTICAL,
+    DerivativeMethod,
+    derivative_method_code,
+)
 from ..basis import _basis_slot_value
 from ..strain import RodStrainData, profile
 from .common import (
@@ -51,7 +55,7 @@ class SpatialVectorJet:
 
 
 @wp.struct
-class RodJetData:
+class SpatialRodJetData:
     """Joint and cell data shared by spatial rod derivatives.
 
     Attributes:
@@ -73,8 +77,7 @@ class RodJetData:
         weighted_masses: Weighted diagonal or full spatial inertias at mass samples.
         gravity: Root gravity in spatial coordinates.
         strain: Coefficients and coordinate maps for nonlinear strain fields.
-        use_analytical_derivatives: Differentiate the local motion of every joint and cell
-            with the analytical SE(3) rule instead of Jet arithmetic.
+        derivative_method: Warp method code for SE(3) joint and cell motion.
     """
 
     floating: bool
@@ -95,7 +98,11 @@ class RodJetData:
     weighted_masses: wp.array2d[J.scalar]
     gravity: wp.array[wp.float64]
     strain: RodStrainData
-    use_analytical_derivatives: bool
+    derivative_method: int
+
+
+# Keep the original import available to packed Warp integrations.
+RodJetData = SpatialRodJetData
 
 
 @wp.func
@@ -309,7 +316,7 @@ def strain_pair(
 
 @wp.func
 def _sample_strain(
-    model: RodJetData,
+    model: SpatialRodJetData,
     segment: int,
     item: int,
     node: int,
@@ -438,7 +445,7 @@ def magnus_direction(
 
 @wp.func
 def strain_increment(
-    model: RodJetData,
+    model: SpatialRodJetData,
     segment: int,
     cell: int,
     q: wp.array2d[J.scalar],
@@ -480,7 +487,7 @@ def strain_increment(
 
 @wp.func
 def local_source(
-    model: RodJetData,
+    model: SpatialRodJetData,
     segment: int,
     cell: int,
     slot: int,
@@ -555,7 +562,7 @@ def local_source(
 
 @wp.func
 def initial_column(
-    model: RodJetData,
+    model: SpatialRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     environment: int,
@@ -838,7 +845,7 @@ def local_motion_jets(
 
 @wp.func
 def transform_cell(
-    model: RodJetData,
+    model: SpatialRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     transforms: wp.array3d[SpatialVectorJet],
@@ -876,7 +883,7 @@ def transform_cell(
     inverse, tangent, rate = transport_weights(x, xd)
     if slot < 4:
         bias = SpatialVectorJet()
-        if model.use_analytical_derivatives:
+        if model.derivative_method == DERIVATIVE_METHOD_ANALYTICAL:
             motion, bias = local_motion_jets(
                 x, xd, xdd, tangent, rate, slot < 0 or slot == 3
             )
@@ -973,7 +980,7 @@ def apply_transform(
 
 @wp.func
 def propagate_column(
-    model: RodJetData,
+    model: SpatialRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     transforms: wp.array3d[SpatialVectorJet],
@@ -1079,7 +1086,9 @@ def propagate(
 
 
 @wp.func
-def _apply_sectional_inertia(model: RodJetData, item: int, vector: SpatialVectorJet):
+def _apply_sectional_inertia(
+    model: SpatialRodJetData, item: int, vector: SpatialVectorJet
+):
     """Apply weighted sectional inertia.
 
     Args:
@@ -1117,7 +1126,7 @@ def _apply_sectional_inertia(model: RodJetData, item: int, vector: SpatialVector
 
 @wp.func
 def _local_wrench(
-    model: RodJetData,
+    model: SpatialRodJetData,
     history: wp.array3d[SpatialVectorJet],
     environment: int,
     point: int,
@@ -1254,7 +1263,7 @@ def _prepare_forces(models: Any, history: wp.array3d[SpatialVectorJet], columns:
 
 @wp.func
 def project_entry(
-    model: RodJetData,
+    model: SpatialRodJetData,
     history: wp.array3d[SpatialVectorJet],
     environment: int,
     i: int,
@@ -1397,14 +1406,12 @@ def model_data(recorder, parameters, *, derivative_method=DerivativeMethod.AUTOD
     Returns:
         Rod descriptor with directions on physical operands.
     """
-    m = RodJetData()
+    m = SpatialRodJetData()
     m.floating, m.cells, m.points = recorder.floating, recorder.cells, recorder.points
-    m.use_analytical_derivatives = (
-        DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL
-    )
+    m.derivative_method = derivative_method_code(derivative_method)
     m.gravity, m.strain = recorder.gravity, recorder.strain
     arrays = recorder.arrays
-    for name in RodJetData.vars:
+    for name in SpatialRodJetData.vars:
         if name in arrays:
             value = arrays[name]
             if name in (
@@ -1498,5 +1505,5 @@ for _stage in (
     _prepare_forces,
     project,
 ):
-    wp.overload(_stage, {"models": RodJetData})
-    wp.overload(_stage, {"models": wp.array[RodJetData]})
+    wp.overload(_stage, {"models": SpatialRodJetData})
+    wp.overload(_stage, {"models": wp.array[SpatialRodJetData]})

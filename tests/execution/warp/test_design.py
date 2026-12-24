@@ -13,7 +13,10 @@ from soromox.execution.warp import (
     RodDesignParametersBatch,
     WarpEvaluator,
 )
-from soromox.execution.warp.derivative_method import DerivativeMethod
+from soromox.execution.warp.derivative_method import (
+    DerivativeMethod,
+    derivative_method_code,
+)
 
 
 def _design(model, device):
@@ -616,17 +619,16 @@ def test_derivative_method_survives_design_binding(
     inverse = dyn.prepare_inverse_dynamics_jvp(**options)
     solve = dyn.prepare_acceleration_jvp(**options)
     plans = (terms.kernel, inverse.project, solve._residual)
-    expected = derivative_method is DerivativeMethod.ANALYTICAL
+    expected = derivative_method_code(derivative_method)
     for plan in plans:
-        assert plan.bound.use_analytical_derivatives == expected
+        assert plan.bound.derivative_method == expected
 
     terms(q, v, dq=dq, dv=dv, parameters=parameters)
     inverse(q, v, a, dq=dq, dv=dv, da=da, parameters=parameters)
     solve(q, v, dq=dq, dv=dv, applied_force=a, dapplied_force=da, parameters=parameters)
     for plan in plans:
         assert (
-            plan.bound.numpy()["use_analytical_derivatives"].tolist()
-            == [expected] * directions
+            plan.bound.numpy()["derivative_method"].tolist() == [expected] * directions
         )
 
 

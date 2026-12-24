@@ -49,7 +49,7 @@ def _store_density(
 
 @wp.kernel
 def _spatial_density(
-    models: wp.array[spatial.RodJetData],
+    models: wp.array[spatial.SpatialRodJetData],
     history: wp.array3d[spatial.SpatialVectorJet],
     inertia: wp.array4d[wp.float64],
     bias: wp.array3d[wp.float64],

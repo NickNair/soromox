@@ -2,6 +2,8 @@
 
 from enum import Enum
 
+import warp as wp
+
 
 class DerivativeMethod(Enum):
     """How a prepared Warp operation differentiates the stages that offer a choice.
@@ -21,3 +23,25 @@ class DerivativeMethod(Enum):
 
     AUTODIFF = "autodiff"
     ANALYTICAL = "analytical"
+
+
+# A zero-initialized Warp descriptor uses the same default as the evaluator.
+DERIVATIVE_METHOD_AUTODIFF = wp.constant(0)
+DERIVATIVE_METHOD_ANALYTICAL = wp.constant(1)
+
+_METHOD_CODES = {
+    DerivativeMethod.AUTODIFF: DERIVATIVE_METHOD_AUTODIFF,
+    DerivativeMethod.ANALYTICAL: DERIVATIVE_METHOD_ANALYTICAL,
+}
+
+
+def derivative_method_code(derivative_method: DerivativeMethod | str) -> int:
+    """Encode the derivative method for planar and spatial Warp descriptors.
+
+    Args:
+        derivative_method: Method selected when preparing the operation.
+
+    Returns:
+        Integer code compared by the Warp kernels.
+    """
+    return _METHOD_CODES[DerivativeMethod(derivative_method)]

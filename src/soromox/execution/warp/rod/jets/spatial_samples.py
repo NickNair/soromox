@@ -39,7 +39,7 @@ class _SpatialSamplingData:
 
 @wp.func
 def _directional_strain_at(
-    model: spatial.RodJetData,
+    model: spatial.SpatialRodJetData,
     samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     environment: int,
@@ -101,7 +101,7 @@ def _directional_strain_at(
 
 @wp.func
 def _directional_sample_cell(
-    model: spatial.RodJetData,
+    model: spatial.SpatialRodJetData,
     samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     environment: int,
@@ -164,7 +164,7 @@ def _directional_sample_cell(
 
 @wp.func
 def sample_column_jvp(
-    model: spatial.RodJetData,
+    model: spatial.SpatialRodJetData,
     samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     poses: wp.array4d[wp.float64],
@@ -288,7 +288,7 @@ def sample_column_jvp(
 
 @wp.kernel(enable_backward=False, module="unique", module_options={"max_unroll": 1})
 def _sample_jvp(
-    models: wp.array[spatial.RodJetData],
+    models: wp.array[spatial.SpatialRodJetData],
     samples: _SpatialSamplingData,
     q: wp.array2d[J.scalar],
     poses: wp.array4d[wp.float64],

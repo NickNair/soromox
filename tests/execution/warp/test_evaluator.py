@@ -13,7 +13,10 @@ except ImportError:
 
 from soromox.execution.warp import RodDesignParameters, WarpEvaluator
 from soromox.execution.warp.common.recorded import RecordedGraph
-from soromox.execution.warp.derivative_method import DerivativeMethod
+from soromox.execution.warp.derivative_method import (
+    DerivativeMethod,
+    derivative_method_code,
+)
 from soromox.execution.warp.gvs import recording as gvs_recording
 from soromox.execution.warp.recording.dynamics import (
     DenseDynamicsBatch,
@@ -619,7 +622,7 @@ def test_spatial_cell_columns(make_gvs_model, native_warp_device):
 
     @wp.kernel(enable_backward=False)
     def columns(
-        model: spatial.RodJetData,
+        model: spatial.SpatialRodJetData,
         q: wp.array2d[J.scalar],
         v: wp.array2d[J.scalar],
         out: wp.array3d[spatial.SpatialVectorJet],
@@ -807,10 +810,10 @@ def test_group_jvp_derivative_method(
         .dynamics()
         .prepare_jvp(directions=directions, derivative_method=derivative_method)
     )
-    expected = derivative_method is DerivativeMethod.ANALYTICAL
+    expected = derivative_method_code(derivative_method)
     assert len(prepared.children) == len(models)
     for child in prepared.children:
-        assert child.kernel.bound.use_analytical_derivatives == expected
+        assert child.kernel.bound.derivative_method == expected
 
     rng = np.random.default_rng(31)
     inputs = []

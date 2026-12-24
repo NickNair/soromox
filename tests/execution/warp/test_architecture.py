@@ -731,6 +731,35 @@ def test_warp_model_import_boundaries() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_rod_jet_derivative_method() -> None:
+    """Check the shared method representation and spatial import compatibility.
+
+    Returns:
+        None. All rod descriptors default to autodiff and store a method code.
+    """
+    wp = pytest.importorskip("warp")
+    from soromox.execution.warp.derivative_method import (
+        DERIVATIVE_METHOD_ANALYTICAL,
+        DERIVATIVE_METHOD_AUTODIFF,
+        derivative_method_code,
+    )
+    from soromox.execution.warp.rod import jets
+    from soromox.execution.warp.rod.jets import planar, spatial
+
+    assert jets.SpatialRodJetData is spatial.SpatialRodJetData
+    assert jets.RodJetData is spatial.RodJetData is jets.SpatialRodJetData
+    assert derivative_method_code("autodiff") == DERIVATIVE_METHOD_AUTODIFF
+    assert derivative_method_code("analytical") == DERIVATIVE_METHOD_ANALYTICAL
+    assert DERIVATIVE_METHOD_AUTODIFF != DERIVATIVE_METHOD_ANALYTICAL
+    for descriptor in (
+        planar._PlanarConstants,
+        planar.PlanarRodJetData,
+        spatial.SpatialRodJetData,
+    ):
+        assert descriptor.vars["derivative_method"].type == wp.int32
+        assert descriptor().derivative_method == DERIVATIVE_METHOD_AUTODIFF
+
+
 def test_rod_derivative_docstrings() -> None:
     """Check the argument and result descriptions on Warp rod derivatives.
 

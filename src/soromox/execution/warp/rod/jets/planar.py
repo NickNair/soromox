@@ -17,7 +17,12 @@ from ...common.lie_algebra.jacobian_coefficients import (
 from ...common.motion_subspace.se2 import body_bias_and_direction
 from ...common.planar_inertia import planar_momentum_components
 from ...common.se2 import planar_bracket_linear
-from ...derivative_method import DerivativeMethod
+from ...derivative_method import (
+    DERIVATIVE_METHOD_ANALYTICAL,
+    DERIVATIVE_METHOD_AUTODIFF,
+    DerivativeMethod,
+    derivative_method_code,
+)
 from .common import (
     InertiaAction,
     J,
@@ -48,8 +53,7 @@ class PlanarRodJetData:
         gravity: Gravity in the mount frame, or world frame for a floating base.
         base: Fixed mount pose in angle, x, y order, or None for a floating base.
         eps: Tolerances for the exponential map and its tangent.
-        use_analytical_derivatives: Differentiate the convective acceleration of every
-            sample with the analytical SE(2) rule instead of Jet arithmetic.
+        derivative_method: Warp method code for the SE(2) convective acceleration.
     """
 
     floating: bool
@@ -61,7 +65,7 @@ class PlanarRodJetData:
     gravity: wp.array[wp.vec3d]
     base: wp.array[wp.vec3d]
     eps: wp.array[wp.float64]
-    use_analytical_derivatives: bool
+    derivative_method: int
 
 
 @wp.struct
@@ -80,7 +84,7 @@ class _PlanarConstants:
     gravity: wp.array[wp.vec3d]
     base: wp.array[wp.vec3d]
     eps: wp.array[wp.float64]
-    use_analytical_derivatives: bool
+    derivative_method: int
 
 
 def state_data(recorder, *, derivative_method=DerivativeMethod.AUTODIFF):
@@ -95,11 +99,9 @@ def state_data(recorder, *, derivative_method=DerivativeMethod.AUTODIFF):
     """
     rod = _PlanarConstants()
     for name in _PlanarConstants.vars:
-        if name != "use_analytical_derivatives":
+        if name != "derivative_method":
             setattr(rod, name, getattr(recorder, name))
-    rod.use_analytical_derivatives = (
-        DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL
-    )
+    rod.derivative_method = derivative_method_code(derivative_method)
     return rod
 
 
@@ -119,14 +121,12 @@ def model_data(
     """
     rod = PlanarRodJetData()
     for name in PlanarRodJetData.vars:
-        if name not in ("scales", "points", "masses", "use_analytical_derivatives"):
+        if name not in ("scales", "points", "masses", "derivative_method"):
             setattr(rod, name, getattr(recorder, name))
     rod.scales, rod.points, rod.masses = recorder.prepare_physical_operands(
         parameters, jets=True, bindings=bindings
     )
-    rod.use_analytical_derivatives = (
-        DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL
-    )
+    rod.derivative_method = derivative_method_code(derivative_method)
     return rod
 
 
@@ -329,7 +329,7 @@ def _cache_rotation_coefficients(
     cache[state, i, p] = rotation_coefficients(
         z,
         length * wp.max(model.eps[0], model.eps[1]),
-        not model.use_analytical_derivatives,
+        model.derivative_method == DERIVATIVE_METHOD_AUTODIFF,
     )
 
 
@@ -367,7 +367,7 @@ def _segment_motion(
         coeff = cache[environment // (q.shape[0] // cache.shape[0]), i, p]
     else:
         coeff = rotation_coefficients(
-            z.value, cutoff, not model.use_analytical_derivatives
+            z.value, cutoff, model.derivative_method == DERIVATIVE_METHOD_AUTODIFF
         )
     pose, tangent, tanc = segment_step(x, length, coeff)
     # Recover the signed planar rotation from the same sinc and cosc.
@@ -386,7 +386,7 @@ def _segment_motion(
         J.make_vec3(zero, s, c),
     )
     bias = J.vec3()
-    if model.use_analytical_derivatives:
+    if model.derivative_method == DERIVATIVE_METHOD_ANALYTICAL:
         bias = convective_motion_jet(x, rate, coeff)
     else:
         # Time derivative of the right Jacobian applied to rate. ad(rate) rate = 0.
