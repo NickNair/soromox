@@ -731,6 +731,17 @@ def test_warp_model_import_boundaries() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_spatial_rod_operands() -> None:
+    """GVS extends the same fixed and floating spatial layouts used by PCS."""
+    from soromox.execution.warp.gvs.operands import GVSFloatingOperands, GVSOperands
+    from soromox.execution.warp.rod import operands
+
+    assert issubclass(GVSOperands, operands.SpatialRodOperands)
+    assert issubclass(GVSFloatingOperands, operands.FloatingSpatialRodOperands)
+    assert not hasattr(operands, "RodOperands")
+    assert not hasattr(operands, "FloatingRodOperands")
+
+
 def test_rod_jet_descriptor_names() -> None:
     """Expose the canonical spatial descriptor without compatibility aliases."""
     pytest.importorskip("warp")

@@ -31,6 +31,9 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Breaking changes
 
+- In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
+  `SpatialRodOperands` and `FloatingRodOperands` with `FloatingSpatialRodOperands`
+  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
 - Custom Warp kernels should import `SpatialRodJetData` from
   `soromox.execution.warp.rod.jets` in place of `RodJetData`. For spatial
   sampling, replace `rod.samples._DirectionalSamples` with

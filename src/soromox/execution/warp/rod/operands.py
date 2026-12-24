@@ -34,8 +34,8 @@ class PlanarRodOperands:
     eps: wp.array[wp.float64]
 
 
-class RodOperands(eqx.Module):
-    """Fixed base joint, strain, quadrature, inertia and gravity arrays."""
+class SpatialRodOperands(eqx.Module):
+    """Spatial rod arrays for a fixed base with gravity in the mount frame."""
 
     num_segments: int = eqx.field(static=True)
     num_cells: int = eqx.field(static=True)
@@ -65,8 +65,8 @@ class RodOperands(eqx.Module):
     gravity_base: Array
 
 
-class FloatingRodOperands(eqx.Module):
-    """Rod arrays with spatial base velocities and gravity in the world frame."""
+class FloatingSpatialRodOperands(eqx.Module):
+    """Spatial rod arrays with floating base velocities and gravity in world axes."""
 
     num_segments: int = eqx.field(static=True)
     num_cells: int = eqx.field(static=True)

@@ -641,10 +641,9 @@ _CPU_KERNELS = tuple(
 class RecordedDynamics:
     """Evaluate one rod with Warp AD, retaining fresh intermediates per call.
 
-    ``operands`` is a RodOperands or FloatingRodOperands instance. Model arrays
-    are converted at construction only; evaluation and differentiation use
-    Warp exclusively. Inputs have shapes (1, coordinates) and (1, velocities). Use
-    RecordedDynamicsBatch for heterogeneous packed evaluation.
+    Model arrays are converted at construction. Evaluation and differentiation
+    use Warp exclusively. Inputs have shapes (1, coordinates) and (1, velocities).
+    Use RecordedDynamicsBatch for heterogeneous packed evaluation.
     """
 
     def __init__(self, operands, *, device="cpu", floating=False, strain=None):
@@ -654,7 +653,8 @@ class RecordedDynamics:
         evaluation uses Warp only.
 
         Args:
-            operands (RodOperands | FloatingRodOperands): RodOperands or FloatingRodOperands with canonical model arrays.
+            operands (SpatialRodOperands | FloatingSpatialRodOperands): Spatial
+                model arrays for a fixed or floating base.
             device (str | wp.Device): Warp device or device alias for copied constants and recorded
                 evaluation.
             floating (bool): Whether operands and input states include a spatial floating base.

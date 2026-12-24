@@ -5,7 +5,7 @@ The kernels evaluate ``I(q, v, a) = M(q) @ a + C(q, v) @ v + G(q)`` for every
 state and its derivative ``DI[dq, dv, da]`` along ``D`` directions per state,
 for PCS and GVS rods with constant joint bases and affine strain samples. Both
 families share the layout of
-:class:`~soromox.execution.warp.rod.operands.RodOperands`. PCS links are
+:class:`~soromox.execution.warp.rod.operands.SpatialRodOperands`. PCS links are
 constant-strain cells, so they take the same recurrence. Direction rows are
 ordered by state, so row ``e * D + d`` belongs to state ``e``.
 
@@ -79,7 +79,10 @@ from soromox.execution.warp.rod.cell import (
     _dynamic_strain_rate,
     evaluate_cell_kinematics,
 )
-from soromox.execution.warp.rod.operands import FloatingRodOperands, RodOperands
+from soromox.execution.warp.rod.operands import (
+    FloatingSpatialRodOperands,
+    SpatialRodOperands,
+)
 
 from .inverse_dynamics import direction_rows, prepare_launch
 
@@ -847,7 +850,7 @@ def homogeneous_inertial_direction_chain_kernel(data: SpatialInertialForceAndJVP
 
 
 def prepare_inertial_force_and_jvp(
-    operands: RodOperands | FloatingRodOperands,
+    operands: SpatialRodOperands | FloatingSpatialRodOperands,
     batch_size: int,
     device,
     *,
@@ -871,7 +874,7 @@ def prepare_inertial_force_and_jvp(
         )
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
-    floating = isinstance(operands, FloatingRodOperands)
+    floating = isinstance(operands, FloatingSpatialRodOperands)
     nv = int(operands.num_velocities if floating else operands.num_dofs)
     nq = nv + int(floating)
     segments = int(operands.num_segments)
