@@ -101,10 +101,6 @@ class SpatialRodJetData:
     derivative_method: int
 
 
-# Keep the original import available to packed Warp integrations.
-RodJetData = SpatialRodJetData
-
-
 @wp.func
 def add(left: SpatialVectorJet, right: SpatialVectorJet):
     """Add two spatial quantities.

@@ -6,7 +6,6 @@ integrations can also compose the spatial operators directly.
 
 from .common import DynamicsJVP, J, seed_rows, seeded
 from .spatial import (
-    RodJetData,
     SpatialRodJetData,
     SpatialVectorJet,
     accumulate,
@@ -22,7 +21,6 @@ from .spatial import (
 __all__ = [
     "DynamicsJVP",
     "J",
-    "RodJetData",
     "SpatialRodJetData",
     "SpatialVectorJet",
     "accumulate",
