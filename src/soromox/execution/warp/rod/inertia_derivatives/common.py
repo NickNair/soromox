@@ -33,9 +33,12 @@ def _check_disjoint(outputs, inputs):
         None. Raises before either sweep can overwrite a live input.
     """
     for i, out in enumerate(outputs):
+        if out.size == 0:
+            continue
         for other in (*outputs[:i], *inputs):
             if (
                 other is not None
+                and other.size > 0
                 and out.ptr < other.ptr + 8 * other.size
                 and other.ptr < out.ptr + 8 * out.size
             ):
@@ -60,6 +63,10 @@ def prepare_launch(data, stages, device, batch_size, rows, nq, nv):
         Callable writing force and its JVP into disjoint output buffers.
         Use separate prepared launches for concurrent calls.
     """
+    # Fixed rigid rods have empty forces. Validate their buffers without
+    # recording zero-sized launches, which Warp cannot replay.
+    if nv == 0:
+        stages = ()
     commands = [
         wp.launch(
             kernel,

@@ -31,7 +31,7 @@ from soromox.systems import (
     PlanarPCS,
 )
 from soromox.systems._inertia_derivatives import inertial_force_with_directions
-from soromox.systems.pcs.structures import PlanarPCSStructure
+from soromox.systems.pcs.structures import PCSStructure, PlanarPCSStructure
 
 from .conftest import ModelFactory, _planar_link, _spatial_link
 
@@ -710,6 +710,34 @@ def test_inertial_force_jvp_launch_contract(
     launch(*args, outputs)
     with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
         launch(*args, outputs)
+
+
+@pytest.mark.parametrize(
+    ("rod", "structure", "link"),
+    [(PlanarPCS, PlanarPCSStructure, _planar_link), (PCS, PCSStructure, _spatial_link)],
+)
+def test_analytical_inverse_dynamics_rigid_rod(
+    rod, structure, link, native_warp_device
+):
+    """A fixed rigid rod has no generalized forces or force directions."""
+    model = rod.from_links(
+        [link(0.1)],
+        structure=structure(strain_components=(), num_gauss_points=3),
+        backend="jax",
+    )
+    device = native_warp_device
+    dynamics = WarpEvaluator(model, batch_size=2, device=device).dynamics()
+    inverse = dynamics.prepare_inverse_dynamics_jvp(
+        directions=3, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    state = wp.empty((2, 0), dtype=wp.float64, device=device)
+    seed = wp.empty((6, 0), dtype=wp.float64, device=device)
+    force, dforce = inverse(state, state, state)
+    assert force.shape == (2, 0)
+    assert dforce.shape == (6, 0)
+    inverse(state, state, state, dq=seed, passive_force=state, dpassive_force=seed)
+    with pytest.raises(ValueError, match="shape"):
+        inverse(state, state, state, dv=state)
 
 
 @pytest.mark.parametrize("variant", _VARIANTS)

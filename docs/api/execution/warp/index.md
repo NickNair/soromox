@@ -150,16 +150,26 @@ one value per state and one derivative per direction.
 
 Inverse dynamics uses Warp Jets by default. For PlanarPCS, PCS and GVS with
 a fixed strain basis, you can request the analytical derivative of the full
-inertial force. The calculation shares state terms across directions. For
-two directions, supply two consecutive seed rows per state.
+inertial force. Create an evaluator with the model’s own physical parameters.
+The calculation shares state terms across directions. Here the first direction
+scales velocity and the second scales acceleration, with two consecutive seed
+rows per state.
 
 ```python
+import warp as wp
+
+from soromox.execution.warp import WarpEvaluator
 from soromox.execution.warp.derivative_method import DerivativeMethod
 
-inverse = dynamics.prepare_inverse_dynamics_jvp(
+rod = WarpEvaluator(model, batch_size=q.shape[0], device=q.device)
+inverse = rod.dynamics().prepare_inverse_dynamics_jvp(
     directions=2, derivative_method=DerivativeMethod.ANALYTICAL
 )
-force, dforce = inverse(q, v, a, dq=dq, dv=dv, da=da)
+dv = wp.zeros((2 * v.shape[0], v.shape[1]), dtype=wp.float64, device=q.device)
+da = wp.zeros_like(dv)
+dv[::2].assign(v)
+da[1::2].assign(a)
+force, dforce = inverse(q, v, a, dv=dv, da=da)
 ```
 
 Both fixed and floating bases are supported. For a floating spatial rod,
