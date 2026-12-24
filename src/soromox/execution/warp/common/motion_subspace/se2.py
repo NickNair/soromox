@@ -2,7 +2,8 @@
 """Directional derivatives of planar motion and wrench projection.
 
 The planar tangent J = I + cosc A + tanc A² has just two powers.
-Use explicit 3 by 3 matrices for each supplied direction.
+The proximal frame uses explicit matrices. In the body frame, the two
+linear components of convective acceleration share a scalar polynomial.
 """
 
 import warp as wp
@@ -149,3 +150,56 @@ def local_motion_directional_derivatives(
         + T * omega_ddot_direction
     )
     return pose, velocity, acceleration
+
+
+@wp.func
+def body_bias_and_direction(
+    omega: wp.vec3d,
+    omega_dot: wp.vec3d,
+    omega_direction: wp.vec3d,
+    omega_dot_direction: wp.vec3d,
+    coefficients: wp.vec3d,
+    slopes: wp.vec2d,
+) -> tuple[wp.vec3d, wp.vec3d]:
+    """Evaluate planar convective acceleration and its direction at a sample.
+
+    For angular components z and r and linear components u and v, the
+    linear bias is r (a I + b R) (r u - z v), with R a quarter turn.
+    Reducing the two nested brackets gives a = cosc - 2 tanc and
+    b = 2 z cosc'. Since b' in z is tanc - cosc - 6 cosc', the same
+    slopes suffice at all angles, including zero.
+
+    Args:
+        omega: Integrated planar twist in angular, x and y order.
+        omega_dot: Time derivative of the twist.
+        omega_direction: Variation of the twist.
+        omega_dot_direction: Variation of its time derivative.
+        coefficients: Cached sinc, cosc and tanc values.
+        slopes: Derivatives of cosc and tanc in the squared angle.
+
+    Returns:
+        Convective acceleration and its variation in the body frame.
+    """
+    z, r = omega[0], omega_dot[0]
+    dz, dr = omega_direction[0], omega_dot_direction[0]
+    u = wp.vec2d(omega[1], omega[2])
+    v = wp.vec2d(omega_dot[1], omega_dot[2])
+    du = wp.vec2d(omega_direction[1], omega_direction[2])
+    dv = wp.vec2d(omega_dot_direction[1], omega_dot_direction[2])
+    h = r * u - z * v
+    dh = dr * u + r * du - dz * v - z * dv
+    two = wp.float64(2.0)
+    cosc, tanc = coefficients[1], coefficients[2]
+    a = cosc - two * tanc
+    b = two * z * slopes[0]
+    da = two * z * dz * (slopes[0] - two * slopes[1])
+    db = dz * (tanc - cosc - wp.float64(6.0) * slopes[0])
+    rotated = wp.vec2d(-h[1], h[0])
+    value = a * h + b * rotated
+    direction = da * h + a * dh + db * rotated + b * wp.vec2d(-dh[1], dh[0])
+    bias = r * value
+    bias_direction = dr * value + r * direction
+    zero = wp.float64(0.0)
+    return wp.vec3d(zero, bias[0], bias[1]), wp.vec3d(
+        zero, bias_direction[0], bias_direction[1]
+    )

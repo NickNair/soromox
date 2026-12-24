@@ -26,6 +26,7 @@ from soromox.execution.warp.common.se3 import (
     _angular_dot,
     _left_action,
     _left_total_derivative_action,
+    _reduced_action,
 )
 from soromox.execution.warp.common.spatial import momentum_wrench
 
@@ -199,3 +200,81 @@ def local_motion_directional_derivatives(
         + _left_action(omega, omega_ddot_direction, c)
     )
     return pose, velocity, acceleration
+
+
+@wp.func
+def body_motion_and_directions(
+    omega: Vec6d,
+    omega_dot: Vec6d,
+    omega_ddot: Vec6d,
+    weights: wp.vec4d,
+    weights_dot: wp.vec4d,
+    omega_direction: Vec6d,
+    omega_dot_direction: Vec6d,
+    omega_ddot_direction: Vec6d,
+    weights_direction: wp.vec4d,
+    weights_dot_direction: wp.vec4d,
+    with_acceleration: bool,
+) -> tuple[Vec6d, Vec6d, Vec6d, Vec6d]:
+    """Evaluate motion directly in the body frame using the column weights.
+
+    The right tangent is I + w0 A + w1 A² + w2 L A + w3 L A², where
+    A = ad(omega) and L copies the angular block to the linear block.
+    Its time derivative acts on omega_dot. The first bracket's time
+    derivative simplifies because ad(omega_dot) omega_dot is zero.
+
+    Args:
+        omega: Integrated twist in angular, linear order.
+        omega_dot: Time derivative of the twist.
+        omega_ddot: Second time derivative of the twist.
+        weights: Reduced right tangent weights used by the body columns.
+        weights_dot: Time derivative of the weights.
+        omega_direction: Variation of the twist.
+        omega_dot_direction: Variation of its time derivative.
+        omega_ddot_direction: Variation of its second time derivative.
+        weights_direction: Variation of the weights.
+        weights_dot_direction: Variation of the weight rates.
+        with_acceleration: Evaluate acceleration for the motion column.
+
+    Returns:
+        Body velocity and acceleration, then their variations in matching
+        order. Both acceleration terms are zero for an axis column.
+    """
+    p = _ad_action(omega, omega_dot)
+    q = _ad_action(omega, p)
+    dp = _ad_action(omega_direction, omega_dot) + _ad_action(omega, omega_dot_direction)
+    dq = _ad_action(omega_direction, p) + _ad_action(omega, dp)
+    velocity = omega_dot + _reduced_action(p, q, weights)
+    velocity_direction = (
+        omega_dot_direction
+        + _reduced_action(dp, dq, weights)
+        + _reduced_action(p, q, weights_direction)
+    )
+    acceleration = Vec6d()
+    acceleration_direction = Vec6d()
+    if with_acceleration:
+        tp = _ad_action(omega, omega_ddot)
+        tq = _ad_action(omega_dot, p) + _ad_action(omega, tp)
+        acceleration = (
+            omega_ddot
+            + _reduced_action(tp, tq, weights)
+            + _reduced_action(p, q, weights_dot)
+        )
+
+        dtp = _ad_action(omega_direction, omega_ddot) + _ad_action(
+            omega, omega_ddot_direction
+        )
+        dtq = (
+            _ad_action(omega_dot_direction, p)
+            + _ad_action(omega_dot, dp)
+            + _ad_action(omega_direction, tp)
+            + _ad_action(omega, dtp)
+        )
+        acceleration_direction = (
+            omega_ddot_direction
+            + _reduced_action(dtp, dtq, weights)
+            + _reduced_action(tp, tq, weights_direction)
+            + _reduced_action(dp, dq, weights_dot)
+            + _reduced_action(p, q, weights_dot_direction)
+        )
+    return velocity, acceleration, velocity_direction, acceleration_direction

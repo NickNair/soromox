@@ -7,6 +7,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from soromox.execution import ExecutionBackend
@@ -321,6 +322,65 @@ def state_batch() -> Callable[[Any], tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray
         return q, v, jnp.concatenate((q, v), axis=1)
 
     return make
+
+
+@pytest.fixture(
+    params=[
+        "planar",
+        "planar_floating",
+        "pcs",
+        "pcs_floating",
+        "gvs",
+        "sigmoid",
+        "gvs_floating",
+    ]
+)
+def rod_jvp_case(request, make_planar_pcs_model, make_pcs_model, make_gvs_model):
+    """Build rod states at zero, small and ordinary rotations.
+
+    Args:
+        request: Rod family and base configuration.
+        make_planar_pcs_model: Planar PCS factory.
+        make_pcs_model: Spatial PCS factory.
+        make_gvs_model: GVS factory.
+
+    Returns:
+        Model, states (q, v, a) and directions (dq, dv, da). Each state has
+        three consecutive directions covering zero, configuration alone and
+        all three inputs together.
+    """
+    family = request.param
+    floating = family.endswith("_floating")
+    if family.startswith(("planar", "pcs")):
+        factory = (
+            make_planar_pcs_model if family.startswith("planar") else make_pcs_model
+        )
+        model = factory("jax")
+        if floating:
+            model = type(model)(model.params, floating_base=True)
+    else:
+        model = make_gvs_model(
+            "jax",
+            strain="sigmoid" if family == "sigmoid" else "linear",
+            floating_base=floating,
+            fixed_mount=floating,
+        )
+    rng = np.random.default_rng(23)
+    nq, n = model.num_coordinates, model.num_velocities
+    scales = np.array([0.0, 1e-7, 0.3])[:, None]
+    q = rng.normal(size=(3, nq)) * scales
+    v, a = rng.normal(size=(2, 3, n))
+    if model.floating_base and not model.is_planar:
+        q[:, :4] = [1.0, 0.0, 0.0, 0.0] + q[:, :4]
+        q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
+    if family == "sigmoid":
+        # A flat sigmoid makes its width and center locally unobservable.
+        q[:, 1:4] += [1.0, 7.0, 0.5]
+    dq = rng.normal(size=(9, nq))
+    dv, da = rng.normal(size=(2, 9, n))
+    dq[::3], dv[::3], da[::3] = 0.0, 0.0, 0.0
+    dv[1::3], da[1::3] = 0.0, 0.0
+    return model, (q, v, a), (dq, dv, da)
 
 
 @pytest.fixture(scope="module", params=["cpu", "cuda:0"])

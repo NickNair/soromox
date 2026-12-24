@@ -15,7 +15,14 @@ from ...common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_second_derivatives,
 )
 from ...common.magnus import magnus_node, magnus_weights
+from ...common.motion_subspace.se3 import body_motion_and_directions
+from ...common.se3 import Vec6d
 from ...common.spatial import spatial_momentum_components
+from ...derivative_method import (
+    DERIVATIVE_METHOD_ANALYTICAL,
+    DerivativeMethod,
+    derivative_method_code,
+)
 from ..basis import _basis_slot_value
 from ..strain import RodStrainData, profile
 from .common import (
@@ -48,7 +55,7 @@ class SpatialVectorJet:
 
 
 @wp.struct
-class RodJetData:
+class SpatialRodJetData:
     """Joint and cell data shared by spatial rod derivatives.
 
     Attributes:
@@ -70,6 +77,7 @@ class RodJetData:
         weighted_masses: Weighted diagonal or full spatial inertias at mass samples.
         gravity: Root gravity in spatial coordinates.
         strain: Coefficients and coordinate maps for nonlinear strain fields.
+        derivative_method: Warp method code for SE(3) joint and cell motion.
     """
 
     floating: bool
@@ -90,6 +98,11 @@ class RodJetData:
     weighted_masses: wp.array2d[J.scalar]
     gravity: wp.array[wp.float64]
     strain: RodStrainData
+    derivative_method: int
+
+
+# Keep the original import available to packed Warp integrations.
+RodJetData = SpatialRodJetData
 
 
 @wp.func
@@ -303,7 +316,7 @@ def strain_pair(
 
 @wp.func
 def _sample_strain(
-    model: RodJetData,
+    model: SpatialRodJetData,
     segment: int,
     item: int,
     node: int,
@@ -432,7 +445,7 @@ def magnus_direction(
 
 @wp.func
 def strain_increment(
-    model: RodJetData,
+    model: SpatialRodJetData,
     segment: int,
     cell: int,
     q: wp.array2d[J.scalar],
@@ -474,7 +487,7 @@ def strain_increment(
 
 @wp.func
 def local_source(
-    model: RodJetData,
+    model: SpatialRodJetData,
     segment: int,
     cell: int,
     slot: int,
@@ -549,7 +562,7 @@ def local_source(
 
 @wp.func
 def initial_column(
-    model: RodJetData,
+    model: SpatialRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     environment: int,
@@ -703,8 +716,136 @@ def transport_column(
 
 
 @wp.func
+def _spatial_parts(vector: SpatialVectorJet):
+    """Split a spatial Jet into its value and direction.
+
+    Args:
+        vector: Spatial quantity and its direction.
+
+    Returns:
+        Value and direction in angular, linear order.
+    """
+    return (
+        Vec6d(
+            vector.w[0].value,
+            vector.w[1].value,
+            vector.w[2].value,
+            vector.u[0].value,
+            vector.u[1].value,
+            vector.u[2].value,
+        ),
+        Vec6d(
+            vector.w[0].grad[0],
+            vector.w[1].grad[0],
+            vector.w[2].grad[0],
+            vector.u[0].grad[0],
+            vector.u[1].grad[0],
+            vector.u[2].grad[0],
+        ),
+    )
+
+
+@wp.func
+def _weight_parts(weights: _AdjointPolynomialWeights):
+    """Split the right tangent coefficients into values and directions.
+
+    Args:
+        weights: Reduced polynomial coefficients or their time derivatives.
+
+    Returns:
+        Two vectors ordered as A, A², L A and L A².
+    """
+    return (
+        wp.vec4d(
+            weights.first.value,
+            weights.second.value,
+            weights.lower_first.value,
+            weights.lower_second.value,
+        ),
+        wp.vec4d(
+            weights.first.grad[0],
+            weights.second.grad[0],
+            weights.lower_first.grad[0],
+            weights.lower_second.grad[0],
+        ),
+    )
+
+
+@wp.func
+def _spatial_jet(value: Vec6d, direction: Vec6d):
+    """Pair a spatial value with its direction.
+
+    Args:
+        value: Value in angular, linear order.
+        direction: Direction in the same order.
+
+    Returns:
+        Spatial Jet.
+    """
+    return SpatialVectorJet(
+        J.make_vec3(
+            J.directional(value[0], direction[0]),
+            J.directional(value[1], direction[1]),
+            J.directional(value[2], direction[2]),
+        ),
+        J.make_vec3(
+            J.directional(value[3], direction[3]),
+            J.directional(value[4], direction[4]),
+            J.directional(value[5], direction[5]),
+        ),
+    )
+
+
+@wp.func
+def local_motion_jets(
+    x: SpatialVectorJet,
+    xd: SpatialVectorJet,
+    xdd: SpatialVectorJet,
+    tangent: _AdjointPolynomialWeights,
+    rate: _AdjointPolynomialWeights,
+    with_bias: bool,
+):
+    """Reuse the right tangent and its rate for analytical SE(3) motion.
+
+    Args:
+        x: Integrated twist.
+        xd: Time derivative of the twist.
+        xdd: Acceleration bias of the twist.
+        tangent: Right tangent weights used to transport the local columns.
+        rate: Time derivative of the tangent weights.
+        with_bias: Whether to evaluate the acceleration bias.
+
+    Returns:
+        Body motion and bias with the incoming Jet direction.
+    """
+    omega, omega_direction = _spatial_parts(x)
+    omega_dot, omega_dot_direction = _spatial_parts(xd)
+    omega_ddot, omega_ddot_direction = _spatial_parts(xdd)
+    weights, weights_direction = _weight_parts(tangent)
+    weights_dot, weights_dot_direction = _weight_parts(rate)
+    velocity, acceleration, velocity_direction, acceleration_direction = (
+        body_motion_and_directions(
+            omega,
+            omega_dot,
+            omega_ddot,
+            weights,
+            weights_dot,
+            omega_direction,
+            omega_dot_direction,
+            omega_ddot_direction,
+            weights_direction,
+            weights_dot_direction,
+            with_bias,
+        )
+    )
+    return _spatial_jet(velocity, velocity_direction), _spatial_jet(
+        acceleration, acceleration_direction
+    )
+
+
+@wp.func
 def transform_cell(
-    model: RodJetData,
+    model: SpatialRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     transforms: wp.array3d[SpatialVectorJet],
@@ -741,21 +882,28 @@ def transform_cell(
     x, xd, xdd, left, right = strain_increment(model, segment, cell, q, v, environment)
     inverse, tangent, rate = transport_weights(x, xd)
     if slot < 4:
-        # The local velocity is J_r(x) xd. Differentiate its two brackets
-        # and the coefficients separately to obtain the convective bias.
-        first = bracket(x, xd)
-        second = bracket(x, first)
-        motion = add(xd, _weighted_adjoint_powers(first, second, tangent))
-        if slot < 0 or slot == 3:
-            dfirst = bracket(x, xdd)
-            dsecond = add(bracket(xd, first), bracket(x, dfirst))
-            bias = add(
-                xdd,
-                add(
-                    _weighted_adjoint_powers(dfirst, dsecond, tangent),
-                    _weighted_adjoint_powers(first, second, rate),
-                ),
+        bias = SpatialVectorJet()
+        if model.derivative_method == DERIVATIVE_METHOD_ANALYTICAL:
+            motion, bias = local_motion_jets(
+                x, xd, xdd, tangent, rate, slot < 0 or slot == 3
             )
+        else:
+            # The local velocity is J_r(x) xd. Differentiate its two brackets
+            # and the coefficients separately to obtain the convective bias.
+            first = bracket(x, xd)
+            second = bracket(x, first)
+            motion = add(xd, _weighted_adjoint_powers(first, second, tangent))
+            if slot < 0 or slot == 3:
+                dfirst = bracket(x, xdd)
+                dsecond = add(bracket(xd, first), bracket(x, dfirst))
+                bias = add(
+                    xdd,
+                    add(
+                        _weighted_adjoint_powers(dfirst, dsecond, tangent),
+                        _weighted_adjoint_powers(first, second, rate),
+                    ),
+                )
+        if slot < 0 or slot == 3:
             transforms[environment, item, 3] = motion
             transforms[environment, item, 7] = bias
         for axis in range(3):
@@ -832,7 +980,7 @@ def apply_transform(
 
 @wp.func
 def propagate_column(
-    model: RodJetData,
+    model: SpatialRodJetData,
     q: wp.array2d[J.scalar],
     v: wp.array2d[J.scalar],
     transforms: wp.array3d[SpatialVectorJet],
@@ -938,7 +1086,9 @@ def propagate(
 
 
 @wp.func
-def _apply_sectional_inertia(model: RodJetData, item: int, vector: SpatialVectorJet):
+def _apply_sectional_inertia(
+    model: SpatialRodJetData, item: int, vector: SpatialVectorJet
+):
     """Apply weighted sectional inertia.
 
     Args:
@@ -976,7 +1126,7 @@ def _apply_sectional_inertia(model: RodJetData, item: int, vector: SpatialVector
 
 @wp.func
 def _local_wrench(
-    model: RodJetData,
+    model: SpatialRodJetData,
     history: wp.array3d[SpatialVectorJet],
     environment: int,
     point: int,
@@ -1113,7 +1263,7 @@ def _prepare_forces(models: Any, history: wp.array3d[SpatialVectorJet], columns:
 
 @wp.func
 def project_entry(
-    model: RodJetData,
+    model: SpatialRodJetData,
     history: wp.array3d[SpatialVectorJet],
     environment: int,
     i: int,
@@ -1245,21 +1395,23 @@ def physical_operand(parameters, name, default):
     return x
 
 
-def model_data(recorder, parameters):
+def model_data(recorder, parameters, *, derivative_method=DerivativeMethod.AUTODIFF):
     """Bind immutable topology and the current physical arrays.
 
     Args:
         recorder: Spatial dynamics recorder that owns the topology.
         parameters: Optional prepared physical operands.
+        derivative_method: Rule for spatial velocity and acceleration bias.
 
     Returns:
         Rod descriptor with directions on physical operands.
     """
-    m = RodJetData()
+    m = SpatialRodJetData()
     m.floating, m.cells, m.points = recorder.floating, recorder.cells, recorder.points
+    m.derivative_method = derivative_method_code(derivative_method)
     m.gravity, m.strain = recorder.gravity, recorder.strain
     arrays = recorder.arrays
-    for name in RodJetData.vars:
+    for name in SpatialRodJetData.vars:
         if name in arrays:
             value = arrays[name]
             if name in (
@@ -1353,5 +1505,5 @@ for _stage in (
     _prepare_forces,
     project,
 ):
-    wp.overload(_stage, {"models": RodJetData})
-    wp.overload(_stage, {"models": wp.array[RodJetData]})
+    wp.overload(_stage, {"models": SpatialRodJetData})
+    wp.overload(_stage, {"models": wp.array[SpatialRodJetData]})

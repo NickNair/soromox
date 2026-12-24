@@ -16,6 +16,13 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Changed
 
+- Warp Jets can propagate analytical local motion derivatives through
+  dynamics, inverse dynamics and acceleration for PlanarPCS, PCS and GVS.
+  Autodiff remains the default. Custom Warp kernels can import the spatial
+  rod descriptor as `SpatialRodJetData`. The original `RodJetData` name
+  remains available as an alias
+  ([#336](https://github.com/phi-lab-research/soromox/pull/336)).
+
 ### Performance
 
 ### Deprecated

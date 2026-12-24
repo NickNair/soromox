@@ -3,6 +3,7 @@
 import warp as wp
 
 from ...common.buffers import _check_array, _require_forward_mode
+from ...derivative_method import DerivativeMethod
 from ...design.directions import PhysicalDirections
 from .common import InertiaAction, LaunchInput
 
@@ -12,13 +13,21 @@ wp.set_module_options({"enable_backward": False})
 class _VectorProjection:
     """Bind an arbitrary vector to the rod projection for repeated calls."""
 
-    def __init__(self, dynamics, rows, *, action_only):
+    def __init__(
+        self,
+        dynamics,
+        rows,
+        *,
+        action_only,
+        derivative_method=DerivativeMethod.AUTODIFF,
+    ):
         """Prepare the projection and its vector inputs.
 
         Args:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
             action_only: Skip bias and gravity when only M x is needed.
+            derivative_method: Local motion rule for inverse dynamics.
 
         Returns:
             None. Records the projection and expected input shapes.
@@ -28,7 +37,11 @@ class _VectorProjection:
         self.vector_shape = dynamics._v
         self.tangent_shape = (rows, dynamics._v[1])
         self.project = dynamics._prepare_jvp(
-            rows, False, action=InertiaAction(), action_only=action_only
+            rows,
+            False,
+            action=InertiaAction(),
+            action_only=action_only,
+            derivative_method=derivative_method,
         )
 
     def bind(self, vector, tangent):
@@ -126,17 +139,20 @@ def _required_force(
 class InverseDynamicsJVP(_VectorProjection):
     """Prepared generalized effort for a prescribed acceleration."""
 
-    def __init__(self, dynamics, rows):
+    def __init__(self, dynamics, rows, *, derivative_method):
         """Prepare the force projection with a variable acceleration.
 
         Args:
             dynamics: Dense rod dynamics evaluator.
             rows: Total number of directions.
+            derivative_method: Local motion rule used for velocity bias.
 
         Returns:
             None. Allocates reusable effort and direction buffers.
         """
-        super().__init__(dynamics, rows, action_only=False)
+        super().__init__(
+            dynamics, rows, action_only=False, derivative_method=derivative_method
+        )
         self._value = wp.empty(self.vector_shape, dtype=wp.float64, device=self.device)
         self._tangent = wp.empty(
             self.tangent_shape, dtype=wp.float64, device=self.device
