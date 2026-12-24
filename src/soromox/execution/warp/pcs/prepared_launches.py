@@ -4,7 +4,6 @@ import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
-from ..rod.inertia_derivatives import prepared_inertial_force_and_jvp
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -30,8 +29,6 @@ from .operands import (
     dynamics_operands,
     recorded_dynamics_operands,
 )
-from .planar_inertia_derivatives import prepared_planar_inertial_force_and_jvp
-from .planar_recording import PlanarRecording
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
 
@@ -181,11 +178,19 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
             "The analytical inertial force JVP supports fixed-base PCS"
         )
     if model.is_planar:
-        return prepared_planar_inertial_force_and_jvp(
-            PlanarRecording(model, device), batch_size, device, directions
+        from ..rod.inertia_derivatives import planar
+        from .planar_recording import PlanarRecording
+
+        return planar.prepare_inertial_force_and_jvp(
+            PlanarRecording(model, device), batch_size, device, directions=directions
         )
-    return prepared_inertial_force_and_jvp(
-        recorded_dynamics_operands(model, device), batch_size, device, directions
+    from ..rod.inertia_derivatives import spatial
+
+    return spatial.prepare_inertial_force_and_jvp(
+        recorded_dynamics_operands(model, device),
+        batch_size,
+        device,
+        directions=directions,
     )
 
 

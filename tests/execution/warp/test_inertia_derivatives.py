@@ -14,6 +14,7 @@ from numpy.testing import assert_allclose
 
 from soromox.autodiff import custom_jvp_mode
 from soromox.execution.warp import WarpEvaluator
+from soromox.execution.warp.derivative_method import DerivativeMethod
 from soromox.execution.warp.gvs import prepared_launches as gvs_launches
 from soromox.execution.warp.gvs.operands import dynamics_operands
 from soromox.execution.warp.pcs import prepared_launches as pcs_launches
@@ -28,7 +29,7 @@ from soromox.systems import (
 from soromox.systems._inertia_derivatives import inertial_force_with_directions
 from soromox.systems.pcs.structures import PlanarPCSStructure
 
-from ..conftest import ModelFactory, _planar_link, _spatial_link
+from .conftest import ModelFactory, _planar_link, _spatial_link
 
 _PCS_STRAINS = ("kappa_x", "kappa_z", "sigma_x", "sigma_z")
 
@@ -149,11 +150,39 @@ def _launch(
     """
     family = gvs_launches if isinstance(model, GVS) else pcs_launches
     states = q.shape[0]
-    launch = family.inertial_force_and_jvp(model, states, device, dq.shape[0] // states)
+    launch = family.inertial_force_and_jvp(
+        model, states, device, directions=dq.shape[0] // states
+    )
     outputs = tuple(wp.empty(x.shape, dtype=wp.float64, device=device) for x in (q, dq))
-    with wp.ScopedDevice(device):
-        launch(*(wp.array(x, dtype=wp.float64) for x in (q, v, a, dq, dv, da)), outputs)
+    launch(
+        *(wp.array(x, dtype=wp.float64, device=device) for x in (q, v, a, dq, dv, da)),
+        outputs,
+    )
     return tuple(output.numpy() for output in outputs)
+
+
+def _check_jet_methods(model, device, inputs, force, force_jvp):
+    """Check the full recurrence against both methods from the prepared evaluator.
+
+    Args:
+        model: Fixed-base PlanarPCS, PCS or GVS.
+        device: Warp device.
+        inputs: State and direction arrays in state order.
+        force: Force from the recurrence.
+        force_jvp: Force directions from the recurrence.
+
+    Returns:
+        None. Checks the primal and every direction for each method.
+    """
+    q, v, a, dq, dv, da = (wp.array(x, dtype=wp.float64, device=device) for x in inputs)
+    dyn = WarpEvaluator(model, device=device, batch_size=q.shape[0]).dynamics()
+    for derivative_method in (DerivativeMethod.AUTODIFF, DerivativeMethod.ANALYTICAL):
+        inverse = dyn.prepare_inverse_dynamics_jvp(
+            directions=dq.shape[0] // q.shape[0], derivative_method=derivative_method
+        )
+        value, direction = inverse(q, v, a, dq=dq, dv=dv, da=da)
+        assert_allclose(force, value.numpy(), rtol=1e-12, atol=1e-14)
+        assert_allclose(force_jvp, direction.numpy(), rtol=1e-12, atol=1e-14)
 
 
 def _directions(
@@ -207,13 +236,13 @@ def _per_world(*state: np.ndarray) -> tuple[np.ndarray, ...]:
     "variant",
     ["pcs", "linear", "alternate_orders", "constant_segment", "full_inertia"],
 )
-def test_inertial_force_and_jvp_match_jax(
+def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
     variant: str,
     make_pcs_model: ModelFactory,
     make_gvs_model: ModelFactory,
     native_warp_device: wp.context.Device,
 ) -> None:
-    """Isolated and mixed directions match the analytical JAX recurrence and autodiff.
+    """Compare the spatial recurrence with both Jet methods and JAX references.
 
     Args:
         variant: Spatial PCS, or the strain basis or inertia layout of a GVS rod.
@@ -254,6 +283,9 @@ def test_inertial_force_and_jvp_match_jax(
     )
     force, force_jvp = _launch(model, native_warp_device, q, v, a, dq, dv, da)
     rows = dq.shape[0] // len(samples)
+    _check_jet_methods(
+        model, native_warp_device, (q, v, a, dq, dv, da), force, force_jvp
+    )
     for e, (qe, ve, ae, dqe, dve, dae) in enumerate(samples):
         x = tuple(jnp.asarray(value) for value in (qe, ve, ae))
         value, directions = inertial_force_with_directions(
@@ -282,7 +314,7 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
     make_planar_pcs_model: ModelFactory,
     native_warp_device: wp.context.Device,
 ) -> None:
-    """The native SE(2) recurrence matches JAX autodiff and the Jet path.
+    """Compare the planar recurrence with both Jet methods and JAX autodiff.
 
     Args:
         variant: Strain selection and inertia layout of the planar rod.
@@ -311,19 +343,9 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
     force, force_jvp = _launch(model, native_warp_device, q, v, a, dq, dv, da)
 
     rows = dq.shape[0] // len(samples)
-    dyn = WarpEvaluator(
-        model, device=native_warp_device, batch_size=len(samples)
-    ).dynamics()
-    q_, v_, a_, dq_, dv_, da_ = (
-        wp.array(x, dtype=wp.float64, device=native_warp_device)
-        for x in (q, v, a, dq, dv, da)
+    _check_jet_methods(
+        model, native_warp_device, (q, v, a, dq, dv, da), force, force_jvp
     )
-    jet_force, jet_jvp = dyn.prepare_inverse_dynamics_jvp(directions=rows)(
-        q_, v_, a_, dq=dq_, dv=dv_, da=da_
-    )
-    assert_allclose(force, jet_force.numpy(), rtol=1e-12, atol=1e-14)
-    assert_allclose(force_jvp, jet_jvp.numpy(), rtol=1e-12, atol=1e-14)
-
     for e, (qe, ve, ae, dqe, dve, dae) in enumerate(samples):
         x = tuple(jnp.asarray(value) for value in (qe, ve, ae))
         jvp = force_jvp[e * rows : (e + 1) * rows]
@@ -388,13 +410,22 @@ def test_pcs_matches_constant_strain_gvs_on_identical_grids(
         ),
         (lambda pcs, planar, gvs: gvs("jax", floating_base=True), "fixed base"),
         (
+            lambda pcs, planar, gvs: PCS(pcs("jax").params, floating_base=True),
+            "fixed-base PCS",
+        ),
+        (
             lambda pcs, planar, gvs: PlanarPCS.from_links(
                 (_planar_link(0.12),), floating_base=True, backend="jax"
             ),
             "fixed-base PCS",
         ),
     ],
-    ids=["strain_parameterization", "floating_gvs", "floating_planar_pcs"],
+    ids=[
+        "strain_parameterization",
+        "floating_gvs",
+        "floating_pcs",
+        "floating_planar_pcs",
+    ],
 )
 def test_inertial_force_and_jvp_reject_unsupported_models(
     build: Callable[..., PCS | GVS],
@@ -485,15 +516,14 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
         return wp.array(x, dtype=wp.float64, device=device)
 
     rows = samples[0][3].shape[0]
-    launch = family.inertial_force_and_jvp(model, 1, device, rows)
+    launch = family.inertial_force_and_jvp(model, 1, device, directions=rows)
     outputs = (
         wp.empty((1, n), dtype=wp.float64, device=device),
         wp.empty((rows, n), dtype=wp.float64, device=device),
     )
 
     def call(arrays: list[wp.array]) -> tuple[np.ndarray, ...]:
-        with wp.ScopedDevice(device):
-            launch(*arrays, outputs)
+        launch(*arrays, outputs)
         return tuple(output.numpy() for output in outputs)
 
     def check(actual: tuple[np.ndarray, ...], x: list[np.ndarray]) -> None:
@@ -514,7 +544,7 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
 
     if device.is_cuda:
         call(buffers)
-        with wp.ScopedDevice(device), wp.ScopedCapture(device=device) as capture:
+        with wp.ScopedCapture(device=device) as capture:
             launch(*buffers, outputs)
         for buffer, x in zip(buffers, first, strict=True):
             buffer.assign(x)
@@ -585,3 +615,42 @@ def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
     assert_allclose(paired, transposed, rtol=1e-10, atol=1e-10)
     # Only the trailing zero direction of each state pairs to zero.
     assert np.abs(np.delete(paired, np.arange(rows - 1, paired.size, rows))).min() > 0
+
+
+@pytest.mark.parametrize("variant", ["planar", "pcs", "linear"])
+def test_inertial_force_jvp_launch_contract(
+    variant, make_planar_pcs_model, make_pcs_model, make_gvs_model, native_warp_device
+):
+    """Reject invalid launch dimensions and incompatible direction rows.
+
+    Args:
+        variant: PlanarPCS, PCS or GVS.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: GVS model factory.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Checks both input and output shapes and rejects tape recording.
+    """
+    model = _supported_model(
+        variant, make_planar_pcs_model, make_pcs_model, make_gvs_model
+    )
+    prepare = (
+        gvs_launches if isinstance(model, GVS) else pcs_launches
+    ).inertial_force_and_jvp
+    device = native_warp_device
+    with pytest.raises(ValueError, match="batch_size"):
+        prepare(model, 0, device)
+    with pytest.raises(ValueError, match="directions"):
+        prepare(model, 1, device, directions=0)
+    launch = prepare(model, 1, device, directions=2)
+    state = wp.zeros((1, model.num_velocities), dtype=wp.float64, device=device)
+    direction = wp.zeros((2, model.num_velocities), dtype=wp.float64, device=device)
+    outputs = (wp.empty_like(state), wp.empty_like(direction))
+    with pytest.raises(ValueError, match="shape"):
+        launch(state, state, state, direction, direction, state, outputs)
+    with pytest.raises(ValueError, match="shape"):
+        launch(state, state, state, direction, direction, direction, outputs[::-1])
+    with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
+        launch(state, state, state, direction, direction, direction, outputs)

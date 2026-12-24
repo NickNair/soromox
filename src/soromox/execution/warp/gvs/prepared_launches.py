@@ -12,9 +12,6 @@ from soromox.execution.warp.common.floating_kinematics import (
     prepare_floating_kinematics,
 )
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
-from soromox.execution.warp.rod.inertia_derivatives import (
-    prepared_inertial_force_and_jvp,
-)
 
 from ..config import gvs_block_dim
 from . import (
@@ -296,7 +293,11 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
         raise NotImplementedError(
             "The analytical inertial force JVP requires a fixed strain basis"
         )
-    return prepared_inertial_force_and_jvp(op, batch_size, device, directions)
+    from ..rod.inertia_derivatives import spatial
+
+    return spatial.prepare_inertial_force_and_jvp(
+        op, batch_size, device, directions=directions
+    )
 
 
 def kinematics(model, batch_size, device, count, operation):

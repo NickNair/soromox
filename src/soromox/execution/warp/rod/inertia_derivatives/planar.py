@@ -54,6 +54,8 @@ from soromox.execution.warp.common.se2 import (
     _small_adjoint,
 )
 
+from .common import check_arrays, direction_rows
+
 wp.set_module_options({"enable_backward": False})
 
 # Per-point vectors of the state: the twist and the local motion in the segment
@@ -734,8 +736,8 @@ def planar_inertial_direction_wrench_sweep_kernel(
     planar_inertial_direction_wrench_sweep_at(data, row, unused)
 
 
-def prepared_planar_inertial_force_and_jvp(
-    recording, batch_size: int, device, directions: int = 1
+def prepare_inertial_force_and_jvp(
+    recording, batch_size: int, device, *, directions: int = 1
 ) -> Callable[..., None]:
     """Allocate the planar inertial JVP workspace on the recording constants.
 
@@ -754,7 +756,8 @@ def prepared_planar_inertial_force_and_jvp(
     segments, count = recording.points.shape
     massive = recording.masses.shape[1]
     nodes = segments * count
-    rows = batch_size * directions
+    rows = direction_rows(batch_size, directions)
+    device = wp.get_device(device)
     data = PlanarInertialForceAndJVPData()
     for name in (
         "indices",
@@ -792,6 +795,9 @@ def prepared_planar_inertial_force_and_jvp(
         (planar_inertial_direction_wrench_sweep_kernel, (rows, 1)),
     )
 
+    state_shape = (batch_size, recording.active.shape[0])
+    direction_shape = (rows, state_shape[1])
+
     def launch(q, v, a, dq, dv, da, outputs):
         """Write the inertial force and its variation along every direction.
 
@@ -807,10 +813,22 @@ def prepared_planar_inertial_force_and_jvp(
         Returns:
             None. Writes both output arrays.
         """
+        check_arrays(
+            q,
+            v,
+            a,
+            dq,
+            dv,
+            da,
+            outputs,
+            state_shape=state_shape,
+            direction_shape=direction_shape,
+            device=device,
+        )
         data.q, data.v, data.a, data.dq, data.dv, data.da = q, v, a, dq, dv, da
         data.force, data.force_jvp = outputs
         for kernel, dim in stages:
-            wp.launch(kernel, dim=dim, inputs=[data])
+            wp.launch(kernel, dim=dim, inputs=[data], device=device)
 
     return launch
 
@@ -831,5 +849,5 @@ __all__ = [
     "planar_inertial_state_terms_kernel",
     "planar_inertial_state_wrench_sweep_at",
     "planar_inertial_state_wrench_sweep_kernel",
-    "prepared_planar_inertial_force_and_jvp",
+    "prepare_inertial_force_and_jvp",
 ]

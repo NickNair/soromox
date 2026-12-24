@@ -77,6 +77,8 @@ from soromox.execution.warp.rod.cell import (
 )
 from soromox.execution.warp.rod.operands import RodOperands
 
+from .common import check_arrays, direction_rows
+
 wp.set_module_options({"enable_backward": False})
 
 Mat66d = wp.types.matrix(shape=(6, 6), dtype=wp.float64)
@@ -116,7 +118,7 @@ _WRENCH = wp.constant(1)
 
 
 @wp.struct
-class InertialForceAndJVPData:
+class SpatialInertialForceAndJVPData:
     """Inputs, workspace and outputs of the inertial force and JVP kernels.
 
     Array fields are non-owning views. Dimensions: E = states, D = directions
@@ -210,13 +212,13 @@ class InertialForceAndJVPData:
 
 
 @wp.func
-def _directions(data: InertialForceAndJVPData) -> int:
+def _directions(data: SpatialInertialForceAndJVPData) -> int:
     """Directions per state, from the rows of the direction inputs."""
     return data.dq.shape[0] // data.q_internal.shape[0]
 
 
 @wp.func
-def _joint_is_active(data: InertialForceAndJVPData, segment: int) -> bool:
+def _joint_is_active(data: SpatialInertialForceAndJVPData, segment: int) -> bool:
     """Report whether a joint has coordinates or a nonzero reference strain.
 
     Args:
@@ -236,13 +238,13 @@ def _joint_is_active(data: InertialForceAndJVPData, segment: int) -> bool:
 
 
 @wp.func
-def _mass_points(data: InertialForceAndJVPData) -> int:
+def _mass_points(data: SpatialInertialForceAndJVPData) -> int:
     """Massive cells per segment, from the rows of the weighted inertias."""
     return data.weighted_inertias.shape[0] // data.segment_lengths.shape[0]
 
 
 @wp.func
-def _node_is_active(data: InertialForceAndJVPData, node: int) -> bool:
+def _node_is_active(data: SpatialInertialForceAndJVPData, node: int) -> bool:
     """Report whether the chain sweep visits a node.
 
     Args:
@@ -264,7 +266,7 @@ def _node_is_active(data: InertialForceAndJVPData, node: int) -> bool:
 
 @wp.func
 def _node_coordinate(
-    data: InertialForceAndJVPData, segment: int, cell: int, local: int
+    data: SpatialInertialForceAndJVPData, segment: int, cell: int, local: int
 ) -> int:
     """Global velocity index of a node's local coordinate, or -1 for padding."""
     if cell < 0:
@@ -273,7 +275,7 @@ def _node_coordinate(
 
 
 @wp.func
-def inertial_gather_at(data: InertialForceAndJVPData, row: int, index: int):
+def inertial_gather_at(data: SpatialInertialForceAndJVPData, row: int, index: int):
     """Gather one padded link coordinate of a direction row and its state.
 
     Args:
@@ -314,7 +316,7 @@ def inertial_gather_at(data: InertialForceAndJVPData, row: int, index: int):
 
 @wp.func
 def _cell_rates(
-    data: InertialForceAndJVPData,
+    data: SpatialInertialForceAndJVPData,
     values: wp.array2d[wp.float64],
     segment: int,
     cell: int,
@@ -345,7 +347,9 @@ def _cell_rates(
 
 
 @wp.func
-def _cell_columns(data: InertialForceAndJVPData, segment: int, cell: int, local: int):
+def _cell_columns(
+    data: SpatialInertialForceAndJVPData, segment: int, cell: int, local: int
+):
     """Load one strain basis column at both Magnus nodes of a cell.
 
     Args:
@@ -396,7 +400,9 @@ def _inverse_adjoint(omega: Vec6d) -> Mat66d:
 
 
 @wp.func
-def inertial_state_terms_at(data: InertialForceAndJVPData, state: int, node: int):
+def inertial_state_terms_at(
+    data: SpatialInertialForceAndJVPData, state: int, node: int
+):
     """Prepare the transport, twist, local motion and columns of one node.
 
     For a Magnus cell with strain samples ``xi`` affine in the coordinates,
@@ -515,7 +521,9 @@ def inertial_state_terms_at(data: InertialForceAndJVPData, state: int, node: int
 
 
 @wp.func
-def inertial_direction_terms_at(data: InertialForceAndJVPData, row: int, node: int):
+def inertial_direction_terms_at(
+    data: SpatialInertialForceAndJVPData, row: int, node: int
+):
     """Vary the twist, local motion and columns of one node along a direction.
 
     With ``dxi``, ``dxi_dot`` and ``dxi_ddot`` the strain actions of ``dq``,
@@ -611,7 +619,7 @@ def inertial_direction_terms_at(data: InertialForceAndJVPData, row: int, node: i
 
 
 @wp.func
-def _node_mass(data: InertialForceAndJVPData, segment: int, cell: int) -> int:
+def _node_mass(data: SpatialInertialForceAndJVPData, segment: int, cell: int) -> int:
     """Row of a node's weighted inertia, or -1 for joints and massless cells."""
     points = _mass_points(data)
     if cell < 0 or cell >= points:
@@ -620,7 +628,9 @@ def _node_mass(data: InertialForceAndJVPData, segment: int, cell: int) -> int:
 
 
 @wp.func
-def inertial_state_chain_at(data: InertialForceAndJVPData, state: int, unused: int):
+def inertial_state_chain_at(
+    data: SpatialInertialForceAndJVPData, state: int, unused: int
+):
     """Sweep the chain of one state and project its inertial force.
 
     From base to tip, with node transport ``X`` and local motion ``r`` and
@@ -685,7 +695,9 @@ def inertial_state_chain_at(data: InertialForceAndJVPData, state: int, unused: i
 
 
 @wp.func
-def inertial_direction_chain_at(data: InertialForceAndJVPData, row: int, unused: int):
+def inertial_direction_chain_at(
+    data: SpatialInertialForceAndJVPData, row: int, unused: int
+):
     """Sweep the chain variations of one direction row and project them.
 
     The forward sweep of the state is repeated in registers, which is cheaper
@@ -796,35 +808,35 @@ def inertial_direction_chain_at(data: InertialForceAndJVPData, row: int, unused:
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_inertial_gather_kernel(data: InertialForceAndJVPData):
+def homogeneous_inertial_gather_kernel(data: SpatialInertialForceAndJVPData):
     """Launch over ``(E * D, S * W)``: stage 1, the padded link values."""
     row, index = wp.tid()
     inertial_gather_at(data, row, index)
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_inertial_state_terms_kernel(data: InertialForceAndJVPData):
+def homogeneous_inertial_state_terms_kernel(data: SpatialInertialForceAndJVPData):
     """Launch over ``(E, P)``: stage 2, the node terms of each state."""
     state, node = wp.tid()
     inertial_state_terms_at(data, state, node)
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_inertial_direction_terms_kernel(data: InertialForceAndJVPData):
+def homogeneous_inertial_direction_terms_kernel(data: SpatialInertialForceAndJVPData):
     """Launch over ``(E * D, P)``: stage 3, the node variations."""
     row, node = wp.tid()
     inertial_direction_terms_at(data, row, node)
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_inertial_state_chain_kernel(data: InertialForceAndJVPData):
+def homogeneous_inertial_state_chain_kernel(data: SpatialInertialForceAndJVPData):
     """Launch over ``(E, 1)``: stage 4, the chain sweep of each state."""
     state, unused = wp.tid()
     inertial_state_chain_at(data, state, unused)
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_inertial_direction_chain_kernel(data: InertialForceAndJVPData):
+def homogeneous_inertial_direction_chain_kernel(data: SpatialInertialForceAndJVPData):
     """Launch over ``(E * D, 1)``: stage 5, the chain variations."""
     row, unused = wp.tid()
     inertial_direction_chain_at(data, row, unused)
@@ -936,7 +948,7 @@ def launch_homogeneous_inertial_force_and_jvp(
     Returns:
         None. Inertial force kernels are enqueued on the current Warp stream.
     """
-    data = InertialForceAndJVPData()
+    data = SpatialInertialForceAndJVPData()
     data.q_internal = q_internal
     data.v_internal = v_internal
     data.a_internal = a_internal
@@ -979,19 +991,36 @@ def launch_homogeneous_inertial_force_and_jvp(
         homogeneous_inertial_gather_kernel,
         dim=(rows, link_local_to_global.size),
         inputs=[data],
+        device=q_internal.device,
     )
     wp.launch(
-        homogeneous_inertial_state_terms_kernel, dim=(states, nodes), inputs=[data]
+        homogeneous_inertial_state_terms_kernel,
+        dim=(states, nodes),
+        inputs=[data],
+        device=q_internal.device,
     )
     wp.launch(
-        homogeneous_inertial_direction_terms_kernel, dim=(rows, nodes), inputs=[data]
+        homogeneous_inertial_direction_terms_kernel,
+        dim=(rows, nodes),
+        inputs=[data],
+        device=q_internal.device,
     )
-    wp.launch(homogeneous_inertial_state_chain_kernel, dim=(states, 1), inputs=[data])
-    wp.launch(homogeneous_inertial_direction_chain_kernel, dim=(rows, 1), inputs=[data])
+    wp.launch(
+        homogeneous_inertial_state_chain_kernel,
+        dim=(states, 1),
+        inputs=[data],
+        device=q_internal.device,
+    )
+    wp.launch(
+        homogeneous_inertial_direction_chain_kernel,
+        dim=(rows, 1),
+        inputs=[data],
+        device=q_internal.device,
+    )
 
 
-def prepared_inertial_force_and_jvp(
-    operands: RodOperands, batch_size: int, device, directions: int = 1
+def prepare_inertial_force_and_jvp(
+    operands: RodOperands, batch_size: int, device, *, directions: int = 1
 ) -> Callable[..., None]:
     """Copy fixed-base rod operands and allocate the inertial JVP workspace.
 
@@ -1013,7 +1042,8 @@ def prepared_inertial_force_and_jvp(
     )
     items = segments * cells
     nodes = segments * (cells + 1)
-    rows = batch_size * directions
+    rows = direction_rows(batch_size, directions)
+    device = wp.get_device(device)
     masses = np.asarray(operands.weighted_inertias)
     constants = (
         array(np.reshape(operands.joint_basis, (segments * 6, width)), device),
@@ -1049,6 +1079,9 @@ def prepared_inertial_force_and_jvp(
         wp.empty((rows, nodes), dtype=Vec6d, device=device),
     )
 
+    state_shape = (batch_size, int(operands.num_dofs))
+    direction_shape = (rows, state_shape[1])
+
     def launch(q, v, a, dq, dv, da, outputs):
         """Write the inertial force and its variation along every direction.
 
@@ -1064,6 +1097,18 @@ def prepared_inertial_force_and_jvp(
         Returns:
             None. Writes both output arrays.
         """
+        check_arrays(
+            q,
+            v,
+            a,
+            dq,
+            dv,
+            da,
+            outputs,
+            state_shape=state_shape,
+            direction_shape=direction_shape,
+            device=device,
+        )
         launch_homogeneous_inertial_force_and_jvp(
             q, v, a, dq, dv, da, *constants, *links, *nodes_workspace, *outputs
         )
@@ -1072,7 +1117,7 @@ def prepared_inertial_force_and_jvp(
 
 
 __all__ = [
-    "InertialForceAndJVPData",
+    "SpatialInertialForceAndJVPData",
     "homogeneous_inertial_direction_chain_kernel",
     "homogeneous_inertial_direction_terms_kernel",
     "homogeneous_inertial_gather_kernel",
@@ -1084,5 +1129,5 @@ __all__ = [
     "inertial_state_chain_at",
     "inertial_state_terms_at",
     "launch_homogeneous_inertial_force_and_jvp",
-    "prepared_inertial_force_and_jvp",
+    "prepare_inertial_force_and_jvp",
 ]
