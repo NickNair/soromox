@@ -15,9 +15,10 @@ the twist is ``omega = s xi`` and the motion subspace column is
 and ``B e = s scale e`` constant.
 
 Each variation is linear in the segment strain directions ``d(xi)``,
-``d(xi_dot)`` and ``d(xi_ddot)``. The state stages apply the SE(2) directional
-derivatives to unit directions once per point, so a direction row only applies
-3 by 3 maps. The launch runs seven stages:
+``d(xi_dot)`` and ``d(xi_ddot)``. The state stages form the three columns
+of each derivative together, so each direction only applies 3 by 3 maps.
+With one direction on CUDA the state and direction sweeps share a thread.
+The general launch runs seven stages:
 
 1. State point terms, per state and point: transport, local motion and the
    maps from strain directions to the pose and local motion variations.
@@ -42,15 +43,10 @@ import warp as wp
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_coefficients,
     planar_left_jacobian_derivatives,
-    planar_left_jacobian_second_derivatives,
-)
-from soromox.execution.warp.common.motion_subspace.se2 import (
-    _twist_derivatives_from_coefficients,
 )
 from soromox.execution.warp.common.planar_inertia import planar_momentum_components
 from soromox.execution.warp.common.se2 import (
     _inverse_adjoint,
-    _left_jacobian_directional_derivative,
     _small_adjoint,
 )
 from soromox.execution.warp.common.so2 import _rotate_vector
@@ -59,10 +55,11 @@ from .common import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 
-# Per-point vectors of the state: the twist and the local motion in the segment
-# entrance frame.
-STATE_FIELDS = 3
-_OMEGA = wp.constant(0)
+# For H and R in the planar tangent, store the two independent coefficients
+# of H and R' plus one component each of H' x, all scaled by s².
+STATE_FIELDS = 4
+_H = wp.constant(0)
+_DZ = wp.constant(3)
 _VELOCITY = wp.constant(1)
 _ACCELERATION = wp.constant(2)
 # Per-point maps from the segment strain directions to the variations of the
@@ -82,7 +79,8 @@ class PlanarInertialForceAndJVPData:
 
     Array fields are non-owning views. Dimensions: E = states, D = directions
     per state, S = segments, P = quadrature points plus the tip per segment,
-    M = massive points per segment and N = velocities.
+    M = massive points per segment and N = velocities. Point arrays omit
+    the last tip when it has no mass.
 
     Attributes:
         q: Configurations, shape ``(E, N)``.
@@ -104,7 +102,7 @@ class PlanarInertialForceAndJVPData:
         eps: Tolerances for the exponential map and its tangent.
         point_transform: Inverse adjoint from the entrance to every point,
             shape ``(E, S * P)``.
-        point_state: Twist and local motion, shape ``(E, S * P, STATE_FIELDS)``.
+        point_state: Projection coefficients and local motion, shape ``(E, S * P, STATE_FIELDS)``.
         point_maps: Strain direction maps, shape ``(E, S * P, MAP_FIELDS)``.
         entrance_motion: Body velocity and acceleration at every segment
             entrance, shape ``(E, S, 2)``.
@@ -190,39 +188,54 @@ def _strain(
 
 
 @wp.func
-def _projection_map(omega: wp.vec3d, wrench: wp.vec3d, s: wp.float64) -> wp.mat33d:
-    """Map ``d(xi)`` to ``s d(T).T wrench`` along ``d(omega) = s d(xi)``.
+def _planar_block(a: wp.float64, b: wp.float64) -> wp.mat22d:
+    """Return a I + b J, where J rotates through a positive quarter turn."""
+    return wp.mat22d(a, -b, b, a)
 
-    Args:
-        omega: Point twist.
-        wrench: Fixed wrench in the entrance frame.
-        s: Point distance.
 
-    Returns:
-        Matrix whose columns are the variations along unit strain directions.
+@wp.func
+def _motion_map(angular: wp.float64, column: wp.vec2d, block: wp.mat22d) -> wp.mat33d:
+    """Assemble a planar tangent or its variation from the two linear rows."""
+    zero = wp.float64(0.0)
+    return wp.mat33d(
+        angular,
+        zero,
+        zero,
+        column[0],
+        block[0, 0],
+        block[0, 1],
+        column[1],
+        block[1, 0],
+        block[1, 1],
+    )
+
+
+@wp.func
+def _projection_map(
+    data: PlanarInertialForceAndJVPData, state: int, node: int, wrench: wp.vec3d
+) -> wp.mat33d:
+    """Form s d(T).T wrench from the cached blocks s² H, s² H' x and s² R'.
+
+    Only the two force components contribute because the angular row of
+    the planar tangent is constant. The lower right block vanishes.
     """
-    # The three columns share the same tangent coefficients and adjoint.
-    z = omega[0]
-    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
-    slopes = planar_left_jacobian_derivatives(z, values)
-    adjoint = _small_adjoint(omega)
-    adjoint_sq = adjoint * adjoint
-    result = wp.mat33d()
-    for k in range(3):
-        unit = wp.vec3d()
-        unit[k] = s
-        dt = _left_jacobian_directional_derivative(
-            adjoint,
-            adjoint_sq,
-            _small_adjoint(unit),
-            wp.float64(2.0) * z * unit[0],
-            values,
-            slopes,
-        )
-        column = s * (wp.transpose(dt) * wrench)
-        for row in range(3):
-            result[row, k] = column[row]
-    return result
+    h = data.point_state[state, node, _H]
+    dz = data.point_state[state, node, _DZ]
+    f = wp.vec2d(wrench[1], wrench[2])
+    linear = _planar_block(h[0], -h[1]) * f
+    rotation = _planar_block(dz[0], -dz[1]) * f
+    zero = wp.float64(0.0)
+    return wp.mat33d(
+        h[2] * f[0] + dz[2] * f[1],
+        linear[0],
+        linear[1],
+        rotation[0],
+        zero,
+        zero,
+        rotation[1],
+        zero,
+        zero,
+    )
 
 
 @wp.func
@@ -233,8 +246,10 @@ def planar_inertial_state_terms_at(
 
     With ``omega = s xi``, the local velocity is ``T omega_dot`` and the local
     acceleration is ``T omega_ddot + Td omega_dot``, both in the segment
-    entrance frame. The direction maps apply the SE(2) local motion derivative
-    to unit strain directions.
+    entrance frame. Write the rotation by a quarter turn as J. For the
+    twist (z, x), H = z tanc I - cosc J and R = I - z H. The linear part
+    of T (w, u) is H x w + R u. Differentiating this expression gives all
+    three columns together and avoids dividing by z at a straight segment.
 
     Args:
         data: Kernel inputs and workspace.
@@ -256,42 +271,42 @@ def planar_inertial_state_terms_at(
     cutoff = wp.max(wp.abs(s * data.eps[0]), wp.abs(s * data.eps[1]))
     values = planar_left_jacobian_coefficients(z, cutoff)
     slopes = planar_left_jacobian_derivatives(z, values)
-    second = planar_left_jacobian_second_derivatives(z, values, slopes, cutoff)
-    transform = _inverse_adjoint(xi, s, values)
-    adjoint = _small_adjoint(omega)
-    adjoint_sq = adjoint * adjoint
-    tangent = (
-        wp.identity(n=3, dtype=wp.float64)
-        + values[1] * adjoint
-        + values[2] * adjoint_sq
+    # Write the linear part of T [w, u] as u + H (x w - z u).
+    # R = I - z H. Primes denote derivatives in z, whereas slopes use z².
+    x = wp.vec2d(omega[1], omega[2])
+    w, u = omega_dot[0], wp.vec2d(omega_dot[1], omega_dot[2])
+    alpha, a = omega_ddot[0], wp.vec2d(omega_ddot[1], omega_ddot[2])
+    sinc, cosc, tanc = values[0], values[1], values[2]
+    two = wp.float64(2.0)
+    zero = wp.float64(0.0)
+    h = _planar_block(z * tanc, -cosc)
+    dh = _planar_block(cosc - two * tanc, -two * z * slopes[0])
+    ddh = _planar_block(
+        two * z * (slopes[0] - two * slopes[1]),
+        cosc - tanc + wp.float64(6.0) * slopes[0],
     )
-    tangent_rate = _left_jacobian_directional_derivative(
-        adjoint,
-        adjoint_sq,
-        _small_adjoint(omega_dot),
-        wp.float64(2.0) * z * omega_dot[0],
-        values,
-        slopes,
-    )
-    data.point_transform[state, node] = transform
-    data.point_state[state, node, _OMEGA] = omega
+    rotation = _planar_block(sinc, z * cosc)
+    dr = -h - z * dh
+    tangent = _motion_map(wp.float64(1.0), h * x, rotation)
+    delta = w * x - z * u
+    # In d(w x - z u)/dt, w u cancels z_dot u. Only the derivative
+    # of H contributes to the convective term.
+    bias = w * (dh * delta)
+    data.point_transform[state, node] = _inverse_adjoint(xi, s, values)
     data.point_state[state, node, _VELOCITY] = tangent * omega_dot
-    data.point_state[state, node, _ACCELERATION] = (
-        tangent * omega_ddot + tangent_rate * omega_dot
+    data.point_state[state, node, _ACCELERATION] = tangent * omega_ddot + wp.vec3d(
+        zero, bias[0], bias[1]
     )
-    velocity_q = wp.mat33d()
-    acceleration_q = wp.mat33d()
-    for k in range(3):
-        unit = wp.vec3d()
-        unit[k] = s
-        dr, dacc, dbias = _twist_derivatives_from_coefficients(
-            omega, omega_dot, omega_ddot, unit, values, slopes, second
-        )
-        for row in range(3):
-            velocity_q[row, k] = dr[row]
-            acceleration_q[row, k] = dacc[row] + dbias[row]
-    # The rate varies both factors in Td @ omega_dot.
-    acceleration_v = velocity_q + s * tangent_rate
+    dh_x = dh * x
+    data.point_state[state, node, _H] = (s * s) * wp.vec3d(h[0, 0], h[1, 0], dh_x[0])
+    data.point_state[state, node, _DZ] = (s * s) * wp.vec3d(dr[0, 0], dr[1, 0], dh_x[1])
+    velocity_q = s * _motion_map(zero, w * dh_x + dr * u, w * h)
+    acceleration_q = s * _motion_map(
+        zero,
+        alpha * dh_x + dr * a + w * (ddh * delta - dh * u),
+        alpha * h + (w * w) * dh,
+    )
+    acceleration_v = s * _motion_map(zero, dh * delta + w * dh_x, (-z * w) * dh)
     data.point_maps[state, node, _POSE] = s * tangent
     data.point_maps[state, node, _VELOCITY_Q] = velocity_q
     data.point_maps[state, node, _ACCELERATION_Q] = acceleration_q
@@ -473,6 +488,8 @@ def planar_inertial_state_entrance_sweep_at(
     for segment in range(data.points.shape[0]):
         data.entrance_motion[state, segment, 0] = velocity
         data.entrance_motion[state, segment, 1] = acceleration
+        if segment == data.points.shape[0] - 1:
+            break
         velocity, acceleration = _point_motion(
             data, state, segment * count + count - 1, velocity, acceleration
         )
@@ -515,9 +532,7 @@ def planar_inertial_state_point_forces_at(
     data.point_projection[state, index] = (
         wp.transpose(data.point_maps[state, node, _POSE]) * force
     )
-    data.point_projection_map[state, index] = _projection_map(
-        data.point_state[state, node, _OMEGA], force, data.points[segment, point]
-    )
+    data.point_projection_map[state, index] = _projection_map(data, state, node, force)
 
 
 @wp.func
@@ -541,19 +556,20 @@ def planar_inertial_state_wrench_sweep_at(
     segments = data.points.shape[0]
     count = data.points.shape[1]
     massive = data.masses.shape[1]
-    for column in range(data.force.shape[1]):
-        data.force[state, column] = wp.float64(0.0)
     wrench = wp.vec3d()
     for offset in range(segments):
         segment = segments - 1 - offset
-        tip = segment * count + count - 1
-        child = wp.transpose(data.point_transform[state, tip]) * wrench
-        data.tip_wrench[state, segment] = child
-        data.tip_projection_map[state, segment] = _projection_map(
-            data.point_state[state, tip, _OMEGA], child, data.points[segment, count - 1]
-        )
-        projected = wp.transpose(data.point_maps[state, tip, _POSE]) * child
-        wrench = child
+        # Only an interior tip carries the wrench of a following segment.
+        projected = wp.vec3d()
+        if offset > 0:
+            tip = segment * count + count - 1
+            child = wp.transpose(data.point_transform[state, tip]) * wrench
+            data.tip_wrench[state, segment] = child
+            data.tip_projection_map[state, segment] = _projection_map(
+                data, state, tip, child
+            )
+            projected = wp.transpose(data.point_maps[state, tip, _POSE]) * child
+            wrench = child
         for point in range(massive):
             index = segment * massive + point
             wrench += data.point_force[state, index]
@@ -602,6 +618,8 @@ def planar_inertial_direction_entrance_sweep_at(
     for segment in range(data.points.shape[0]):
         data.entrance_directions[row, segment, 0] = velocity_direction
         data.entrance_directions[row, segment, 1] = acceleration_direction
+        if segment == data.points.shape[0] - 1:
+            break
         tip = segment * count + count - 1
         p, dr, drho = _local_directions(
             data,
@@ -712,23 +730,24 @@ def planar_inertial_direction_wrench_sweep_at(
     count = data.points.shape[1]
     massive = data.masses.shape[1]
     state = row // _directions(data)
-    for column in range(data.force_jvp.shape[1]):
-        data.force_jvp[row, column] = wp.float64(0.0)
     wrench_direction = wp.vec3d()
     for offset in range(segments):
         segment = segments - 1 - offset
-        tip = segment * count + count - 1
-        xi = _strain(data, data.dq, row, segment)
-        pose = data.point_maps[state, tip, _POSE]
-        wrench_direction = (
-            wp.transpose(data.point_transform[state, tip]) * wrench_direction
-            - wp.transpose(_small_adjoint(pose * xi))
-            * (data.tip_wrench[state, segment])
-        )
-        projected = (
-            wp.transpose(pose) * wrench_direction
-            + data.tip_projection_map[state, segment] * xi
-        )
+        # Only an interior tip carries the wrench of a following segment.
+        projected = wp.vec3d()
+        if offset > 0:
+            tip = segment * count + count - 1
+            xi = _strain(data, data.dq, row, segment)
+            pose = data.point_maps[state, tip, _POSE]
+            wrench_direction = (
+                wp.transpose(data.point_transform[state, tip]) * wrench_direction
+                - wp.transpose(_small_adjoint(pose * xi))
+                * (data.tip_wrench[state, segment])
+            )
+            projected = (
+                wp.transpose(pose) * wrench_direction
+                + data.tip_projection_map[state, segment] * xi
+            )
         for point in range(massive):
             index = segment * massive + point
             wrench_direction += data.point_force_directions[row, index]
@@ -798,6 +817,30 @@ def planar_inertial_direction_wrench_sweep_kernel(
     planar_inertial_direction_wrench_sweep_at(data, row, unused)
 
 
+@wp.kernel(enable_backward=False)
+def _single_entrance_kernel(data: PlanarInertialForceAndJVPData):
+    """Compute the entrance motion and its variation in the same thread."""
+    state, unused = wp.tid()
+    planar_inertial_state_entrance_sweep_at(data, state, unused)
+    planar_inertial_direction_entrance_sweep_at(data, state, unused)
+
+
+@wp.kernel(enable_backward=False)
+def _single_points_kernel(data: PlanarInertialForceAndJVPData):
+    """Compute the point forces and its variation in the same thread."""
+    state, point = wp.tid()
+    planar_inertial_state_point_forces_at(data, state, point)
+    planar_inertial_direction_point_forces_at(data, state, point)
+
+
+@wp.kernel(enable_backward=False)
+def _single_wrench_kernel(data: PlanarInertialForceAndJVPData):
+    """Compute the wrench projections and its variation in the same thread."""
+    state, unused = wp.tid()
+    planar_inertial_state_wrench_sweep_at(data, state, unused)
+    planar_inertial_direction_wrench_sweep_at(data, state, unused)
+
+
 def prepare_inertial_force_and_jvp(
     recording, batch_size: int, device, *, directions: int = 1
 ) -> Callable[..., None]:
@@ -817,7 +860,8 @@ def prepare_inertial_force_and_jvp(
     """
     segments, count = recording.points.shape
     massive = recording.masses.shape[1]
-    nodes = segments * count
+    # Keep the final tip only when it carries mass. It has no successor.
+    nodes = segments * count - int(massive < count)
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
     if wp.get_device(recording.device) != device:
@@ -861,6 +905,16 @@ def prepare_inertial_force_and_jvp(
         (planar_inertial_direction_point_forces_kernel, (rows, segments * massive)),
         (planar_inertial_direction_wrench_sweep_kernel, (rows, 1)),
     )
+
+    # With a single direction each thread owns its matching state values.
+    # Multiple directions need a kernel boundary before reading shared values.
+    if directions == 1 and device.is_cuda:
+        stages = (
+            (planar_inertial_state_terms_kernel, (batch_size, nodes)),
+            (_single_entrance_kernel, (batch_size, 1)),
+            (_single_points_kernel, (batch_size, segments * massive)),
+            (_single_wrench_kernel, (batch_size, 1)),
+        )
 
     nv = recording.active.shape[0]
     return prepare_launch(data, stages, device, batch_size, rows, nv, nv)

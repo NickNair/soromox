@@ -106,8 +106,9 @@ def _planar_model(variant: str, make_planar_pcs_model: ModelFactory) -> PlanarPC
         return PlanarPCS(make_planar_pcs_model("jax").params, floating_base=True)
     if variant == "planar":
         return make_planar_pcs_model("jax")
+    links = (_planar_link(0.12), _planar_link(0.09))
     model = PlanarPCS.from_links(
-        (_planar_link(0.12), _planar_link(0.09)),
+        links[:1] if variant == "planar_single_segment" else links,
         base_pose=jnp.asarray([0.73, 0.03, -0.02], dtype=jnp.float64),
         gravity=jnp.asarray([0.2, -9.81], dtype=jnp.float64),
         structure=PlanarPCSStructure(
@@ -296,6 +297,9 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
 
     n = model.num_velocities
     samples = [_directions(n, seed, model.num_coordinates) for seed in (3, 4)]
+    if variant == "pcs":
+        samples[0][0][:] = 0.0
+        samples[1][0][0] = 4.2
     q, v, a, dq, dv, da = (
         np.stack(x) if i < 3 else np.concatenate(x)
         for i, x in enumerate(zip(*samples, strict=True))
@@ -331,7 +335,14 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
 
 
 @pytest.mark.parametrize(
-    "variant", ["planar", "floating_planar", "planar_all_strains", "planar_tip_inertia"]
+    "variant",
+    [
+        "planar",
+        "floating_planar",
+        "planar_single_segment",
+        "planar_all_strains",
+        "planar_tip_inertia",
+    ],
 )
 def test_planar_inertial_force_and_jvp_match_jax_and_jets(
     variant: str,
@@ -360,6 +371,11 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
 
     n = model.num_velocities
     samples = [_directions(n, seed, model.num_coordinates) for seed in (6, 7)]
+    if variant == "planar_all_strains":
+        # Exercise both the straight limit and the trigonometric branch of
+        # the reduced maps. Curvature is scaled by inverse segment length.
+        samples[0][0][:] = 0.0
+        samples[1][0][0] = 4.2
     q, v, a, dq, dv, da = (
         np.stack(x) if i < 3 else np.concatenate(x)
         for i, x in enumerate(zip(*samples, strict=True))

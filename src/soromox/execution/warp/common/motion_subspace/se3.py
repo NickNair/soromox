@@ -24,9 +24,10 @@ from soromox.execution.warp.common.se3 import (
     Vec6d,
     _ad_action,
     _angular_dot,
+    _angular_linear_dot,
     _left_action,
-    _left_total_derivative_action,
     _reduced_action,
+    _reduced_weights,
 )
 from soromox.execution.warp.common.spatial import momentum_wrench
 
@@ -146,64 +147,7 @@ def wrench_projection_directional_derivative(
 
 
 @wp.func
-def local_motion_directional_derivatives(
-    omega: Vec6d,
-    omega_dot: Vec6d,
-    omega_ddot: Vec6d,
-    omega_direction: Vec6d,
-    omega_dot_direction: Vec6d,
-    omega_ddot_direction: Vec6d,
-) -> tuple[Vec6d, Vec6d, Vec6d]:
-    """Differentiate the local motion of one node along a twist variation.
-
-    Matrix-free counterpart of ``motion_subspace_with_derivatives`` in
-    :mod:`soromox.utils.motion_subspace`. With ``T`` the tangent map of
-    ``omega``, the local velocity is ``T @ omega_dot`` and the local
-    acceleration ``T @ omega_ddot + Td @ omega_dot``. The caller assembles the
-    variations from its coordinate map. For a coordinate Jacobian ``B`` and
-    state directions ``(dq, dv, da)``, they are ``B @ dq``,
-    ``B @ dv + D(B)[v] @ dq`` and
-    ``B @ da + D(B)[a] @ dq + 2 D(B)[v] @ dv + D²(B)[v, v] @ dq``.
-
-    Args:
-        omega: Integrated twist.
-        omega_dot: Integrated-twist velocity.
-        omega_ddot: Integrated-twist acceleration.
-        omega_direction: Variation of ``omega``.
-        omega_dot_direction: Variation of ``omega_dot``.
-        omega_ddot_direction: Variation of ``omega_ddot``.
-
-    Returns:
-        Tuple ``(pose, velocity, acceleration)``: ``T @ omega_direction`` and
-        the variations of the local velocity and acceleration in the proximal
-        frame.
-    """
-    angle_sq = _angular_dot(omega, omega)
-    angle_sq_rate = wp.float64(2.0) * _angular_dot(omega, omega_dot)
-    c = spatial_left_jacobian_coefficients(angle_sq)
-    c_rate = angle_sq_rate * spatial_left_jacobian_derivatives(angle_sq)
-    velocity_q, acceleration_q, convective_q = integrated_twist_directional_derivatives(
-        omega, omega_dot, omega_ddot, omega_direction
-    )
-    velocity_rate, _, _ = integrated_twist_directional_derivatives(
-        omega, omega_dot, omega_ddot, omega_dot_direction
-    )
-    pose = _left_action(omega, omega_direction, c)
-    velocity = velocity_q + _left_action(omega, omega_dot_direction, c)
-    acceleration = (
-        acceleration_q
-        + convective_q
-        + velocity_rate
-        + _left_total_derivative_action(
-            omega, omega_dot, omega_dot_direction, Vec6d(), c, c_rate
-        )
-        + _left_action(omega, omega_ddot_direction, c)
-    )
-    return pose, velocity, acceleration
-
-
-@wp.func
-def body_motion_and_directions(
+def motion_and_directions(
     omega: Vec6d,
     omega_dot: Vec6d,
     omega_ddot: Vec6d,
@@ -216,9 +160,9 @@ def body_motion_and_directions(
     weights_dot_direction: wp.vec4d,
     with_acceleration: bool,
 ) -> tuple[Vec6d, Vec6d, Vec6d, Vec6d]:
-    """Evaluate motion directly in the body frame using the column weights.
+    """Evaluate motion and variations with reduced left or right tangent weights.
 
-    The right tangent is I + w0 A + w1 A² + w2 L A + w3 L A², where
+    The tangent is I + w0 A + w1 A² + w2 L A + w3 L A², where
     A = ad(omega) and L copies the angular block to the linear block.
     Its time derivative acts on omega_dot. The first bracket's time
     derivative simplifies because ad(omega_dot) omega_dot is zero.
@@ -227,7 +171,7 @@ def body_motion_and_directions(
         omega: Integrated twist in angular, linear order.
         omega_dot: Time derivative of the twist.
         omega_ddot: Second time derivative of the twist.
-        weights: Reduced right tangent weights used by the body columns.
+        weights: Reduced tangent weights in the chosen frame.
         weights_dot: Time derivative of the weights.
         omega_direction: Variation of the twist.
         omega_dot_direction: Variation of its time derivative.
@@ -237,7 +181,7 @@ def body_motion_and_directions(
         with_acceleration: Evaluate acceleration for the motion column.
 
     Returns:
-        Body velocity and acceleration, then their variations in matching
+        Local velocity and acceleration, then their variations in matching
         order. Both acceleration terms are zero for an axis column.
     """
     p = _ad_action(omega, omega_dot)
@@ -278,3 +222,104 @@ def body_motion_and_directions(
             + _reduced_action(p, q, weights_dot_direction)
         )
     return velocity, acceleration, velocity_direction, acceleration_direction
+
+
+@wp.func
+def _weight_correction(x: wp.float64, k: wp.float64, c: wp.vec4d) -> wp.vec4d:
+    """Return the part of the reduced weights linear in the two invariants.
+
+    Args:
+        x: Variation of squared angle.
+        k: Variation of twice the angular and linear dot product.
+        c: Tangent coefficients or their variations.
+
+    Returns:
+        Contributions from the varying reduction of A³ and A⁴.
+    """
+    return wp.vec4d(-x * c[2], -x * c[3], -k * c[2], -k * c[3])
+
+
+@wp.func
+def local_motion_directional_derivatives(
+    omega: Vec6d,
+    omega_dot: Vec6d,
+    omega_ddot: Vec6d,
+    omega_direction: Vec6d,
+    omega_dot_direction: Vec6d,
+    omega_ddot_direction: Vec6d,
+) -> tuple[Vec6d, Vec6d, Vec6d]:
+    """Differentiate the local motion of one node along a twist variation.
+
+    Matrix-free counterpart of ``motion_subspace_with_derivatives`` in
+    :mod:`soromox.utils.motion_subspace`. With ``T`` the tangent map of
+    ``omega``, the local velocity is ``T @ omega_dot`` and the local
+    acceleration ``T @ omega_ddot + Td @ omega_dot``. The caller assembles the
+    variations from its coordinate map. For a coordinate Jacobian ``B`` and
+    state directions ``(dq, dv, da)``, they are ``B @ dq``,
+    ``B @ dv + D(B)[v] @ dq`` and
+    ``B @ da + D(B)[a] @ dq + 2 D(B)[v] @ dv + D²(B)[v, v] @ dq``.
+
+    Args:
+        omega: Integrated twist.
+        omega_dot: Integrated-twist velocity.
+        omega_ddot: Integrated-twist acceleration.
+        omega_direction: Variation of ``omega``.
+        omega_dot_direction: Variation of ``omega_dot``.
+        omega_ddot_direction: Variation of ``omega_ddot``.
+
+    Returns:
+        Tuple ``(pose, velocity, acceleration)``: ``T @ omega_direction`` and
+        the variations of the local velocity and acceleration in the proximal
+        frame.
+    """
+    # Reduce A³ and A⁴ once. The mixed derivative differentiates both the
+    # coefficients and the two invariants in the reduction.
+    two = wp.float64(2.0)
+    x = _angular_dot(omega, omega)
+    xt = two * _angular_dot(omega, omega_dot)
+    dx = two * _angular_dot(omega, omega_direction)
+    dxt = two * (
+        _angular_dot(omega_dot, omega_direction)
+        + _angular_dot(omega, omega_dot_direction)
+    )
+    k = two * _angular_linear_dot(omega, omega)
+    kt = two * (
+        _angular_linear_dot(omega_dot, omega) + _angular_linear_dot(omega, omega_dot)
+    )
+    dk = two * (
+        _angular_linear_dot(omega_direction, omega)
+        + _angular_linear_dot(omega, omega_direction)
+    )
+    dkt = two * (
+        _angular_linear_dot(omega_dot_direction, omega)
+        + _angular_linear_dot(omega, omega_dot_direction)
+        + _angular_linear_dot(omega_dot, omega_direction)
+        + _angular_linear_dot(omega_direction, omega_dot)
+    )
+    c = spatial_left_jacobian_coefficients(x)
+    cx = spatial_left_jacobian_derivatives(x)
+    cxx = spatial_left_jacobian_second_derivatives(x, cx)
+    weights = _reduced_weights(x, k, c)
+    slope = _reduced_weights(x, k, cx)
+    rate = xt * slope + _weight_correction(xt, kt, c)
+    direction = dx * slope + _weight_correction(dx, dk, c)
+    rate_direction = (
+        dxt * slope
+        + (dx * xt) * _reduced_weights(x, k, cxx)
+        + _weight_correction(dxt, dkt, c)
+        + _weight_correction(two * dx * xt, dk * xt + kt * dx, cx)
+    )
+    _, _, velocity, acceleration = motion_and_directions(
+        omega,
+        omega_dot,
+        omega_ddot,
+        weights,
+        rate,
+        omega_direction,
+        omega_dot_direction,
+        omega_ddot_direction,
+        direction,
+        rate_direction,
+        True,
+    )
+    return _left_action(omega, omega_direction, c), velocity, acceleration
