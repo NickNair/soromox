@@ -484,7 +484,7 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
     ("rod", "structure", "link"),
     [(PlanarPCS, PlanarPCSStructure, _planar_link), (PCS, PCSStructure, _spatial_link)],
 )
-def test_analytical_inverse_dynamics_rigid_rod(
+def test_analytical_inverse_dynamics_jvp_rigid_rod(
     rod, structure, link, native_warp_device
 ):
     """A fixed rigid rod has no generalized forces or force directions."""

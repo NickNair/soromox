@@ -37,7 +37,7 @@ from .recording.dynamics import (
 )
 from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
 from .recording.vjp import DynamicsVJP
-from .rod.inverse_dynamics import AnalyticalInverseDynamicsJVP
+from .rod import inverse_dynamics
 from .rod.jets import (
     DynamicsJVP,
     J,
@@ -47,7 +47,7 @@ from .rod.jets import (
 from .rod.jets import planar as planar_jets
 from .rod.jets import spatial as spatial_jets
 from .rod.jets.acceleration import AccelerationJVP
-from .rod.jets.inertia import InertiaActionJVP, InverseDynamicsJVP, KineticEnergyJVP
+from .rod.jets.inertia import InertiaActionJVP, KineticEnergyJVP
 
 if TYPE_CHECKING:
     from .gvs.operands import GVSOperandSource
@@ -577,7 +577,10 @@ class DynamicsEvaluator:
         *,
         directions: int = 1,
         derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
-    ) -> InverseDynamicsJVP | AnalyticalInverseDynamicsJVP:
+    ) -> (
+        inverse_dynamics.JetInverseDynamicsJVP
+        | inverse_dynamics.AnalyticalInverseDynamicsJVP
+    ):
         """Prepare the effort for a prescribed acceleration and its derivative.
 
         Args:
@@ -596,11 +599,9 @@ class DynamicsEvaluator:
             NotImplementedError: Analytical requests with nonlinear strain or
                 design parameters. Per-call physical inputs fail at binding.
         """
-        rows = self._direction_rows(directions)
-        derivative_method = DerivativeMethod(derivative_method)
-        if derivative_method is DerivativeMethod.ANALYTICAL:
-            return AnalyticalInverseDynamicsJVP(self.owner, directions)
-        return InverseDynamicsJVP(self, rows, derivative_method=derivative_method)
+        return inverse_dynamics.prepare_inverse_dynamics_jvp(
+            self, directions=directions, derivative_method=derivative_method
+        )
 
     def prepare_kinetic_energy_jvp(
         self,

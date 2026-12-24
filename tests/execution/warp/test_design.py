@@ -17,7 +17,7 @@ from soromox.execution.warp.derivative_method import (
     DerivativeMethod,
     derivative_method_code,
 )
-from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
+from soromox.execution.warp.rod.inverse_dynamics import JetInverseDynamicsJVP
 
 
 def _design(model, device):
@@ -253,11 +253,11 @@ def test_inverse_dynamics_jvp_matches_jax(rod_jvp_case, physical, native_warp_de
         "parameters": parameters,
     }
     # Exercise the local analytical rule composed with Jet design directions.
-    analytical = InverseDynamicsJVP(
-        dyn, dq.shape[0], derivative_method=DerivativeMethod.ANALYTICAL
+    local = JetInverseDynamicsJVP(
+        dyn, directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
     )
     jets = dyn.prepare_inverse_dynamics_jvp(directions=directions)
-    effort, d_effort = analytical(*state, **directions_wp)
+    effort, d_effort = local(*state, **directions_wp)
     jet_effort, jet_d_effort = jets(*state, **directions_wp)
 
     def inertial_effort(q, v, a, length, density):
@@ -618,7 +618,7 @@ def test_derivative_method_survives_design_binding(
     dq, dv, da = (wp.array(x[-directions:], device=device) for x in tangents)
     options = {"directions": directions, "derivative_method": derivative_method}
     terms = dyn.prepare_jvp(**options)
-    inverse = InverseDynamicsJVP(dyn, directions, derivative_method=derivative_method)
+    inverse = JetInverseDynamicsJVP(dyn, **options)
     solve = dyn.prepare_acceleration_jvp(**options)
     plans = (terms.kernel, inverse.project, solve._residual)
     expected = derivative_method_code(derivative_method)
@@ -729,7 +729,9 @@ def test_bound_operations(request, family, native_warp_device):
     assert_allclose(df.numpy(), 0, atol=1e-7)
 
 
-def test_analytical_inverse_rejects_bound_design(make_pcs_model, native_warp_device):
+def test_analytical_inverse_dynamics_jvp_rejects_bound_design(
+    make_pcs_model, native_warp_device
+):
     """Reject designs whose updates the analytical workspace cannot track."""
     model = make_pcs_model("jax")
     design = _design(model, native_warp_device)

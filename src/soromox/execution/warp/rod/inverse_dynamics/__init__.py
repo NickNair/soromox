@@ -1,12 +1,21 @@
-"""Analytical inverse dynamics for planar and spatial rods."""
+"""Inverse dynamics derivatives for planar and spatial rods."""
 
 from collections.abc import Callable
 
 from ..operands import FloatingSpatialRodOperands, PlanarRodOperands, SpatialRodOperands
 from . import planar, spatial
-from .common import AnalyticalInverseDynamicsJVP
+from .jvp import (
+    AnalyticalInverseDynamicsJVP,
+    JetInverseDynamicsJVP,
+    prepare_inverse_dynamics_jvp,
+)
 
-__all__ = ["AnalyticalInverseDynamicsJVP", "prepare_inertial_force_and_jvp"]
+__all__ = [
+    "AnalyticalInverseDynamicsJVP",
+    "JetInverseDynamicsJVP",
+    "prepare_inertial_force_and_jvp",
+    "prepare_inverse_dynamics_jvp",
+]
 
 
 def prepare_inertial_force_and_jvp(

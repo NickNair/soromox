@@ -23,8 +23,10 @@ else:
     from soromox.execution.warp.derivative_method import DerivativeMethod
     from soromox.execution.warp.gvs import prepared_launches as gvs_launches
     from soromox.execution.warp.pcs import prepared_launches as pcs_launches
-    from soromox.execution.warp.rod.inverse_dynamics import AnalyticalInverseDynamicsJVP
-    from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
+    from soromox.execution.warp.rod.inverse_dynamics import (
+        AnalyticalInverseDynamicsJVP,
+        JetInverseDynamicsJVP,
+    )
 
 
 def assert_backend_equivalence(
@@ -157,13 +159,13 @@ def _check_jet_methods(model, device, inputs, force, force_jvp):
     dyn = WarpEvaluator(model, device=device, batch_size=q.shape[0]).dynamics()
     directions = dq.shape[0] // q.shape[0]
     jets = dyn.prepare_inverse_dynamics_jvp(directions=directions)
-    local = InverseDynamicsJVP(
-        dyn, dq.shape[0], derivative_method=DerivativeMethod.ANALYTICAL
+    local = JetInverseDynamicsJVP(
+        dyn, directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
     )
     recurrence = dyn.prepare_inverse_dynamics_jvp(
         directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
     )
-    assert isinstance(jets, InverseDynamicsJVP)
+    assert isinstance(jets, JetInverseDynamicsJVP)
     assert isinstance(recurrence, AnalyticalInverseDynamicsJVP)
     for inverse in (jets, local, recurrence):
         value, direction = inverse(q, v, a, dq=dq, dv=dv, da=da)

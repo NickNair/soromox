@@ -16,10 +16,10 @@ Describe the delta from the last release, not intermediate development changes.
 
 - Warp supports analytical motion derivatives for PlanarPCS, PCS and GVS
   with fixed or floating bases. Dynamics and acceleration can combine the
-  local derivatives with Jets. Inverse dynamics can compute the full
-  analytical force derivative for a fixed strain basis and fixed physical
-  parameters, sharing state calculations across directions. Autodiff remains
-  the default
+  local derivatives with Jets. The inverse dynamics JVP can differentiate
+  the full inertial force analytically for a fixed strain basis and fixed
+  physical parameters. It shares state calculations across directions.
+  Autodiff remains the default
   ([#336](https://github.com/phi-lab-research/soromox/pull/336),
   [#339](https://github.com/phi-lab-research/soromox/pull/339)).
 
@@ -31,6 +31,11 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Breaking changes
 
+- Replace direct imports of `InverseDynamicsJVP` from `rod.jets.inertia`
+  with `JetInverseDynamicsJVP` from `rod.inverse_dynamics`. Pass
+  `directions` per state by keyword. The public
+  `dynamics.prepare_inverse_dynamics_jvp()` already uses this convention
+  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
 - In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
   `SpatialRodOperands` and `FloatingRodOperands` with `FloatingSpatialRodOperands`
   ([#339](https://github.com/phi-lab-research/soromox/pull/339)).

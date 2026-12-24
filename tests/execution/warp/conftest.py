@@ -356,7 +356,7 @@ def _jvp_model(family, make_planar_pcs_model, make_pcs_model, make_gvs_model):
 
 @pytest.fixture(params=_FIXED_BASIS_RODS)
 def fixed_basis_rod(request, make_planar_pcs_model, make_pcs_model, make_gvs_model):
-    """A model supported by both inverse dynamics methods."""
+    """A model supported by both inverse dynamics JVP methods."""
     return _jvp_model(
         request.param, make_planar_pcs_model, make_pcs_model, make_gvs_model
     )

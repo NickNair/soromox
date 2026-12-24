@@ -26,8 +26,10 @@ from soromox.execution.warp.recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
-from soromox.execution.warp.rod.inverse_dynamics import prepare_inertial_force_and_jvp
-from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
+from soromox.execution.warp.rod.inverse_dynamics import (
+    JetInverseDynamicsJVP,
+    prepare_inertial_force_and_jvp,
+)
 from soromox.execution.warp.rod.operands import PlanarRodOperands
 from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
 
@@ -533,7 +535,7 @@ def test_prepared_jvp_bindings(request, factory, native_warp_device, monkeypatch
         )
 
 
-def test_planar_inverse_dynamics_from_operands(native_warp_device):
+def test_planar_inertial_force_and_jvp_from_operands(native_warp_device):
     """Run the SE(2) recurrence directly from arrays without a model or recorder."""
     device = native_warp_device
 
@@ -602,15 +604,16 @@ def test_inertial_force_jvp_launch_contract(fixed_basis_rod, native_warp_device)
         launch(*args, outputs)
 
 
-def test_analytical_inverse_dynamics_optional_inputs(
-    fixed_basis_rod, native_warp_device
+@pytest.mark.parametrize("derivative_method", ["autodiff", "analytical"])
+def test_inverse_dynamics_jvp_optional_inputs(
+    fixed_basis_rod, native_warp_device, derivative_method
 ):
     """Check omitted seeds, passive terms, output aliasing and unsupported inputs."""
     model = fixed_basis_rod
     device = native_warp_device
     dyn = WarpEvaluator(model, device=device, batch_size=2).dynamics()
     inverse = dyn.prepare_inverse_dynamics_jvp(
-        directions=3, derivative_method="analytical"
+        directions=3, derivative_method=derivative_method
     )
     rng = np.random.default_rng(25)
     q, v, a, passive, dpassive = (
@@ -628,11 +631,12 @@ def test_analytical_inverse_dynamics_optional_inputs(
         value, tangent = inverse(q, v, a, passive_force=p, dpassive_force=dp)
         assert_allclose(value.numpy(), original + (0 if p is None else p.numpy()))
         assert_allclose(tangent.numpy(), 0 if dp is None else dp.numpy())
-    with pytest.raises(ValueError, match="overlap"):
-        inverse(q, v, a, passive_force=value)
-    for name in ("parameters", "dparameters"):
-        with pytest.raises(NotImplementedError, match="physical parameters"):
-            inverse(q, v, a, **{name: object()})
+    if derivative_method == "analytical":
+        with pytest.raises(ValueError, match="overlap"):
+            inverse(q, v, a, passive_force=value)
+        for name in ("parameters", "dparameters"):
+            with pytest.raises(NotImplementedError, match="physical parameters"):
+                inverse(q, v, a, **{name: object()})
 
 
 def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
@@ -699,7 +703,7 @@ def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_dev
     """Check changed values, replaced arrays, an omitted seed and CUDA replay.
 
     Args:
-        rod_jvp_case: Rod and states for the inverse dynamics calls.
+        rod_jvp_case: Rod and states for the inverse dynamics JVPs.
         native_warp_device: CPU or CUDA device.
 
     Returns:
@@ -714,8 +718,8 @@ def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_dev
         )
     else:
         # Nonlinear fields can use the local rule inside Jets.
-        inverse = InverseDynamicsJVP(
-            dyn, len(states[0]), derivative_method=DerivativeMethod.ANALYTICAL
+        inverse = JetInverseDynamicsJVP(
+            dyn, derivative_method=DerivativeMethod.ANALYTICAL
         )
     rng = np.random.default_rng(37)
 

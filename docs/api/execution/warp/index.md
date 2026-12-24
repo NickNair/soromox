@@ -143,12 +143,14 @@ inverse = dynamics.prepare_inverse_dynamics_jvp()
 force, dforce = inverse(q, v, a, dq=dq, dv=dv, da=da)
 ```
 
-Both calls include bias and gravity. The inverse call returns `M a + bias + gravity`.
-Supply `passive_force` and `dpassive_force` to include passive effort as in
-`model.inverse_dynamics`. Products, energies, accelerations and forces have
-one value per state and one derivative per direction.
+Both calls include bias and gravity. The inverse dynamics JVP returns the
+inertial effort `M a + bias + gravity` and its directional derivative. To
+match `model.inverse_dynamics`, supply the passive effort as `passive_force`
+and its derivative as `dpassive_force`. Each omitted term contributes zero.
+Products, energies, accelerations and forces have one value per state and
+one derivative per direction.
 
-Inverse dynamics uses Warp Jets by default. For a fixed strain basis and
+The inverse dynamics JVP uses Warp Jets by default. For a fixed strain basis and
 fixed physical parameters, pass `derivative_method="analytical"` to
 `prepare_inverse_dynamics_jvp` on an evaluator without a bound design.
 This works with fixed and floating bases. For a floating spatial base,
