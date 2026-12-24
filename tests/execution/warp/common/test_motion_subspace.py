@@ -1,5 +1,5 @@
 # ruff: noqa: E402
-"""Compare directional actions to an independent series of adjoint matrices."""
+"""Check motion derivatives against adjoint series, JAX and analytical references."""
 
 import os
 
@@ -16,6 +16,7 @@ from soromox.execution.warp.common.magnus import (
 from soromox.execution.warp.common.motion_subspace import se2, se3
 from soromox.execution.warp.common.se3 import Vec6d, _ad_action
 from soromox.execution.warp.common.spatial import _load_spatial_vector3d
+from soromox.execution.warp.rod.jets import planar, spatial
 from soromox.systems._inertia_derivatives import local_operators
 from soromox.utils.lie_algebra import se3 as lie_se3
 from soromox.utils.motion_subspace import motion_subspace_with_derivatives
@@ -345,3 +346,105 @@ def test_local_motion_keeps_twist_curvature(
     expected = np.zeros((3, dim))
     expected[2, translation] = 6.0
     np.testing.assert_allclose(out.numpy(), expected, rtol=0, atol=1e-15)
+
+
+@wp.kernel(enable_backward=False)
+def _planar_body_bias(inputs: wp.array2d[wp.vec3d], out: wp.array2d[wp.vec3d]):
+    """Compare the planar body rule with the left tangent at the negative twist.
+
+    Args:
+        inputs: Planar twists, rates and their variations.
+        out: Computed and reference bias directions.
+
+    Returns:
+        None. Writes one pair per sample.
+    """
+    i = wp.tid()
+    x, v, dx, dv = inputs[i, 0], inputs[i, 1], inputs[i, 2], inputs[i, 3]
+    coefficients = planar.rotation_coefficients(x[0], wp.float64(0.0), False)
+    _, direction = se2.body_bias_and_direction(
+        x, v, dx, dv, coefficients.values, coefficients.slopes
+    )
+    # J_r(x) = J_l(-x). Negating the whole trajectory also negates its bias.
+    _, _, reference = se2.local_motion_directional_derivatives(
+        -x, -v, wp.vec3d(), -dx, -dv, wp.vec3d()
+    )
+    out[i, 0] = direction
+    out[i, 1] = -reference
+
+
+@wp.kernel(enable_backward=False)
+def _spatial_body_motion(inputs: wp.array2d[Vec6d], out: wp.array2d[Vec6d]):
+    """Check motion and axis slots against the full proximal derivative.
+
+    Args:
+        inputs: Spatial twists, rates, accelerations and their variations.
+        out: Computed and reference directions for each slot.
+
+    Returns:
+        None. Writes four pairs per sample.
+    """
+    i = wp.tid()
+    x, v, a = inputs[i, 0], inputs[i, 1], inputs[i, 2]
+    dx, dv, da = inputs[i, 3], inputs[i, 4], inputs[i, 5]
+    twist = spatial._spatial_jet(x, dx)
+    velocity = spatial._spatial_jet(v, dv)
+    acceleration = spatial._spatial_jet(a, da)
+    _inverse, tangent, rate = spatial.transport_weights(twist, velocity)
+    motion, bias = spatial.local_motion_jets(
+        twist, velocity, acceleration, tangent, rate, True
+    )
+    axis, unused = spatial.local_motion_jets(
+        twist, velocity, acceleration, tangent, rate, False
+    )
+    _, velocity_direction = spatial._spatial_parts(motion)
+    _, bias_direction = spatial._spatial_parts(bias)
+    _, axis_direction = spatial._spatial_parts(axis)
+    _, unused_direction = spatial._spatial_parts(unused)
+    _, ref_velocity, ref_bias = se3.local_motion_directional_derivatives(
+        -x, -v, -a, -dx, -dv, -da
+    )
+    out[i, 0] = velocity_direction
+    out[i, 1] = -ref_velocity
+    out[i, 2] = bias_direction
+    out[i, 3] = -ref_bias
+    out[i, 4] = axis_direction
+    out[i, 5] = -ref_velocity
+    out[i, 6] = unused_direction
+    out[i, 7] = Vec6d()
+
+
+@pytest.mark.parametrize(
+    "kernel,vector,width,columns",
+    [(_planar_body_bias, wp.vec3d, 3, 2), (_spatial_body_motion, Vec6d, 6, 8)],
+)
+def test_body_motion_directions(kernel, vector, width, columns, native_warp_device):
+    """Compare both optimized body rules with the original analytical derivatives.
+
+    Args:
+        kernel: Planar or spatial comparison kernel.
+        vector: Warp twist type.
+        width: Components per twist.
+        columns: Number of columns in the paired outputs.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Every direction matches for translations, small and large rotations.
+    """
+    rng = np.random.default_rng(336)
+    angles = np.repeat([0.0, 1e-8, 0.1, 1.0, 2.0, -2.5, np.pi, 2 * np.pi], 8)
+    inputs = rng.normal(size=(angles.size, 6, width))
+    rotation = inputs[:, 0, : 1 if width == 3 else 3]
+    rotation *= (angles / np.linalg.norm(rotation, axis=1))[:, None]
+    device = native_warp_device
+    out = wp.empty((angles.size, columns), dtype=vector, device=device)
+    wp.launch(
+        kernel,
+        angles.size,
+        inputs=[wp.array(inputs, dtype=vector, device=device)],
+        outputs=[out],
+        device=device,
+    )
+    pairs = out.numpy()
+    assert np.isfinite(pairs).all()
+    np.testing.assert_allclose(pairs[:, ::2], pairs[:, 1::2], rtol=1e-11, atol=1e-12)

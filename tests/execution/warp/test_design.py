@@ -1,16 +1,19 @@
 """Physical designs for dense and heterogeneous Warp rod batches."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import warp as wp
 from numpy.testing import assert_allclose
 
+from soromox.autodiff import custom_jvp_mode
 from soromox.execution.warp import (
     RodDesignParameters,
     RodDesignParametersBatch,
     WarpEvaluator,
 )
+from soromox.execution.warp.derivative_method import DerivativeMethod
 
 
 def _design(model, device):
@@ -199,6 +202,83 @@ def test_physical_directions(request, family, native_warp_device):
             assert_allclose(
                 a.numpy()[direction], (hi - lo) / 2.0e-5, rtol=3e-5, atol=1e-8
             )
+
+
+@pytest.mark.parametrize("physical", [False, True], ids=["state", "physical"])
+def test_inverse_dynamics_jvp_matches_jax(rod_jvp_case, physical, native_warp_device):
+    """Compare the analytical rule with Warp Jets and JAX through force projection.
+
+    Args:
+        rod_jvp_case: Rod, states and three directions per state.
+        physical: Include length and density directions.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Checks inertial effort and its derivative for every direction.
+    """
+    model, (q, v, a), (dq, dv, da) = rod_jvp_case
+    directions = dq.shape[0] // q.shape[0]
+    design = _design(model, native_warp_device)
+    length, density = design.length.numpy(), design.density.numpy()
+    rng = np.random.default_rng(29)
+    d_length, d_density = (
+        rng.normal(size=(dq.shape[0], *x.shape)) * x * physical
+        for x in (length, density)
+    )
+    d_length[0::directions], d_density[0::directions] = 0.0, 0.0
+    parameters = None
+    if physical:
+        dq[1::directions] = 0.0
+        parameters = design.jvp(
+            dparameters=[
+                {
+                    "length": wp.array(x, device=native_warp_device),
+                    "density": wp.array(y, device=native_warp_device),
+                }
+                for x, y in zip(d_length, d_density, strict=True)
+            ]
+        )
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=q.shape[0]
+    ).dynamics()
+    state = tuple(wp.array(x, device=native_warp_device) for x in (q, v, a))
+    directions_wp = {
+        "dq": wp.array(dq, device=native_warp_device),
+        "dv": wp.array(dv, device=native_warp_device),
+        "da": wp.array(da, device=native_warp_device),
+        "parameters": parameters,
+    }
+    analytical = dyn.prepare_inverse_dynamics_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    jets = dyn.prepare_inverse_dynamics_jvp(directions=directions)
+    effort, d_effort = analytical(*state, **directions_wp)
+    jet_effort, jet_d_effort = jets(*state, **directions_wp)
+
+    def inertial_effort(q, v, a, length, density):
+        """Evaluate M a + bias + gravity with the perturbed design."""
+        rod = model.update_link_params(length=length, density=density)
+        m, c, g = rod._assemble_dynamics_terms(q, v)
+        return m @ a + c + g
+
+    rows = np.repeat(np.arange(q.shape[0]), directions)
+    primals = (
+        *(t[rows] for t in (q, v, a)),
+        *(np.tile(x, (rows.size, 1)) for x in (length, density)),
+    )
+    tangents = (dq, dv, da, d_length, d_density)
+    with custom_jvp_mode(False):
+        value, direction = jax.vmap(lambda x, dx: jax.jvp(inertial_effort, x, dx))(
+            tuple(map(jnp.asarray, primals)), tuple(map(jnp.asarray, tangents))
+        )
+
+    effort, d_effort = effort.numpy(), d_effort.numpy()
+    assert_allclose(effort, jet_effort.numpy(), rtol=1e-12, atol=1e-14)
+    assert_allclose(d_effort, jet_d_effort.numpy(), rtol=1e-12, atol=1e-14)
+    assert_allclose(effort, value[::directions], rtol=1e-10, atol=1e-12)
+    assert_allclose(d_effort, direction, rtol=1e-10, atol=1e-12)
+    assert not d_effort[0::directions].any()
+    assert d_effort[1::directions].any()
 
 
 def test_mixed_designs(
@@ -498,6 +578,56 @@ def test_live_jet_bindings(request, family, native_warp_device):
                 )
     push(q, q, dq=zero, dv=zero, parameters=ref)
     assert push.kernel.bound is not bound
+
+
+@pytest.mark.parametrize(
+    "derivative_method", list(DerivativeMethod), ids=lambda m: m.value
+)
+def test_derivative_method_survives_design_binding(
+    rod_jvp_case, derivative_method, native_warp_device
+):
+    """Check the requested method before and after binding one design per direction.
+
+    Args:
+        rod_jvp_case: Rod, states and directions.
+        derivative_method: Method requested for all three operations.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Checks the descriptors read by each kernel since both methods
+        should give the same numerical results.
+    """
+    device = native_warp_device
+    model, states, tangents = rod_jvp_case
+    design = _design(model, device)
+    dyn = WarpEvaluator(model, device=device, batch_size=1).dynamics()
+    directions = 2
+    length = design.length.numpy()
+    parameters = design.jvp(
+        dparameters=[
+            {"length": wp.array(scale * length, device=device)} for scale in (0.1, 0.2)
+        ]
+    )
+    # Use the generic pose and its two nonzero directions.
+    q, v, a = (wp.array(x[-1:], device=device) for x in states)
+    dq, dv, da = (wp.array(x[-directions:], device=device) for x in tangents)
+    options = {"directions": directions, "derivative_method": derivative_method}
+    terms = dyn.prepare_jvp(**options)
+    inverse = dyn.prepare_inverse_dynamics_jvp(**options)
+    solve = dyn.prepare_acceleration_jvp(**options)
+    plans = (terms.kernel, inverse.project, solve._residual)
+    expected = derivative_method is DerivativeMethod.ANALYTICAL
+    for plan in plans:
+        assert plan.bound.use_analytical_derivatives == expected
+
+    terms(q, v, dq=dq, dv=dv, parameters=parameters)
+    inverse(q, v, a, dq=dq, dv=dv, da=da, parameters=parameters)
+    solve(q, v, dq=dq, dv=dv, applied_force=a, dapplied_force=da, parameters=parameters)
+    for plan in plans:
+        assert (
+            plan.bound.numpy()["use_analytical_derivatives"].tolist()
+            == [expected] * directions
+        )
 
 
 @pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])

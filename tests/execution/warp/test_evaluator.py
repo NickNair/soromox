@@ -13,6 +13,7 @@ except ImportError:
 
 from soromox.execution.warp import RodDesignParameters, WarpEvaluator
 from soromox.execution.warp.common.recorded import RecordedGraph
+from soromox.execution.warp.derivative_method import DerivativeMethod
 from soromox.execution.warp.gvs import recording as gvs_recording
 from soromox.execution.warp.recording.dynamics import (
     DenseDynamicsBatch,
@@ -521,6 +522,89 @@ def test_prepared_jvp_bindings(request, factory, native_warp_device, monkeypatch
         )
 
 
+def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_device):
+    """Check changed values, replaced arrays, an omitted seed and CUDA replay.
+
+    Args:
+        rod_jvp_case: Rod and states for the inverse dynamics calls.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Each result matches a fresh Jet evaluation.
+    """
+    model, states, _ = rod_jvp_case
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=len(states[0])).dynamics()
+    inverse = dyn.prepare_inverse_dynamics_jvp(
+        derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    rng = np.random.default_rng(37)
+
+    def inputs(shift):
+        """Rotate the batch to keep poses valid and draw fresh directions."""
+        batch = [np.roll(x, shift, axis=0) for x in states]
+        return [
+            wp.array(x, device=device)
+            for x in (*batch, *(rng.normal(size=x.shape) for x in batch))
+        ]
+
+    def check(outputs, buffers):
+        """Compare both outputs against autodiff with explicit seeds."""
+        q, v, a, dq, dv, da = buffers
+        jets = dyn.prepare_inverse_dynamics_jvp()
+        reference = jets(q, v, a, dq=dq, dv=dv, da=da)
+        for got, want in zip(outputs, reference, strict=True):
+            assert_allclose(got.numpy(), want.numpy(), rtol=1e-12, atol=1e-14)
+
+    def evaluate(q, v, a, dq, dv, da=None):
+        """Reuse the same analytical operation across calls."""
+        return inverse(q, v, a, dq=dq, dv=dv, da=da)
+
+    buffers = inputs(0)
+    check(evaluate(*buffers), buffers)
+    for buffer, x in zip(buffers, inputs(1), strict=True):
+        wp.copy(buffer, x)
+    check(evaluate(*buffers), buffers)
+    replaced = inputs(2)
+    check(evaluate(*replaced), replaced)
+    check(evaluate(*replaced[:-1]), [*replaced[:-1], wp.zeros_like(replaced[-1])])
+
+    if device.is_cuda:
+        evaluate(*buffers)
+        with wp.ScopedCapture(device=device) as capture:
+            outputs = evaluate(*buffers)
+        for buffer, x in zip(buffers, inputs(1), strict=True):
+            wp.copy(buffer, x)
+        for output in outputs:
+            output.zero_()
+        wp.capture_launch(capture.graph)
+        check(outputs, buffers)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["prepare_inertia_action_jvp", "prepare_kinetic_energy_jvp", "prepare_vjp"],
+)
+def test_unsupported_analytical_requests(operation, make_pcs_model, native_warp_device):
+    """Reject analytical requests that cannot contribute to the result.
+
+    Args:
+        operation: Prepared operation that requires autodiff.
+        make_pcs_model: Spatial PCS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. Unsupported methods fail during preparation.
+    """
+    dyn = WarpEvaluator(
+        make_pcs_model("jax"), device=native_warp_device, batch_size=1
+    ).dynamics()
+    prepare = getattr(dyn, operation)
+    with pytest.raises(NotImplementedError, match=operation):
+        prepare(derivative_method=DerivativeMethod.ANALYTICAL)
+    prepare(derivative_method=DerivativeMethod.AUTODIFF)
+
+
 def test_spatial_cell_columns(make_gvs_model, native_warp_device):
     """Check packed column calls against the complete cell map.
 
@@ -687,6 +771,76 @@ def test_dense_gvs_recording(make_gvs_model, native_warp_device, strain):
     )
     for x, got in zip(variables, actual, strict=True):
         assert_allclose(got, x.grad.numpy(), rtol=2e-8, atol=2e-9)
+
+
+@pytest.mark.parametrize(
+    "derivative_method", list(DerivativeMethod), ids=lambda m: m.value
+)
+def test_group_jvp_derivative_method(
+    derivative_method,
+    make_planar_pcs_model,
+    make_pcs_model,
+    make_gvs_model,
+    native_warp_device,
+):
+    """A mixed group passes the selection to every rod before launching.
+
+    Args:
+        derivative_method: Requested derivative method.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: General-joint GVS model factory.
+        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+
+    Returns:
+        None. Each rod binds the selection and matches its own evaluation.
+    """
+    device = native_warp_device
+    models = (
+        make_planar_pcs_model("jax"),
+        make_pcs_model("jax"),
+        make_gvs_model("jax"),
+    )
+    directions = 4
+    prepared = (
+        WarpEvaluator.from_models(models, device=device)
+        .dynamics()
+        .prepare_jvp(directions=directions, derivative_method=derivative_method)
+    )
+    expected = derivative_method is DerivativeMethod.ANALYTICAL
+    assert len(prepared.children) == len(models)
+    for child in prepared.children:
+        assert child.kernel.bound.use_analytical_derivatives == expected
+
+    rng = np.random.default_rng(31)
+    inputs = []
+    for model in models:
+        q = rng.normal(0.0, 0.1, (1, model.num_coordinates))
+        v = rng.normal(size=(1, model.num_velocities))
+        dq = rng.normal(size=(directions, model.num_coordinates))
+        dv = rng.normal(size=(directions, model.num_velocities))
+        inputs.append(
+            [wp.array(x, dtype=wp.float64, device=device) for x in (q, v, dq, dv)]
+        )
+    q, v, dq, dv = (list(x) for x in zip(*inputs, strict=True))
+    values, dots = prepared(q, v, dq=dq, dv=dv)
+    for model, (x, y, dx, dy), value, dot in zip(
+        models, inputs, values, dots, strict=True
+    ):
+        single = (
+            WarpEvaluator(model, device=device, batch_size=1)
+            .dynamics()
+            .prepare_jvp(directions=directions, derivative_method=derivative_method)
+        )
+        own_value, own_dot = single(x, y, dq=dx, dv=dy)
+        for got, want in ((value, own_value), (dot, own_dot)):
+            for name in ("inertia", "bias", "gravity"):
+                assert_allclose(
+                    getattr(got, name).numpy(),
+                    getattr(want, name).numpy(),
+                    rtol=1e-12,
+                    atol=1e-14,
+                )
 
 
 @pytest.mark.parametrize("mode", ["pose", "jacobian", "both"])
@@ -1223,6 +1377,68 @@ def test_planar_recursion(make_planar_pcs_model, native_warp_device, floating):
             expected = values
 
 
+def _adjoint_products(dots, seeds, dq, dv, gq, gv):
+    """Pair the dynamics JVP with output seeds and the VJP with input directions.
+
+    Args:
+        dots: Directional derivatives of the dynamics terms.
+        seeds: Output seeds keyed by term.
+        dq: Configuration directions.
+        dv: Velocity directions.
+        gq: Configuration gradients.
+        gv: Velocity gradients.
+
+    Returns:
+        One pair of inner products per state and direction.
+    """
+    rows = dq.shape[0]
+    product = sum(
+        (getattr(dots, name).numpy() * seed.numpy()).reshape(rows, -1).sum(axis=1)
+        for name, seed in seeds.items()
+    )
+    transpose = (gq.numpy() * dq.numpy()).sum(axis=1) + (gv.numpy() * dv.numpy()).sum(
+        axis=1
+    )
+    return product, transpose
+
+
+def test_analytical_jvp_is_adjoint_to_recorded_vjp(rod_jvp_case, native_warp_device):
+    """Compare the analytical JVP with the recorded reverse path.
+
+    Args:
+        rod_jvp_case: Rod, states and directions.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Checks the adjoint identity for every state and direction.
+    """
+    model, (q, v, _), (dq, dv, _) = rod_jvp_case
+    rows, n = dq.shape[0], model.num_velocities
+    directions = rows // q.shape[0]
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=q.shape[0]
+    ).dynamics()
+    q, v, dq, dv = (wp.array(x, device=native_warp_device) for x in (q, v, dq, dv))
+    rng = np.random.default_rng(31)
+    seeds = {
+        name: wp.array(rng.normal(size=shape), device=native_warp_device)
+        for name, shape in (
+            ("inertia", (rows, n, n)),
+            ("bias", (rows, n)),
+            ("gravity", (rows, n)),
+        )
+    }
+    jvp = dyn.prepare_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    vjp = dyn.prepare_vjp(directions=directions)
+    _, dots = jvp(q, v, dq=dq, dv=dv)
+    gq, gv = vjp(q, v, **seeds)
+    product, transpose = _adjoint_products(dots, seeds, dq, dv, gq, gv)
+    assert_allclose(product, transpose, rtol=1e-10, atol=1e-10)
+    assert np.abs(product[1::directions]).min() > 0
+
+
 @pytest.mark.parametrize(
     "family", ["planar", "planar_floating", "pcs", "pcs_floating", "gvs", "gvs_fixed"]
 )
@@ -1317,13 +1533,7 @@ def test_prepared_jvp_and_vjp(
             "gravity": random(rows, n),
         }
         gq, gv = vjp(q, v, **seeds)
-        product = sum(
-            (getattr(dots, name).numpy() * seed.numpy()).reshape(rows, -1).sum(axis=1)
-            for name, seed in seeds.items()
-        )
-        transpose = (gq.numpy() * dq.numpy()).sum(axis=1) + (
-            gv.numpy() * dv.numpy()
-        ).sum(axis=1)
+        product, transpose = _adjoint_products(dots, seeds, dq, dv, gq, gv)
         assert_allclose(product, transpose, rtol=2e-8, atol=2e-10)
         # Switch seeds without leaking a previous seed into the next replay.
         both = vjp(q, v, bias=seeds["bias"], gravity=seeds["gravity"])
