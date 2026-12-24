@@ -26,7 +26,7 @@ from soromox.execution.warp.recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
-from soromox.execution.warp.rod import planar_inverse_dynamics
+from soromox.execution.warp.rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
 from soromox.execution.warp.rod.operands import PlanarRodOperands
 from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
@@ -553,9 +553,7 @@ def test_planar_inverse_dynamics_from_operands(native_warp_device):
         gravity=array([[0.0, 0.0, 0.0]], wp.vec3d),
         eps=array([1e-6, 1e-6]),
     )
-    launch = planar_inverse_dynamics.prepare_inertial_force_and_jvp(
-        operands, 1, device, directions=2
-    )
+    launch = prepare_inertial_force_and_jvp(operands, 1, device, directions=2)
     q, v, a = array([[0.1]]), array([[0.0]]), array([[3.0]])
     dq, dv, da = array([[1.0], [0.0]]), array([[0.0], [0.0]]), array([[0.0], [2.0]])
     force, dforce = wp.empty_like(a), wp.empty_like(da)

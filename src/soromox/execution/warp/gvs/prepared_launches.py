@@ -14,7 +14,7 @@ from soromox.execution.warp.common.floating_kinematics import (
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
 
 from ..config import gvs_block_dim
-from ..rod import spatial_inverse_dynamics
+from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from . import (
     launch_homogeneous_cell_terms,
     launch_homogeneous_cooperative_joint_terms,
@@ -285,7 +285,7 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
         NotImplementedError: For configuration-dependent strain.
     """
     device = wp.get_device(device)
-    return spatial_inverse_dynamics.prepare_inertial_force_and_jvp(
+    return prepare_inertial_force_and_jvp(
         dynamics_operands(model, device), batch_size, device, directions=directions
     )
 

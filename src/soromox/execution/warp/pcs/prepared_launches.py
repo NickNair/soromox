@@ -4,7 +4,7 @@ import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
-from ..rod import planar_inverse_dynamics, spatial_inverse_dynamics
+from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -173,18 +173,13 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
         ``(E * directions, N)`` into supplied arrays.
     """
     device = wp.get_device(device)
-    if model.is_planar:
-        return planar_inverse_dynamics.prepare_inertial_force_and_jvp(
-            planar_rod_operands(model, device),
-            batch_size,
-            device,
-            directions=directions,
-        )
-    return spatial_inverse_dynamics.prepare_inertial_force_and_jvp(
-        recorded_dynamics_operands(model, device),
-        batch_size,
-        device,
-        directions=directions,
+    operands = (
+        planar_rod_operands(model, device)
+        if model.is_planar
+        else recorded_dynamics_operands(model, device)
+    )
+    return prepare_inertial_force_and_jvp(
+        operands, batch_size, device, directions=directions
     )
 
 

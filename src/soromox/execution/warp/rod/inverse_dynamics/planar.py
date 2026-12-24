@@ -53,8 +53,8 @@ from soromox.execution.warp.common.se2 import (
     _small_adjoint,
 )
 
-from .inverse_dynamics import direction_rows, prepare_launch
-from .operands import PlanarRodOperands
+from ..operands import PlanarRodOperands
+from .common import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 

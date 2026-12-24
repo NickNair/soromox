@@ -24,7 +24,7 @@ from soromox.execution.warp.gvs.operands import (
     GVSOperands,
     dynamics_operands,
 )
-from soromox.execution.warp.rod import spatial_inverse_dynamics
+from soromox.execution.warp.rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from soromox.systems import GVS, FixedBasisStrainParameterization, GVSSegment, JointSpec
 
 from .._equivalence import (
@@ -593,4 +593,4 @@ def test_inertial_force_and_jvp_reject_unsupported_models(
         gvs_launches.inertial_force_and_jvp(model, 1, device)
     operands = dynamics_operands(model, device)
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
-        spatial_inverse_dynamics.prepare_inertial_force_and_jvp(operands, 1, device)
+        prepare_inertial_force_and_jvp(operands, 1, device)

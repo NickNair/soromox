@@ -84,7 +84,7 @@ from soromox.execution.warp.rod.operands import (
     SpatialRodOperands,
 )
 
-from .inverse_dynamics import direction_rows, prepare_launch
+from .common import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 
