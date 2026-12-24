@@ -1,5 +1,5 @@
 # ruff: noqa: UP018
-"""Analytical inertial force and its JVP for fixed-base spatial rods.
+"""Analytical inertial force and its JVP for fixed and floating spatial rods.
 
 The kernels evaluate ``I(q, v, a) = M(q) @ a + C(q, v) @ v + G(q)`` for every
 state and its derivative ``DI[dq, dv, da]`` along ``D`` directions per state,
@@ -31,7 +31,12 @@ from collections.abc import Callable
 import numpy as np
 import warp as wp
 
-from soromox.execution.warp.common.buffers import array, workspace
+from soromox.execution.warp.common.buffers import array
+from soromox.execution.warp.common.floating_base import (
+    _root_gravity,
+    _root_motion,
+    _root_rotation,
+)
 from soromox.execution.warp.common.joints import (
     _joint_basis_column,
     _joint_strain,
@@ -75,9 +80,9 @@ from soromox.execution.warp.rod.cell import (
     cell_adjoint_entry,
     evaluate_cell_kinematics,
 )
-from soromox.execution.warp.rod.operands import RodOperands
+from soromox.execution.warp.rod.operands import FloatingRodOperands, RodOperands
 
-from .common import check_arrays, direction_rows
+from .common import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -127,10 +132,13 @@ class SpatialInertialForceAndJVPData:
     segment with the joint first.
 
     Attributes:
-        q_internal: Configurations, shape ``(E, N)``.
-        v_internal: Velocities, shape ``(E, N)``.
-        a_internal: Accelerations, shape ``(E, N)``.
-        dq: Configuration directions, shape ``(E * D, N)``.
+        floating: Whether the base uses a quaternion and world velocities.
+        root_wrench: Body wrench at the base, shared by all directions.
+        joint_q_indices: Joint configuration map, accounting for the quaternion.
+        q: Configurations, width N + 1 for a floating base and N otherwise.
+        v: Velocities, shape ``(E, N)``.
+        a: Accelerations, shape ``(E, N)``.
+        dq: Configuration directions with the same width as q.
         dv: Velocity directions, shape ``(E * D, N)``.
         da: Acceleration directions, shape ``(E * D, N)``.
         q_link: Padded link configurations, shape ``(E * S, W)``.
@@ -155,7 +163,7 @@ class SpatialInertialForceAndJVPData:
         cell_widths: Normalized width of every cell, shape ``(S * C,)``.
         weighted_inertias: Weighted spatial inertias with 6 or 36 entries and
             the same number of massive cells in every segment.
-        gravity_base: Spatial gravity acceleration in the base frame.
+        gravity: Gravity in world axes for a floating base, base axes otherwise.
         num_cells: One-entry array containing C.
         node_adjoint: Inverse adjoint of every node, shape ``(E, P)``.
         node_state: Twist, local motion and Magnus samples, shape
@@ -173,9 +181,12 @@ class SpatialInertialForceAndJVPData:
         force_jvp: Output inertial force variation, shape ``(E * D, N)``.
     """
 
-    q_internal: wp.array2d[wp.float64]
-    v_internal: wp.array2d[wp.float64]
-    a_internal: wp.array2d[wp.float64]
+    floating: bool
+    root_wrench: wp.array[Vec6d]
+    joint_q_indices: wp.array2d[wp.int32]
+    q: wp.array2d[wp.float64]
+    v: wp.array2d[wp.float64]
+    a: wp.array2d[wp.float64]
     dq: wp.array2d[wp.float64]
     dv: wp.array2d[wp.float64]
     da: wp.array2d[wp.float64]
@@ -198,7 +209,7 @@ class SpatialInertialForceAndJVPData:
     segment_lengths: wp.array[wp.float64]
     cell_widths: wp.array[wp.float64]
     weighted_inertias: wp.array2d[wp.float64]
-    gravity_base: wp.array[wp.float64]
+    gravity: wp.array[wp.float64]
     num_cells: wp.array[wp.int32]
     node_adjoint: wp.array2d[Mat66d]
     node_state: wp.array3d[Vec6d]
@@ -214,7 +225,7 @@ class SpatialInertialForceAndJVPData:
 @wp.func
 def _directions(data: SpatialInertialForceAndJVPData) -> int:
     """Directions per state, from the rows of the direction inputs."""
-    return data.dq.shape[0] // data.q_internal.shape[0]
+    return data.dq.shape[0] // data.q.shape[0]
 
 
 @wp.func
@@ -291,13 +302,14 @@ def inertial_gather_at(data: SpatialInertialForceAndJVPData, row: int, index: in
     segments = data.segment_lengths.shape[0]
     segment, local = index // width, index % width
     column = data.link_local_to_global[segment, local]
+    q_column = column + int(data.floating)
     zero = wp.float64(0.0)
     link = row * segments + segment
     data.dq_link[link, local] = zero
     data.dv_link[link, local] = zero
     data.da_link[link, local] = zero
     if column >= 0:
-        data.dq_link[link, local] = data.dq[row, column]
+        data.dq_link[link, local] = data.dq[row, q_column]
         data.dv_link[link, local] = data.dv[row, column]
         data.da_link[link, local] = data.da[row, column]
     directions = _directions(data)
@@ -309,9 +321,9 @@ def inertial_gather_at(data: SpatialInertialForceAndJVPData, row: int, index: in
     data.v_link[link, local] = zero
     data.a_link[link, local] = zero
     if column >= 0:
-        data.q_link[link, local] = data.q_internal[state, column]
-        data.v_link[link, local] = data.v_internal[state, column]
-        data.a_link[link, local] = data.a_internal[state, column]
+        data.q_link[link, local] = data.q[state, q_column]
+        data.v_link[link, local] = data.v[state, column]
+        data.a_link[link, local] = data.a[state, column]
 
 
 @wp.func
@@ -440,14 +452,15 @@ def inertial_state_terms_at(
         joints = data.joint_local_to_global
         joint_basis = data.joint_basis
         omega = _joint_strain(
-            joint_basis, data.joint_reference, data.q_internal, joints, state, segment
+            joint_basis,
+            data.joint_reference,
+            data.q,
+            data.joint_q_indices,
+            state,
+            segment,
         )
-        omega_dot = _joint_strain_rate(
-            joint_basis, data.v_internal, joints, state, segment
-        )
-        omega_ddot = _joint_strain_rate(
-            joint_basis, data.a_internal, joints, state, segment
-        )
+        omega_dot = _joint_strain_rate(joint_basis, data.v, joints, state, segment)
+        omega_ddot = _joint_strain_rate(joint_basis, data.a, joints, state, segment)
         adjoint = _inverse_adjoint(omega)
     else:
         item = segment * cells + cell
@@ -561,7 +574,9 @@ def inertial_direction_terms_at(
     if cell < 0:
         joints = data.joint_local_to_global
         joint_basis = data.joint_basis
-        omega_direction = _joint_strain_rate(joint_basis, data.dq, joints, row, segment)
+        omega_direction = _joint_strain_rate(
+            joint_basis, data.dq, data.joint_q_indices, row, segment
+        )
         omega_dot_direction = _joint_strain_rate(
             joint_basis, data.dv, joints, row, segment
         )
@@ -628,6 +643,52 @@ def _node_mass(data: SpatialInertialForceAndJVPData, segment: int, cell: int) ->
 
 
 @wp.func
+def _rotate(rotation: wp.mat33d, x: Vec6d):
+    """Change the axes of the angular and linear parts at a common origin."""
+    angular = rotation * wp.vec3d(x[0], x[1], x[2])
+    linear = rotation * wp.vec3d(x[3], x[4], x[5])
+    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+
+
+@wp.func
+def _base_vector(x: wp.array2d[wp.float64], row: int):
+    """Load a world velocity, acceleration or variation."""
+    return Vec6d(x[row, 0], x[row, 1], x[row, 2], x[row, 3], x[row, 4], x[row, 5])
+
+
+@wp.func
+def _rotation_direction(data: SpatialInertialForceAndJVPData, state: int, row: int):
+    """Body angular variation of a normalized scalar-last quaternion.
+
+    The imaginary part of 2 * inverse(q) * dq includes the derivative
+    of normalization. At zero use the rotation helper's identity fallback.
+    """
+    q, dq = data.q, data.dq
+    xyz = wp.vec3d(q[state, 0], q[state, 1], q[state, 2])
+    w = q[state, 3]
+    norm_sq = wp.dot(xyz, xyz) + w * w
+    result = Vec6d()
+    if norm_sq > wp.float64(0.0):
+        dxyz = wp.vec3d(dq[row, 0], dq[row, 1], dq[row, 2])
+        angle = (wp.float64(2.0) / norm_sq) * (
+            w * dxyz - dq[row, 3] * xyz - wp.cross(xyz, dxyz)
+        )
+        for k in range(3):
+            result[k] = angle[k]
+    return result
+
+
+@wp.func
+def _root_state(data: SpatialInertialForceAndJVPData, state: int, rotation: wp.mat33d):
+    """Combine world acceleration and gravity before adding the rotating-frame bias."""
+    velocity, bias = _root_motion(rotation, data.v, state)
+    acceleration = _rotate(rotation, _base_vector(data.a, state)) - _root_gravity(
+        rotation, data.gravity
+    )
+    return velocity, acceleration, bias
+
+
+@wp.func
 def inertial_state_chain_at(
     data: SpatialInertialForceAndJVPData, state: int, unused: int
 ):
@@ -650,10 +711,15 @@ def inertial_state_chain_at(
     cells = data.num_cells[0]
     nodes = data.segment_lengths.shape[0] * (cells + 1)
     velocity = Vec6d()
-    # Gravity enters as a base acceleration and shares its transport.
     acceleration = Vec6d()
-    for row in range(6):
-        acceleration[row] = -data.gravity_base[row]
+    rotation = wp.mat33d()
+    if data.floating:
+        rotation = _root_rotation(data.q, state)
+        velocity, rotated, bias = _root_state(data, state, rotation)
+        acceleration = rotated + bias
+    else:
+        for row in range(6):
+            acceleration[row] = -data.gravity[row]
     for node in range(nodes):
         if _node_is_active(data, node):
             segment = node // (cells + 1)
@@ -692,6 +758,11 @@ def inertial_state_chain_at(
                         data.node_columns[state, node, _SUBSPACE, local], wrench
                     )
         node -= 1
+    if data.floating:
+        data.root_wrench[state] = wrench
+        world = _rotate(wp.transpose(rotation), wrench)
+        for k in range(6):
+            data.force[state, k] = world[k]
 
 
 @wp.func
@@ -726,11 +797,36 @@ def inertial_direction_chain_at(
     state = row // _directions(data)
     velocity = Vec6d()
     acceleration = Vec6d()
-    for index in range(6):
-        acceleration[index] = -data.gravity_base[index]
-    # A fixed base has no motion variation.
     velocity_direction = Vec6d()
     acceleration_direction = Vec6d()
+    rotation = wp.mat33d()
+    angle = Vec6d()
+    if data.floating:
+        rotation = _root_rotation(data.q, state)
+        angle = _rotation_direction(data, state, row)
+        velocity, rotated, bias = _root_state(data, state, rotation)
+        acceleration = rotated + bias
+        velocity_direction = _rotate(rotation, _base_vector(data.dv, row)) - _ad_action(
+            angle, velocity
+        )
+        acceleration_direction = _rotate(
+            rotation, _base_vector(data.da, row)
+        ) - _ad_action(angle, rotated)
+        # Differentiate -omega x u in the moving base frame.
+        omega = wp.vec3d(velocity[0], velocity[1], velocity[2])
+        linear = wp.vec3d(velocity[3], velocity[4], velocity[5])
+        dw = wp.vec3d(
+            velocity_direction[0], velocity_direction[1], velocity_direction[2]
+        )
+        du = wp.vec3d(
+            velocity_direction[3], velocity_direction[4], velocity_direction[5]
+        )
+        dbias = wp.cross(linear, dw) - wp.cross(omega, du)
+        for k in range(3):
+            acceleration_direction[k + 3] += dbias[k]
+    else:
+        for index in range(6):
+            acceleration[index] = -data.gravity[index]
     for node in range(nodes):
         if _node_is_active(data, node):
             segment = node // (cells + 1)
@@ -805,6 +901,14 @@ def inertial_direction_chain_at(
                         )
                     data.force_jvp[row, index] += variation
         node -= 1
+    if data.floating:
+        # Both the accumulated wrench and its world axes vary.
+        world = _rotate(
+            wp.transpose(rotation),
+            wrench_direction + _ad_action(angle, data.root_wrench[state]),
+        )
+        for k in range(6):
+            data.force_jvp[row, k] = world[k]
 
 
 @wp.kernel(enable_backward=False)
@@ -842,278 +946,126 @@ def homogeneous_inertial_direction_chain_kernel(data: SpatialInertialForceAndJVP
     inertial_direction_chain_at(data, row, unused)
 
 
-def launch_homogeneous_inertial_force_and_jvp(
-    q_internal: wp.array2d[wp.float64],
-    v_internal: wp.array2d[wp.float64],
-    a_internal: wp.array2d[wp.float64],
-    dq: wp.array2d[wp.float64],
-    dv: wp.array2d[wp.float64],
-    da: wp.array2d[wp.float64],
-    joint_basis: wp.array2d[wp.float64],
-    joint_reference: wp.array2d[wp.float64],
-    joint_local_to_global: wp.array2d[wp.int32],
-    link_local_to_global: wp.array2d[wp.int32],
-    link_basis_rows: wp.array2d[wp.int32],
-    link_basis_z1: wp.array2d[wp.float64],
-    link_basis_z2: wp.array2d[wp.float64],
-    link_reference_z1: wp.array2d[wp.float64],
-    link_reference_z2: wp.array2d[wp.float64],
-    segment_lengths: wp.array[wp.float64],
-    cell_widths: wp.array[wp.float64],
-    weighted_inertias: wp.array2d[wp.float64],
-    gravity_base: wp.array[wp.float64],
-    num_cells: wp.array[wp.int32],
-    link_constant_strain: wp.array[wp.int32],
-    q_link: wp.array2d[wp.float64],
-    v_link: wp.array2d[wp.float64],
-    a_link: wp.array2d[wp.float64],
-    dq_link: wp.array2d[wp.float64],
-    dv_link: wp.array2d[wp.float64],
-    da_link: wp.array2d[wp.float64],
-    node_adjoint: wp.array2d[Mat66d],
-    node_state: wp.array3d[Vec6d],
-    node_columns: wp.array4d[Vec6d],
-    node_motion: wp.array3d[Vec6d],
-    node_directions: wp.array3d[Vec6d],
-    node_basis_directions: wp.array3d[Vec6d],
-    node_force_directions: wp.array2d[Vec6d],
-    force: wp.array2d[wp.float64],
-    force_jvp: wp.array2d[wp.float64],
-):
-    """Launch the inertial force and its JVP for a homogeneous fixed-base batch.
-
-    All states use the same structural dimensions and coordinate layout, with
-    ``D`` directions per state in state-major order. Dimensions: E = states,
-    D = directions per state, S = segments, C = cells per segment,
-    N = velocities, W = padded local coordinates and P = S * (C + 1) chain
-    nodes.
-
-    Shared across states: ``joint_basis``, ``joint_reference``,
-    ``joint_local_to_global``, ``link_local_to_global``, ``link_basis_rows``,
-    ``link_basis_z1``, ``link_basis_z2``, ``link_reference_z1``,
-    ``link_reference_z2``, ``segment_lengths``, ``cell_widths``,
-    ``weighted_inertias``, ``gravity_base``, ``num_cells``,
-    ``link_constant_strain``.
-
-    State, workspace and ``force`` arrays carry the state axis. Direction,
-    direction workspace and ``force_jvp`` arrays carry the direction row axis.
-
-    The launcher derives its work grid from these common dimensions and enqueues
-    the five kernels on the current Warp stream.
-
-    Args:
-        q_internal: Configurations ``(E, N)``.
-        v_internal: Velocities ``(E, N)``.
-        a_internal: Accelerations ``(E, N)``.
-        dq: Configuration directions ``(E * D, N)``.
-        dv: Velocity directions ``(E * D, N)``.
-        da: Acceleration directions ``(E * D, N)``.
-        joint_basis: Flattened padded joint bases ``(S * 6, W)``.
-        joint_reference: Reference joint strains ``(S, 6)``.
-        joint_local_to_global: Padded local-to-active joint-coordinate map.
-        link_local_to_global: Padded local-to-active link-coordinate map.
-        link_basis_rows: Spatial row occupied by every local basis column.
-        link_basis_z1: Sparse link basis values at first Magnus nodes
-            ``(S * C, W)``.
-        link_basis_z2: Sparse link basis values at second Magnus nodes.
-        link_reference_z1: Reference strain at first Magnus nodes ``(S * C, 6)``.
-        link_reference_z2: Reference strain at second Magnus nodes.
-        segment_lengths: Physical link lengths.
-        cell_widths: Normalized width of every cell ``(S * C,)``.
-        weighted_inertias: Weighted spatial inertias with 6 or 36 entries and the
-            same number of massive cells in every segment.
-        gravity_base: Spatial gravity acceleration in the base frame.
-        num_cells: One-entry array containing the padded cell count.
-        link_constant_strain: INT32 flags for constant strain, one per segment.
-        q_link: Caller-owned padded link configurations ``(E * S, W)``.
-        v_link: Caller-owned padded link velocities.
-        a_link: Caller-owned padded link accelerations.
-        dq_link: Caller-owned padded link configuration directions
-            ``(E * D * S, W)``.
-        dv_link: Caller-owned padded link velocity directions.
-        da_link: Caller-owned padded link acceleration directions.
-        node_adjoint: Caller-owned node inverse adjoints ``(E, P)``.
-        node_state: Caller-owned node state terms ``(E, P, STATE_FIELDS)``.
-        node_columns: Caller-owned projection columns
-            ``(E, P, COLUMN_FIELDS, W)``.
-        node_motion: Caller-owned node and composite wrenches
-            ``(E, P, MOTION_FIELDS)``.
-        node_directions: Caller-owned node variations
-            ``(E * D, P, DIRECTION_FIELDS)``.
-        node_basis_directions: Caller-owned basis variations ``(E * D, P, W)``.
-        node_force_directions: Caller-owned node wrench variations ``(E * D, P)``.
-        force: Caller-owned inertial force output ``(E, N)``.
-        force_jvp: Caller-owned inertial force variation output ``(E * D, N)``.
-
-    Returns:
-        None. Inertial force kernels are enqueued on the current Warp stream.
-    """
-    data = SpatialInertialForceAndJVPData()
-    data.q_internal = q_internal
-    data.v_internal = v_internal
-    data.a_internal = a_internal
-    data.dq = dq
-    data.dv = dv
-    data.da = da
-    data.joint_basis = joint_basis
-    data.joint_reference = joint_reference
-    data.joint_local_to_global = joint_local_to_global
-    data.link_local_to_global = link_local_to_global
-    data.link_basis_rows = link_basis_rows
-    data.link_basis_z1 = link_basis_z1
-    data.link_basis_z2 = link_basis_z2
-    data.link_reference_z1 = link_reference_z1
-    data.link_reference_z2 = link_reference_z2
-    data.segment_lengths = segment_lengths
-    data.cell_widths = cell_widths
-    data.weighted_inertias = weighted_inertias
-    data.gravity_base = gravity_base
-    data.num_cells = num_cells
-    data.link_constant_strain = link_constant_strain
-    data.q_link = q_link
-    data.v_link = v_link
-    data.a_link = a_link
-    data.dq_link = dq_link
-    data.dv_link = dv_link
-    data.da_link = da_link
-    data.node_adjoint = node_adjoint
-    data.node_state = node_state
-    data.node_columns = node_columns
-    data.node_motion = node_motion
-    data.node_directions = node_directions
-    data.node_basis_directions = node_basis_directions
-    data.node_force_directions = node_force_directions
-    data.force = force
-    data.force_jvp = force_jvp
-    states, nodes = node_state.shape[0], node_state.shape[1]
-    rows = node_directions.shape[0]
-    wp.launch(
-        homogeneous_inertial_gather_kernel,
-        dim=(rows, link_local_to_global.size),
-        inputs=[data],
-        device=q_internal.device,
-    )
-    wp.launch(
-        homogeneous_inertial_state_terms_kernel,
-        dim=(states, nodes),
-        inputs=[data],
-        device=q_internal.device,
-    )
-    wp.launch(
-        homogeneous_inertial_direction_terms_kernel,
-        dim=(rows, nodes),
-        inputs=[data],
-        device=q_internal.device,
-    )
-    wp.launch(
-        homogeneous_inertial_state_chain_kernel,
-        dim=(states, 1),
-        inputs=[data],
-        device=q_internal.device,
-    )
-    wp.launch(
-        homogeneous_inertial_direction_chain_kernel,
-        dim=(rows, 1),
-        inputs=[data],
-        device=q_internal.device,
-    )
-
-
 def prepare_inertial_force_and_jvp(
-    operands: RodOperands, batch_size: int, device, *, directions: int = 1
+    operands: RodOperands | FloatingRodOperands,
+    batch_size: int,
+    device,
+    *,
+    directions: int = 1,
 ) -> Callable[..., None]:
-    """Copy fixed-base rod operands and allocate the inertial JVP workspace.
+    """Bind spatial rod operands and allocate the inertial JVP workspace.
 
     Args:
-        operands: Fixed-base PCS or GVS rod operands with a fixed strain basis.
+        operands: Spatial PCS or GVS rod operands with a fixed strain basis.
         batch_size: Number of states.
         device: Target Warp device.
         directions: Directions per state.
 
     Returns:
-        Callable taking ``q, v, a`` of shape ``(E, N)``, ``dq, dv, da`` of
-        shape ``(E * D, N)`` and the pair of force ``(E, N)`` and force
-        variation ``(E * D, N)`` outputs.
+        Launch taking q, v, a, dq, dv, da and a pair of disjoint outputs.
+        A floating base adds seven configuration and six velocity columns.
     """
-    segments, cells, width = (
-        int(operands.num_segments),
-        int(operands.num_cells),
-        int(operands.max_dof),
-    )
-    items = segments * cells
-    nodes = segments * (cells + 1)
+    if getattr(operands, "strain_parameterization", None) is not None:
+        raise NotImplementedError(
+            "The analytical inertial force JVP requires a fixed strain basis"
+        )
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
+    floating = isinstance(operands, FloatingRodOperands)
+    nv = int(operands.num_velocities if floating else operands.num_dofs)
+    nq = nv + int(floating)
+    segments = int(operands.num_segments)
+    cells = int(operands.num_cells)
+    width = int(operands.max_dof)
+    items = segments * cells
+    nodes = segments * (cells + 1)
+    data = SpatialInertialForceAndJVPData()
+    data.floating = floating
+    if floating:
+        data.root_wrench = wp.empty(batch_size, dtype=Vec6d, device=device)
+
+    # Keep padding at -1. Coordinate and velocity offsets differ by one
+    # because the base quaternion has four stored components.
+    def indices(mapping, offset):
+        values = np.asarray(mapping)
+        return array(np.where(values < 0, -1, values + offset), device)
+
+    data.joint_local_to_global = indices(
+        operands.joint_local_to_global, 6 if floating else 0
+    )
+    data.joint_q_indices = (
+        indices(operands.joint_local_to_global, 7)
+        if floating
+        else data.joint_local_to_global
+    )
+    data.link_local_to_global = indices(
+        operands.link_local_to_global, 6 if floating else 0
+    )
+    data.joint_basis = array(
+        np.reshape(operands.joint_basis, (segments * 6, width)), device
+    )
+    data.joint_reference = array(
+        np.reshape(operands.joint_reference, (segments, 6)), device
+    )
+    data.link_basis_rows = array(operands.link_basis_rows, device)
+    data.link_basis_z1 = array(
+        np.reshape(operands.link_basis_z1_values, (items, width)), device
+    )
+    data.link_basis_z2 = array(
+        np.reshape(operands.link_basis_z2_values, (items, width)), device
+    )
+    data.link_reference_z1 = array(
+        np.reshape(operands.link_reference_z1, (items, 6)), device
+    )
+    data.link_reference_z2 = array(
+        np.reshape(operands.link_reference_z2, (items, 6)), device
+    )
+    data.segment_lengths = array(operands.segment_lengths, device)
+    data.cell_widths = array(np.reshape(operands.cell_widths, (items,)), device)
     masses = np.asarray(operands.weighted_inertias)
-    constants = (
-        array(np.reshape(operands.joint_basis, (segments * 6, width)), device),
-        array(np.reshape(operands.joint_reference, (segments, 6)), device),
-        array(operands.joint_local_to_global, device),
-        array(operands.link_local_to_global, device),
-        array(operands.link_basis_rows, device),
-        array(np.reshape(operands.link_basis_z1_values, (items, width)), device),
-        array(np.reshape(operands.link_basis_z2_values, (items, width)), device),
-        array(np.reshape(operands.link_reference_z1, (items, 6)), device),
-        array(np.reshape(operands.link_reference_z2, (items, 6)), device),
-        array(operands.segment_lengths, device),
-        array(np.reshape(operands.cell_widths, (items,)), device),
-        array(masses.reshape(-1, masses.shape[-1]), device),
-        array(operands.gravity_base, device),
-        array([cells], device),
-        array(operands.link_constant_strain, device),
+    data.weighted_inertias = array(masses.reshape(-1, masses.shape[-1]), device)
+    data.gravity = array(
+        operands.gravity_world if floating else operands.gravity_base, device
     )
-    links = workspace(
-        {
-            **dict.fromkeys(("q", "v", "a"), (batch_size * segments, width)),
-            **dict.fromkeys(("dq", "dv", "da"), (rows * segments, width)),
-        },
-        device,
-    )
-    nodes_workspace = (
-        wp.empty((batch_size, nodes), dtype=Mat66d, device=device),
-        wp.empty((batch_size, nodes, STATE_FIELDS), dtype=Vec6d, device=device),
-        wp.empty((batch_size, nodes, COLUMN_FIELDS, width), dtype=Vec6d, device=device),
-        wp.empty((batch_size, nodes, MOTION_FIELDS), dtype=Vec6d, device=device),
-        wp.empty((rows, nodes, DIRECTION_FIELDS), dtype=Vec6d, device=device),
-        wp.empty((rows, nodes, width), dtype=Vec6d, device=device),
-        wp.empty((rows, nodes), dtype=Vec6d, device=device),
-    )
+    data.num_cells = array([cells], device)
+    data.link_constant_strain = array(operands.link_constant_strain, device)
 
-    state_shape = (batch_size, int(operands.num_dofs))
-    direction_shape = (rows, state_shape[1])
-
-    def launch(q, v, a, dq, dv, da, outputs):
-        """Write the inertial force and its variation along every direction.
-
-        Args:
-            q: Configurations.
-            v: Velocities.
-            a: Accelerations.
-            dq: Configuration directions, grouped by state.
-            dv: Velocity directions, grouped by state.
-            da: Acceleration directions, grouped by state.
-            outputs: Inertial force and force variation arrays.
-
-        Returns:
-            None. Writes both output arrays.
-        """
-        check_arrays(
-            q,
-            v,
-            a,
-            dq,
-            dv,
-            da,
-            outputs,
-            state_shape=state_shape,
-            direction_shape=direction_shape,
-            device=device,
+    for name in ("q", "v", "a"):
+        setattr(
+            data,
+            name + "_link",
+            wp.empty((batch_size * segments, width), dtype=wp.float64, device=device),
         )
-        launch_homogeneous_inertial_force_and_jvp(
-            q, v, a, dq, dv, da, *constants, *links, *nodes_workspace, *outputs
+        setattr(
+            data,
+            "d" + name + "_link",
+            wp.empty((rows * segments, width), dtype=wp.float64, device=device),
         )
-
-    return launch
+    data.node_adjoint = wp.empty((batch_size, nodes), dtype=Mat66d, device=device)
+    data.node_state = wp.empty(
+        (batch_size, nodes, STATE_FIELDS), dtype=Vec6d, device=device
+    )
+    data.node_columns = wp.empty(
+        (batch_size, nodes, COLUMN_FIELDS, width), dtype=Vec6d, device=device
+    )
+    data.node_motion = wp.empty(
+        (batch_size, nodes, MOTION_FIELDS), dtype=Vec6d, device=device
+    )
+    data.node_directions = wp.empty(
+        (rows, nodes, DIRECTION_FIELDS), dtype=Vec6d, device=device
+    )
+    data.node_basis_directions = wp.empty(
+        (rows, nodes, width), dtype=Vec6d, device=device
+    )
+    data.node_force_directions = wp.empty((rows, nodes), dtype=Vec6d, device=device)
+    stages = (
+        (homogeneous_inertial_gather_kernel, (rows, data.link_local_to_global.size)),
+        (homogeneous_inertial_state_terms_kernel, (batch_size, nodes)),
+        (homogeneous_inertial_direction_terms_kernel, (rows, nodes)),
+        (homogeneous_inertial_state_chain_kernel, (batch_size, 1)),
+        (homogeneous_inertial_direction_chain_kernel, (rows, 1)),
+    )
+    return prepare_launch(data, stages, device, batch_size, rows, nq, nv)
 
 
 __all__ = [
@@ -1128,6 +1080,5 @@ __all__ = [
     "inertial_gather_at",
     "inertial_state_chain_at",
     "inertial_state_terms_at",
-    "launch_homogeneous_inertial_force_and_jvp",
     "prepare_inertial_force_and_jvp",
 ]

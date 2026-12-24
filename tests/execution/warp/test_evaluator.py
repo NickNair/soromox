@@ -23,6 +23,7 @@ from soromox.execution.warp.recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
+from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
 from soromox.systems import PCSStructure, PlanarPCSStructure
 
 
@@ -538,9 +539,15 @@ def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_dev
     model, states, _ = rod_jvp_case
     device = native_warp_device
     dyn = WarpEvaluator(model, device=device, batch_size=len(states[0])).dynamics()
-    inverse = dyn.prepare_inverse_dynamics_jvp(
-        derivative_method=DerivativeMethod.ANALYTICAL
-    )
+    if getattr(model, "_uses_fixed_strain_basis", True):
+        inverse = dyn.prepare_inverse_dynamics_jvp(
+            derivative_method=DerivativeMethod.ANALYTICAL
+        )
+    else:
+        # Nonlinear fields can use the local rule inside Jets.
+        inverse = InverseDynamicsJVP(
+            dyn, len(states[0]), derivative_method=DerivativeMethod.ANALYTICAL
+        )
     rng = np.random.default_rng(37)
 
     def inputs(shift):

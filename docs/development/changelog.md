@@ -14,18 +14,20 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
-- Prepared Warp launches can compute inertial force and its directional
-  derivatives for PlanarPCS, PCS and GVS with a fixed base and a fixed
-  strain basis. Multiple directions share the same state calculation
-  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
+- Warp supports analytical motion derivatives for PlanarPCS, PCS and GVS
+  with fixed or floating bases. Dynamics and acceleration can combine the
+  local derivatives with Jets. Inverse dynamics can compute the full
+  analytical force derivative for a fixed strain basis and fixed physical
+  parameters, sharing state calculations across directions. Autodiff remains
+  the default
+  ([#336](https://github.com/phi-lab-research/soromox/pull/336),
+  [#339](https://github.com/phi-lab-research/soromox/pull/339)).
 
 ### Changed
 
-- Warp Jets can propagate analytical local motion derivatives through
-  dynamics, inverse dynamics and acceleration for PlanarPCS, PCS and GVS.
-  Autodiff remains the default. Custom Warp kernels can import the spatial
-  rod descriptor as `SpatialRodJetData`. The original `RodJetData` name
-  remains available as an alias
+- Custom Warp kernels can import the spatial rod descriptor as
+  `SpatialRodJetData`. The original `RodJetData` name remains available
+  as an alias
   ([#336](https://github.com/phi-lab-research/soromox/pull/336)).
 
 ### Performance

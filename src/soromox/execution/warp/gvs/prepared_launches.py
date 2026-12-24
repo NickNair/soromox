@@ -268,12 +268,12 @@ def dynamics(model, batch_size, device):
 
 
 def inertial_force_and_jvp(model, batch_size, device, directions=1):
-    """Prepare the analytical inertial force JVP of a fixed-base GVS rod.
+    """Prepare the analytical inertial force JVP of a fixed or floating GVS rod.
 
     Args:
-        model: GVS model with a fixed base and a fixed strain basis.
+        model: GVS model with a fixed strain basis.
         batch_size: Number of states.
-        device: Target Warp device.
+        device: Target Warp device or alias.
         directions: Directions per state, sharing the state terms.
 
     Returns:
@@ -281,22 +281,13 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
         ``(E * directions, N)`` into supplied arrays.
 
     Raises:
-        NotImplementedError: For a floating base or a configuration-dependent
-            strain field.
+        NotImplementedError: For configuration-dependent strain.
     """
-    if model.floating_base:
-        raise NotImplementedError(
-            "The analytical inertial force JVP requires a fixed base"
-        )
-    op = dynamics_operands(model, device)
-    if op.strain_parameterization is not None:
-        raise NotImplementedError(
-            "The analytical inertial force JVP requires a fixed strain basis"
-        )
+    device = wp.get_device(device)
     from ..rod.inertia_derivatives import spatial
 
     return spatial.prepare_inertial_force_and_jvp(
-        op, batch_size, device, directions=directions
+        dynamics_operands(model, device), batch_size, device, directions=directions
     )
 
 

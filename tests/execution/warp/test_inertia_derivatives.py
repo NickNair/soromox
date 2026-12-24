@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -18,6 +17,11 @@ from soromox.execution.warp.derivative_method import DerivativeMethod
 from soromox.execution.warp.gvs import prepared_launches as gvs_launches
 from soromox.execution.warp.gvs.operands import dynamics_operands
 from soromox.execution.warp.pcs import prepared_launches as pcs_launches
+from soromox.execution.warp.rod.inertia_derivatives import spatial
+from soromox.execution.warp.rod.inertia_derivatives.common import (
+    AnalyticalInverseDynamicsJVP,
+)
+from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
 from soromox.systems import (
     GVS,
     PCS,
@@ -88,7 +92,7 @@ def _constant_strain_gvs() -> GVS:
 
 
 def _planar_model(variant: str, make_planar_pcs_model: ModelFactory) -> PlanarPCS:
-    """Build one fixed-base PlanarPCS case.
+    """Build one PlanarPCS case.
 
     Args:
         variant: The fixture with curvature and shear, all three strains, or
@@ -98,6 +102,8 @@ def _planar_model(variant: str, make_planar_pcs_model: ModelFactory) -> PlanarPC
     Returns:
         Model evaluated with JAX for the reference.
     """
+    if variant == "floating_planar":
+        return PlanarPCS(make_planar_pcs_model("jax").params, floating_base=True)
     if variant == "planar":
         return make_planar_pcs_model("jax")
     model = PlanarPCS.from_links(
@@ -135,12 +141,12 @@ def _launch(
     """Evaluate the inertial force and its directions with Warp.
 
     Args:
-        model: Fixed-base PlanarPCS, spatial PCS or GVS model.
+        model: Fixed or floating PlanarPCS, spatial PCS or GVS model.
         device: Warp device.
-        q: Configurations, shape ``(E, N)``.
+        q: Configurations, shape ``(E, Nq)``.
         v: Velocities, shape ``(E, N)``.
         a: Accelerations, shape ``(E, N)``.
-        dq: Configuration directions grouped by state, shape ``(E * D, N)``.
+        dq: Configuration directions grouped by state, shape ``(E * D, Nq)``.
         dv: Velocity directions grouped by state, shape ``(E * D, N)``.
         da: Acceleration directions grouped by state, shape ``(E * D, N)``.
 
@@ -153,7 +159,7 @@ def _launch(
     launch = family.inertial_force_and_jvp(
         model, states, device, directions=dq.shape[0] // states
     )
-    outputs = tuple(wp.empty(x.shape, dtype=wp.float64, device=device) for x in (q, dq))
+    outputs = tuple(wp.empty(x.shape, dtype=wp.float64, device=device) for x in (v, dv))
     launch(
         *(wp.array(x, dtype=wp.float64, device=device) for x in (q, v, a, dq, dv, da)),
         outputs,
@@ -165,7 +171,7 @@ def _check_jet_methods(model, device, inputs, force, force_jvp):
     """Check the full recurrence against both methods from the prepared evaluator.
 
     Args:
-        model: Fixed-base PlanarPCS, PCS or GVS.
+        model: Fixed or floating PlanarPCS, PCS or GVS.
         device: Warp device.
         inputs: State and direction arrays in state order.
         force: Force from the recurrence.
@@ -176,44 +182,45 @@ def _check_jet_methods(model, device, inputs, force, force_jvp):
     """
     q, v, a, dq, dv, da = (wp.array(x, dtype=wp.float64, device=device) for x in inputs)
     dyn = WarpEvaluator(model, device=device, batch_size=q.shape[0]).dynamics()
-    for derivative_method in (DerivativeMethod.AUTODIFF, DerivativeMethod.ANALYTICAL):
-        inverse = dyn.prepare_inverse_dynamics_jvp(
-            directions=dq.shape[0] // q.shape[0], derivative_method=derivative_method
-        )
+    directions = dq.shape[0] // q.shape[0]
+    jets = dyn.prepare_inverse_dynamics_jvp(directions=directions)
+    local = InverseDynamicsJVP(
+        dyn, dq.shape[0], derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    recurrence = dyn.prepare_inverse_dynamics_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    assert isinstance(jets, InverseDynamicsJVP)
+    assert isinstance(recurrence, AnalyticalInverseDynamicsJVP)
+    for inverse in (jets, local, recurrence):
         value, direction = inverse(q, v, a, dq=dq, dv=dv, da=da)
         assert_allclose(force, value.numpy(), rtol=1e-12, atol=1e-14)
         assert_allclose(force_jvp, direction.numpy(), rtol=1e-12, atol=1e-14)
 
 
 def _directions(
-    n: int, seed: int
+    n: int, seed: int, nq: int | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Draw one state and its isolated and mixed directions.
 
     Args:
         n: Number of velocities.
         seed: Random seed.
+        nq: Configuration width. Defaults to the velocity width.
 
     Returns:
-        ``q, v, a`` of shape ``(N,)`` and ``dq, dv, da`` of shape
-        ``(3 N + 3, N)``, one direction per row. The first ``3 N`` rows move
-        one of q, v and a along one coordinate, the next two move all of them
-        and the last row is zero.
+        A state, then unit seeds for q, v and a, two mixed seeds and a zero seed.
     """
     rng = np.random.default_rng(seed)
-    q = rng.uniform(-0.3, 0.3, n)
+    nq = n if nq is None else nq
+    q = rng.uniform(-0.3, 0.3, nq)
+    if nq != n:
+        # The base quaternion is normalized inside the model.
+        q[:4] *= (0.6 if seed % 2 else 1.8) / np.linalg.norm(q[:4])
     v, a = rng.normal(size=(2, n))
-    eye, zero = np.eye(n), np.zeros((n, n))
-    dq, dv, da = (
-        np.concatenate(
-            (first, second, third, rng.normal(size=(2, n)), np.zeros((1, n)))
-        )
-        for first, second, third in (
-            (eye, zero, zero),
-            (zero, eye, zero),
-            (zero, zero, eye),
-        )
-    )
+    width = nq + 2 * n
+    seeds = np.vstack((np.eye(width), rng.normal(size=(2, width)), np.zeros(width)))
+    dq, dv, da = np.split(seeds, (nq, nq + n), axis=1)
     return q, v, a, dq, dv, da
 
 
@@ -234,7 +241,15 @@ def _per_world(*state: np.ndarray) -> tuple[np.ndarray, ...]:
 
 @pytest.mark.parametrize(
     "variant",
-    ["pcs", "linear", "alternate_orders", "constant_segment", "full_inertia"],
+    [
+        "pcs",
+        "floating_pcs",
+        "floating_gvs",
+        "linear",
+        "alternate_orders",
+        "constant_segment",
+        "full_inertia",
+    ],
 )
 def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
     variant: str,
@@ -255,17 +270,21 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
         and every direction column match both JAX references, and
         acceleration directions reproduce the mass matrix.
     """
-    if variant == "pcs":
+    if variant == "floating_pcs":
+        model = PCS(make_pcs_model("jax").params, floating_base=True)
+    elif variant == "pcs":
         model = make_pcs_model("jax")
     else:
         model = make_gvs_model(
             "jax",
+            floating_base=variant == "floating_gvs",
+            fixed_mount=variant == "floating_gvs",
             alternate_orders=variant == "alternate_orders",
             constant_segments=(1,) if variant == "constant_segment" else (),
         )
         if variant == "full_inertia":
             model = _full_inertia(model)
-    if variant != "pcs":
+    if not isinstance(model, PCS):
         # Order one strain varies within a cell, so D(B)[dq] is nonzero there.
         operands = dynamics_operands(model, native_warp_device)
         flags = np.asarray(operands.link_constant_strain)
@@ -276,7 +295,7 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
         return m @ a + c + g
 
     n = model.num_velocities
-    samples = [_directions(n, seed) for seed in (3, 4)]
+    samples = [_directions(n, seed, model.num_coordinates) for seed in (3, 4)]
     q, v, a, dq, dv, da = (
         np.stack(x) if i < 3 else np.concatenate(x)
         for i, x in enumerate(zip(*samples, strict=True))
@@ -301,13 +320,18 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
             )
         assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
         # DI[0, 0, da] = M da along the acceleration unit directions.
-        assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+        start = model.num_coordinates + n
+        assert_allclose(jvp[start : start + n].T, mass, rtol=1e-12, atol=1e-14)
+        if model.floating_base:
+            assert np.linalg.norm(mass[:6, 6:]) > 0
+            assert_allclose(qe[:4] @ jvp[:4], 0, atol=1e-13)
+            assert not jvp[4:7].any()
         # A zero direction gives exactly zero.
         assert not jvp[-1].any()
 
 
 @pytest.mark.parametrize(
-    "variant", ["planar", "planar_all_strains", "planar_tip_inertia"]
+    "variant", ["planar", "floating_planar", "planar_all_strains", "planar_tip_inertia"]
 )
 def test_planar_inertial_force_and_jvp_match_jax_and_jets(
     variant: str,
@@ -335,7 +359,7 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
         return m @ a + c + g
 
     n = model.num_velocities
-    samples = [_directions(n, seed) for seed in (6, 7)]
+    samples = [_directions(n, seed, model.num_coordinates) for seed in (6, 7)]
     q, v, a, dq, dv, da = (
         np.stack(x) if i < 3 else np.concatenate(x)
         for i, x in enumerate(zip(*samples, strict=True))
@@ -359,6 +383,9 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
         assert_allclose(jvp, autodiff, rtol=1e-10, atol=1e-12)
         # DI[0, 0, da] = M da along the acceleration unit directions.
         assert_allclose(jvp[2 * n : 3 * n].T, mass, rtol=1e-12, atol=1e-14)
+        if model.floating_base:
+            assert np.linalg.norm(mass[:3, 3:]) > 0
+            assert not jvp[1:3].any()
         # A zero direction gives exactly zero.
         assert not jvp[-1].any()
 
@@ -401,57 +428,45 @@ def test_pcs_matches_constant_strain_gvs_on_identical_grids(
         assert_allclose(force_jvp, expected[1], rtol=1e-12, atol=1e-14)
 
 
-@pytest.mark.parametrize(
-    ("build", "message"),
-    [
-        (
-            lambda pcs, planar, gvs: gvs("jax", strain="sigmoid"),
-            "fixed strain basis",
-        ),
-        (lambda pcs, planar, gvs: gvs("jax", floating_base=True), "fixed base"),
-        (
-            lambda pcs, planar, gvs: PCS(pcs("jax").params, floating_base=True),
-            "fixed-base PCS",
-        ),
-        (
-            lambda pcs, planar, gvs: PlanarPCS.from_links(
-                (_planar_link(0.12),), floating_base=True, backend="jax"
-            ),
-            "fixed-base PCS",
-        ),
-    ],
-    ids=[
-        "strain_parameterization",
-        "floating_gvs",
-        "floating_pcs",
-        "floating_planar_pcs",
-    ],
-)
+@pytest.mark.parametrize("strain", ["sigmoid", "gaussian", "mixed"])
+@pytest.mark.parametrize("floating", [False, True])
 def test_inertial_force_and_jvp_reject_unsupported_models(
-    build: Callable[..., PCS | GVS],
-    message: str,
-    make_pcs_model: ModelFactory,
-    make_planar_pcs_model: ModelFactory,
-    make_gvs_model: ModelFactory,
-    native_warp_device: wp.context.Device,
-) -> None:
-    """Strain fields and floating bases are reported as unsupported.
+    strain, floating, make_gvs_model, native_warp_device
+):
+    """Reject nonlinear strain fields at every analytical entry point.
 
     Args:
-        build: Constructs the unsupported model from the factories.
-        message: Expected part of the error message.
-        make_pcs_model: Spatial PCS model factory.
-        make_planar_pcs_model: Planar PCS model factory.
+        strain: Nonlinear strain parameterization.
+        floating: Whether the rod has a free base.
         make_gvs_model: General-joint GVS model factory.
-        native_warp_device: Warp device selected by the CPU or CUDA fixture.
+        native_warp_device: CPU or CUDA device.
 
     Returns:
-        None. Preparation raises before allocating workspace.
+        None. Only the default autodiff method accepts these fields.
     """
-    model = build(make_pcs_model, make_planar_pcs_model, make_gvs_model)
-    family = gvs_launches if isinstance(model, GVS) else pcs_launches
-    with pytest.raises(NotImplementedError, match=message):
-        family.inertial_force_and_jvp(model, 1, native_warp_device)
+    model = make_gvs_model(
+        "jax", strain=strain, floating_base=floating, fixed_mount=floating
+    )
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=1).dynamics()
+    dyn.prepare_inverse_dynamics_jvp()
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        gvs_launches.inertial_force_and_jvp(model, 1, device)
+    operands = dynamics_operands(model, device)
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        spatial.prepare_inertial_force_and_jvp(operands, 1, device)
+
+
+_VARIANTS = [
+    "planar",
+    "pcs",
+    "linear",
+    "floating_planar",
+    "floating_pcs",
+    "floating_gvs",
+]
 
 
 def _supported_model(
@@ -460,7 +475,7 @@ def _supported_model(
     make_pcs_model: ModelFactory,
     make_gvs_model: ModelFactory,
 ) -> PlanarPCS | PCS | GVS:
-    """Build one fixed-base model of each supported family.
+    """Build a fixed or floating rod of each supported family.
 
     Args:
         variant: PlanarPCS, spatial PCS or linear GVS.
@@ -471,14 +486,20 @@ def _supported_model(
     Returns:
         Model evaluated with JAX for the reference.
     """
-    if variant == "planar":
-        return make_planar_pcs_model("jax")
-    if variant == "pcs":
-        return make_pcs_model("jax")
-    return make_gvs_model("jax")
+    if variant.endswith("planar"):
+        return _planar_model(variant, make_planar_pcs_model)
+    if variant.endswith("pcs"):
+        model = make_pcs_model("jax")
+        return (
+            PCS(model.params, floating_base=True)
+            if variant == "floating_pcs"
+            else model
+        )
+    floating = variant == "floating_gvs"
+    return make_gvs_model("jax", floating_base=floating, fixed_mount=floating)
 
 
-@pytest.mark.parametrize("variant", ["planar", "pcs", "linear"])
+@pytest.mark.parametrize("variant", _VARIANTS)
 def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
     variant: str,
     make_planar_pcs_model: ModelFactory,
@@ -506,7 +527,7 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
     device = native_warp_device
     family = gvs_launches if isinstance(model, GVS) else pcs_launches
     n = model.num_velocities
-    samples = [_directions(n, seed) for seed in (8, 9, 10)]
+    samples = [_directions(n, seed, model.num_coordinates) for seed in (8, 9, 10)]
 
     def inputs(sample: tuple[np.ndarray, ...]) -> list[np.ndarray]:
         q, v, a, dq, dv, da = sample
@@ -554,7 +575,7 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
         check(tuple(output.numpy() for output in outputs), first)
 
 
-@pytest.mark.parametrize("variant", ["planar", "pcs", "linear"])
+@pytest.mark.parametrize("variant", _VARIANTS)
 def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
     variant: str,
     make_planar_pcs_model: ModelFactory,
@@ -581,14 +602,14 @@ def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
     )
     device = native_warp_device
     n = model.num_velocities
-    samples = [_directions(n, seed) for seed in (11, 12)]
+    samples = [_directions(n, seed, model.num_coordinates) for seed in (11, 12)]
     q, v, a, dq, dv, da = (
         np.stack(x) if i < 3 else np.concatenate(x)
         for i, x in enumerate(zip(*samples, strict=True))
     )
     _, force_jvp = _launch(model, device, q, v, a, dq, dv, da)
     rows = dq.shape[0] // len(samples)
-    w = np.random.default_rng(13).normal(size=dq.shape)
+    w = np.random.default_rng(13).normal(size=dv.shape)
     state = np.repeat(np.arange(len(samples)), rows)
 
     def array(x: np.ndarray) -> wp.array:
@@ -613,11 +634,13 @@ def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
         + np.einsum("ri,rij,rj->r", w, mass[state], da)
     )
     assert_allclose(paired, transposed, rtol=1e-10, atol=1e-10)
-    # Only the trailing zero direction of each state pairs to zero.
-    assert np.abs(np.delete(paired, np.arange(rows - 1, paired.size, rows))).min() > 0
+    assert not paired[rows - 1 :: rows].any()
+    assert (np.abs(paired.reshape(-1, rows)[:, -3:-1]) > 0).all()
+    if not model.floating_base:
+        assert (np.abs(paired.reshape(-1, rows)[:, :-1]) > 0).all()
 
 
-@pytest.mark.parametrize("variant", ["planar", "pcs", "linear"])
+@pytest.mark.parametrize("variant", _VARIANTS)
 def test_inertial_force_jvp_launch_contract(
     variant, make_planar_pcs_model, make_pcs_model, make_gvs_model, native_warp_device
 ):
@@ -644,13 +667,77 @@ def test_inertial_force_jvp_launch_contract(
         prepare(model, 0, device)
     with pytest.raises(ValueError, match="directions"):
         prepare(model, 1, device, directions=0)
-    launch = prepare(model, 1, device, directions=2)
-    state = wp.zeros((1, model.num_velocities), dtype=wp.float64, device=device)
-    direction = wp.zeros((2, model.num_velocities), dtype=wp.float64, device=device)
+    launch = prepare(model, 1, str(device), directions=2)
+    n = model.num_velocities
+    q = wp.ones((1, model.num_coordinates), dtype=wp.float64, device=device)
+    dq = wp.zeros((2, model.num_coordinates), dtype=wp.float64, device=device)
+    state = wp.zeros((1, n), dtype=wp.float64, device=device)
+    storage = wp.zeros((3, n), dtype=wp.float64, device=device)
+    direction = storage[:2]
     outputs = (wp.empty_like(state), wp.empty_like(direction))
     with pytest.raises(ValueError, match="shape"):
-        launch(state, state, state, direction, direction, state, outputs)
+        launch(q, state, state, dq, direction, state, outputs)
     with pytest.raises(ValueError, match="shape"):
-        launch(state, state, state, direction, direction, direction, outputs[::-1])
+        launch(q, state, state, dq, direction, direction, outputs[::-1])
+    args = (q, state, state, dq, direction, direction)
+    for invalid in (
+        (state, outputs[1]),
+        (outputs[0], storage[1:]),
+        (storage[2:], storage[1:]),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            launch(*args, invalid)
+    if n == model.num_coordinates:
+        with pytest.raises(ValueError, match="overlap"):
+            launch(*args, (dq[:1], outputs[1]))
+    # Input buffers can alias. An already bound launch must still reject tapes.
+    launch(*args, outputs)
     with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
-        launch(state, state, state, direction, direction, direction, outputs)
+        launch(*args, outputs)
+
+
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_analytical_inverse_dynamics_optional_inputs(
+    variant, make_planar_pcs_model, make_pcs_model, make_gvs_model, native_warp_device
+):
+    """Check optional seeds and passive terms when reusing the same operation.
+
+    Args:
+        variant: Rod family and base.
+        make_planar_pcs_model: Planar PCS model factory.
+        make_pcs_model: Spatial PCS model factory.
+        make_gvs_model: GVS model factory.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Passive effort is added once and physical inputs fail explicitly.
+    """
+    model = _supported_model(
+        variant, make_planar_pcs_model, make_pcs_model, make_gvs_model
+    )
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=2).dynamics()
+    inverse = dyn.prepare_inverse_dynamics_jvp(
+        directions=3, derivative_method="analytical"
+    )
+    rng = np.random.default_rng(25)
+    q, v, a, passive, dpassive = (
+        wp.array(rng.normal(size=(rows, n)), dtype=wp.float64, device=device)
+        for rows, n in [
+            (2, model.num_coordinates),
+            *[(2, model.num_velocities)] * 3,
+            (6, model.num_velocities),
+        ]
+    )
+    value, tangent = inverse(q, v, a)
+    original = value.numpy().copy()
+    assert not tangent.numpy().any()
+    for p, dp in ((passive, None), (None, dpassive), (passive, dpassive), (None, None)):
+        value, tangent = inverse(q, v, a, passive_force=p, dpassive_force=dp)
+        assert_allclose(value.numpy(), original + (0 if p is None else p.numpy()))
+        assert_allclose(tangent.numpy(), 0 if dp is None else dp.numpy())
+    with pytest.raises(ValueError, match="overlap"):
+        inverse(q, v, a, passive_force=value)
+    for name in ("parameters", "dparameters"):
+        with pytest.raises(NotImplementedError, match="physical parameters"):
+            inverse(q, v, a, **{name: object()})

@@ -148,6 +148,29 @@ Supply `passive_force` and `dpassive_force` to include passive effort as in
 `model.inverse_dynamics`. Products, energies, accelerations and forces have
 one value per state and one derivative per direction.
 
+Inverse dynamics uses Warp Jets by default. For PlanarPCS, PCS and GVS with
+a fixed strain basis, you can request the analytical derivative of the full
+inertial force. The calculation shares state terms across directions. For
+two directions, supply two consecutive seed rows per state.
+
+```python
+from soromox.execution.warp.derivative_method import DerivativeMethod
+
+inverse = dynamics.prepare_inverse_dynamics_jvp(
+    directions=2, derivative_method=DerivativeMethod.ANALYTICAL
+)
+force, dforce = inverse(q, v, a, dq=dq, dv=dv, da=da)
+```
+
+Both fixed and floating bases are supported. For a floating spatial rod,
+`dq` includes all four quaternion components. The derivative accounts for
+quaternion normalization. Use `Nq` columns for `q` and `dq`, and `Nv` for
+velocities, accelerations, forces and their directions. Omitted seeds are zero.
+
+Use the default `AUTODIFF` for nonlinear strain fields, bound design parameters
+or physical inputs passed through `parameters` or `dparameters`. Explicit
+analytical requests raise `NotImplementedError` in these cases.
+
 ## Batch worlds and directions
 
 Pass a single design to share it across worlds, or one design per world.

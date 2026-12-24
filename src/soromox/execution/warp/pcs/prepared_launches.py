@@ -155,28 +155,22 @@ def dynamics(model, batch_size, device):
 
 
 def inertial_force_and_jvp(model, batch_size, device, directions=1):
-    """Prepare the analytical inertial force JVP of a fixed-base PCS.
+    """Prepare the analytical inertial force JVP of a fixed or floating PCS.
 
     Planar rods use the native SE(2) recurrence on the constants of the planar
     Jet path. Spatial rods use the SE(3) recurrence shared with GVS.
 
     Args:
-        model: Planar or spatial PCS model with a fixed base.
+        model: Planar or spatial PCS model.
         batch_size: Number of states.
-        device: Target Warp device.
+        device: Target Warp device or alias.
         directions: Directions per state, sharing the state terms.
 
     Returns:
         Callable writing the inertial force ``(E, N)`` and its variations
         ``(E * directions, N)`` into supplied arrays.
-
-    Raises:
-        NotImplementedError: For a floating base.
     """
-    if model.floating_base:
-        raise NotImplementedError(
-            "The analytical inertial force JVP supports fixed-base PCS"
-        )
+    device = wp.get_device(device)
     if model.is_planar:
         from ..rod.inertia_derivatives import planar
         from .planar_recording import PlanarRecording

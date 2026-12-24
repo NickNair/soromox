@@ -1,5 +1,5 @@
 # ruff: noqa: UP018
-"""Analytical inertial force and its JVP for fixed-base PlanarPCS rods.
+"""Analytical inertial force and its JVP for fixed and floating PlanarPCS rods.
 
 The kernels evaluate ``I(q, v, a) = M(q) @ a + C(q, v) @ v + G(q)`` for every
 state and its derivative ``DI[dq, dv, da]`` along ``D`` directions per state.
@@ -42,19 +42,20 @@ import warp as wp
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     planar_left_jacobian_coefficients,
     planar_left_jacobian_derivatives,
+    planar_left_jacobian_second_derivatives,
 )
 from soromox.execution.warp.common.motion_subspace.se2 import (
-    local_motion_directional_derivatives,
-    wrench_projection_directional_derivative,
+    _twist_derivatives_from_coefficients,
 )
 from soromox.execution.warp.common.planar_inertia import planar_momentum_components
 from soromox.execution.warp.common.se2 import (
-    _constant_strain_operators,
+    _inverse_adjoint,
     _left_jacobian_directional_derivative,
     _small_adjoint,
 )
+from soromox.execution.warp.common.so2 import _rotate_vector
 
-from .common import check_arrays, direction_rows
+from .common import direction_rows, prepare_launch
 
 wp.set_module_options({"enable_backward": False})
 
@@ -97,7 +98,9 @@ class PlanarInertialForceAndJVPData:
             last, shape ``(S, P)``.
         masses: Weighted planar inertias of the first M points, shape
             ``(S, M)``.
-        gravity: Gravity in the mount frame, shape ``(1,)``.
+        floating: Whether the first three coordinates describe a moving base.
+        root_wrench: Base wrench in body axes for the rotation derivative.
+        gravity: Gravity in world axes for a moving base or in mount axes, shape ``(1,)``.
         eps: Tolerances for the exponential map and its tangent.
         point_transform: Inverse adjoint from the entrance to every point,
             shape ``(E, S * P)``.
@@ -134,6 +137,8 @@ class PlanarInertialForceAndJVPData:
     reference: wp.array[wp.vec3d]
     points: wp.array2d[wp.float64]
     masses: wp.array2d[wp.mat33d]
+    floating: bool
+    root_wrench: wp.array[wp.vec3d]
     gravity: wp.array[wp.vec3d]
     eps: wp.array[wp.float64]
     point_transform: wp.array2d[wp.mat33d]
@@ -196,11 +201,25 @@ def _projection_map(omega: wp.vec3d, wrench: wp.vec3d, s: wp.float64) -> wp.mat3
     Returns:
         Matrix whose columns are the variations along unit strain directions.
     """
+    # The three columns share the same tangent coefficients and adjoint.
+    z = omega[0]
+    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
+    slopes = planar_left_jacobian_derivatives(z, values)
+    adjoint = _small_adjoint(omega)
+    adjoint_sq = adjoint * adjoint
     result = wp.mat33d()
     for k in range(3):
         unit = wp.vec3d()
         unit[k] = s
-        column = s * wrench_projection_directional_derivative(omega, wrench, unit)
+        dt = _left_jacobian_directional_derivative(
+            adjoint,
+            adjoint_sq,
+            _small_adjoint(unit),
+            wp.float64(2.0) * z * unit[0],
+            values,
+            slopes,
+        )
+        column = s * (wp.transpose(dt) * wrench)
         for row in range(3):
             result[row, k] = column[row]
     return result
@@ -233,13 +252,12 @@ def planar_inertial_state_terms_at(
     omega = s * xi
     omega_dot = s * xi_dot
     omega_ddot = s * _strain(data, data.a, state, segment)
-    # The body tangent and velocity terms are unused here.
-    transform, body_tangent, body_velocity, body_rate = _constant_strain_operators(
-        xi, xi_dot, s, data.eps[0], data.eps[1]
-    )
     z = omega[0]
-    values = planar_left_jacobian_coefficients(z, wp.float64(0.0))
+    cutoff = wp.max(wp.abs(s * data.eps[0]), wp.abs(s * data.eps[1]))
+    values = planar_left_jacobian_coefficients(z, cutoff)
     slopes = planar_left_jacobian_derivatives(z, values)
+    second = planar_left_jacobian_second_derivatives(z, values, slopes, cutoff)
+    transform = _inverse_adjoint(xi, s, values)
     adjoint = _small_adjoint(omega)
     adjoint_sq = adjoint * adjoint
     tangent = (
@@ -261,26 +279,20 @@ def planar_inertial_state_terms_at(
     data.point_state[state, node, _ACCELERATION] = (
         tangent * omega_ddot + tangent_rate * omega_dot
     )
-    pose = wp.mat33d()
     velocity_q = wp.mat33d()
     acceleration_q = wp.mat33d()
-    acceleration_v = wp.mat33d()
-    zero = wp.vec3d()
     for k in range(3):
         unit = wp.vec3d()
         unit[k] = s
-        p, dr, drho = local_motion_directional_derivatives(
-            omega, omega_dot, omega_ddot, unit, zero, zero
-        )
-        rate_p, rate_dr, rate_drho = local_motion_directional_derivatives(
-            omega, omega_dot, omega_ddot, zero, unit, zero
+        dr, dacc, dbias = _twist_derivatives_from_coefficients(
+            omega, omega_dot, omega_ddot, unit, values, slopes, second
         )
         for row in range(3):
-            pose[row, k] = p[row]
             velocity_q[row, k] = dr[row]
-            acceleration_q[row, k] = drho[row]
-            acceleration_v[row, k] = rate_drho[row]
-    data.point_maps[state, node, _POSE] = pose
+            acceleration_q[row, k] = dacc[row] + dbias[row]
+    # The rate varies both factors in Td @ omega_dot.
+    acceleration_v = velocity_q + s * tangent_rate
+    data.point_maps[state, node, _POSE] = s * tangent
     data.point_maps[state, node, _VELOCITY_Q] = velocity_q
     data.point_maps[state, node, _ACCELERATION_Q] = acceleration_q
     data.point_maps[state, node, _ACCELERATION_V] = acceleration_v
@@ -418,6 +430,25 @@ def _project(
 
 
 @wp.func
+def _base_vector(values: wp.array2d[wp.float64], row: int) -> wp.vec3d:
+    """Read the angular and two linear components of a base vector."""
+    return wp.vec3d(values[row, 0], values[row, 1], values[row, 2])
+
+
+@wp.func
+def _rotate(angle: wp.float64, x: wp.vec3d) -> wp.vec3d:
+    """Rotate the linear components of a planar twist or wrench."""
+    linear = _rotate_vector(angle, wp.vec2d(x[1], x[2]))
+    return wp.vec3d(x[0], linear[0], linear[1])
+
+
+@wp.func
+def _spin(rate: wp.float64, x: wp.vec3d) -> wp.vec3d:
+    """Apply the infinitesimal rotation to the linear components."""
+    return wp.vec3d(wp.float64(0.0), -rate * x[2], rate * x[1])
+
+
+@wp.func
 def planar_inertial_state_entrance_sweep_at(
     data: PlanarInertialForceAndJVPData, state: int, unused: int
 ):
@@ -434,6 +465,11 @@ def planar_inertial_state_entrance_sweep_at(
     count = data.points.shape[1]
     velocity = wp.vec3d()
     acceleration = -data.gravity[0]
+    if data.floating:
+        theta = data.q[state, 0]
+        velocity = _rotate(-theta, _base_vector(data.v, state))
+        rotated = _rotate(-theta, _base_vector(data.a, state) - data.gravity[0])
+        acceleration = rotated - _spin(velocity[0], velocity)
     for segment in range(data.points.shape[0]):
         data.entrance_motion[state, segment, 0] = velocity
         data.entrance_motion[state, segment, 1] = acceleration
@@ -523,6 +559,11 @@ def planar_inertial_state_wrench_sweep_at(
             wrench += data.point_force[state, index]
             projected += data.point_projection[state, index]
         _project(data, data.force, state, segment, projected)
+    if data.floating:
+        data.root_wrench[state] = wrench
+        world = _rotate(data.q[state, 0], wrench)
+        for k in range(3):
+            data.force[state, k] = world[k]
 
 
 @wp.func
@@ -544,6 +585,20 @@ def planar_inertial_direction_entrance_sweep_at(
     # A fixed base has no motion variation.
     velocity_direction = wp.vec3d()
     acceleration_direction = wp.vec3d()
+    if data.floating:
+        theta = data.q[state, 0]
+        angle = data.dq[row, 0]
+        velocity = data.entrance_motion[state, 0, 0]
+        rotated = data.entrance_motion[state, 0, 1] + _spin(velocity[0], velocity)
+        velocity_direction = _rotate(-theta, _base_vector(data.dv, row)) - _spin(
+            angle, velocity
+        )
+        acceleration_direction = (
+            _rotate(-theta, _base_vector(data.da, row))
+            - _spin(angle, rotated)
+            - _spin(velocity_direction[0], velocity)
+            - _spin(velocity[0], velocity_direction)
+        )
     for segment in range(data.points.shape[0]):
         data.entrance_directions[row, segment, 0] = velocity_direction
         data.entrance_directions[row, segment, 1] = acceleration_direction
@@ -679,6 +734,13 @@ def planar_inertial_direction_wrench_sweep_at(
             wrench_direction += data.point_force_directions[row, index]
             projected += data.point_projection_directions[row, index]
         _project(data, data.force_jvp, row, segment, projected)
+    if data.floating:
+        world = _rotate(
+            data.q[state, 0],
+            wrench_direction + _spin(data.dq[row, 0], data.root_wrench[state]),
+        )
+        for k in range(3):
+            data.force_jvp[row, k] = world[k]
 
 
 @wp.kernel(enable_backward=False)
@@ -742,7 +804,7 @@ def prepare_inertial_force_and_jvp(
     """Allocate the planar inertial JVP workspace on the recording constants.
 
     Args:
-        recording: Fixed-base planar recording, which owns the coordinate maps,
+        recording: Planar recording, which owns the coordinate maps,
             quadrature and weighted inertias of the Jet path.
         batch_size: Number of states.
         device: Target Warp device.
@@ -758,7 +820,12 @@ def prepare_inertial_force_and_jvp(
     nodes = segments * count
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
+    if wp.get_device(recording.device) != device:
+        raise ValueError("Recording and launch must use the same device")
     data = PlanarInertialForceAndJVPData()
+    data.floating = recording.floating
+    if data.floating:
+        data.root_wrench = wp.empty(batch_size, dtype=wp.vec3d, device=device)
     for name in (
         "indices",
         "scales",
@@ -795,42 +862,8 @@ def prepare_inertial_force_and_jvp(
         (planar_inertial_direction_wrench_sweep_kernel, (rows, 1)),
     )
 
-    state_shape = (batch_size, recording.active.shape[0])
-    direction_shape = (rows, state_shape[1])
-
-    def launch(q, v, a, dq, dv, da, outputs):
-        """Write the inertial force and its variation along every direction.
-
-        Args:
-            q: Configurations.
-            v: Velocities.
-            a: Accelerations.
-            dq: Configuration directions, grouped by state.
-            dv: Velocity directions, grouped by state.
-            da: Acceleration directions, grouped by state.
-            outputs: Inertial force and force variation arrays.
-
-        Returns:
-            None. Writes both output arrays.
-        """
-        check_arrays(
-            q,
-            v,
-            a,
-            dq,
-            dv,
-            da,
-            outputs,
-            state_shape=state_shape,
-            direction_shape=direction_shape,
-            device=device,
-        )
-        data.q, data.v, data.a, data.dq, data.dv, data.da = q, v, a, dq, dv, da
-        data.force, data.force_jvp = outputs
-        for kernel, dim in stages:
-            wp.launch(kernel, dim=dim, inputs=[data], device=device)
-
-    return launch
+    nv = recording.active.shape[0]
+    return prepare_launch(data, stages, device, batch_size, rows, nv, nv)
 
 
 __all__ = [

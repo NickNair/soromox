@@ -17,6 +17,7 @@ from soromox.execution.warp.derivative_method import (
     DerivativeMethod,
     derivative_method_code,
 )
+from soromox.execution.warp.rod.jets.inertia import InverseDynamicsJVP
 
 
 def _design(model, device):
@@ -251,8 +252,9 @@ def test_inverse_dynamics_jvp_matches_jax(rod_jvp_case, physical, native_warp_de
         "da": wp.array(da, device=native_warp_device),
         "parameters": parameters,
     }
-    analytical = dyn.prepare_inverse_dynamics_jvp(
-        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    # Exercise the local analytical rule composed with Jet design directions.
+    analytical = InverseDynamicsJVP(
+        dyn, dq.shape[0], derivative_method=DerivativeMethod.ANALYTICAL
     )
     jets = dyn.prepare_inverse_dynamics_jvp(directions=directions)
     effort, d_effort = analytical(*state, **directions_wp)
@@ -616,7 +618,7 @@ def test_derivative_method_survives_design_binding(
     dq, dv, da = (wp.array(x[-directions:], device=device) for x in tangents)
     options = {"directions": directions, "derivative_method": derivative_method}
     terms = dyn.prepare_jvp(**options)
-    inverse = dyn.prepare_inverse_dynamics_jvp(**options)
+    inverse = InverseDynamicsJVP(dyn, directions, derivative_method=derivative_method)
     solve = dyn.prepare_acceleration_jvp(**options)
     plans = (terms.kernel, inverse.project, solve._residual)
     expected = derivative_method_code(derivative_method)
@@ -725,3 +727,14 @@ def test_bound_operations(request, family, native_warp_device):
     f, df = inverse(q, v, a, da=da, dparameters=rows)
     assert_allclose(f.numpy(), w.numpy(), atol=1e-7)
     assert_allclose(df.numpy(), 0, atol=1e-7)
+
+
+def test_analytical_inverse_rejects_bound_design(make_pcs_model, native_warp_device):
+    """Reject designs whose updates the analytical workspace cannot track."""
+    model = make_pcs_model("jax")
+    design = _design(model, native_warp_device)
+    dyn = WarpEvaluator(
+        model, device=native_warp_device, batch_size=1, design_parameters=design
+    ).dynamics()
+    with pytest.raises(NotImplementedError, match="bound design"):
+        dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)

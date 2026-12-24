@@ -37,6 +37,7 @@ from .recording.dynamics import (
 )
 from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
 from .recording.vjp import DynamicsVJP
+from .rod.inertia_derivatives.common import AnalyticalInverseDynamicsJVP
 from .rod.jets import (
     DynamicsJVP,
     J,
@@ -576,24 +577,30 @@ class DynamicsEvaluator:
         *,
         directions: int = 1,
         derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
-    ) -> InverseDynamicsJVP:
+    ) -> InverseDynamicsJVP | AnalyticalInverseDynamicsJVP:
         """Prepare the effort for a prescribed acceleration and its derivative.
 
         Args:
             directions: Consecutive seed rows per state.
-            derivative_method: Internal selection of the local motion rule.
+            derivative_method: AUTODIFF uses Jets. ANALYTICAL uses the complete
+                inertial force recurrence for fixed or floating rods with a
+                fixed strain basis and fixed physical parameters.
 
         Returns:
             A callable accepting q, v, a and keyword directions dq, dv and da.
             It returns M a + bias + gravity and its directions in reusable arrays.
             Supply passive_force and dpassive_force to include passive effort
             as in model.inverse_dynamics.
+
+        Raises:
+            NotImplementedError: Analytical requests with nonlinear strain or
+                design parameters. Per-call physical inputs fail at binding.
         """
-        return InverseDynamicsJVP(
-            self,
-            self._direction_rows(directions),
-            derivative_method=DerivativeMethod(derivative_method),
-        )
+        rows = self._direction_rows(directions)
+        derivative_method = DerivativeMethod(derivative_method)
+        if derivative_method is DerivativeMethod.ANALYTICAL:
+            return AnalyticalInverseDynamicsJVP(self.owner, directions)
+        return InverseDynamicsJVP(self, rows, derivative_method=derivative_method)
 
     def prepare_kinetic_energy_jvp(
         self,
