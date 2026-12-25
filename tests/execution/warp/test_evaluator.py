@@ -30,6 +30,10 @@ from soromox.execution.warp.rod.inverse_dynamics import (
     JetInverseDynamicsJVP,
     prepare_inertial_force_and_jvp,
 )
+from soromox.execution.warp.rod.jets.acceleration import (
+    AccelerationJVP,
+    AnalyticalAccelerationJVP,
+)
 from soromox.execution.warp.rod.operands import PlanarRodOperands
 from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
 
@@ -278,6 +282,13 @@ def test_acceleration_jvp(
     rng = np.random.default_rng(137)
     dyn = WarpEvaluator(model, device=device, batch_size=states).dynamics()
     solve = dyn.prepare_acceleration_jvp(directions=directions)
+    analytical = (
+        None
+        if family == "sigmoid"
+        else dyn.prepare_acceleration_jvp(
+            directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+        )
+    )
     inverse = dyn.prepare_inverse_dynamics_jvp(directions=directions)
     action = dyn.prepare_inertia_action_jvp(directions=directions)
     energy = dyn.prepare_kinetic_energy_jvp(directions=directions)
@@ -331,6 +342,17 @@ def test_acceleration_jvp(
         )
         expected = reference(q, v, force)
         assert_allclose(a.numpy(), expected, rtol=2e-7, atol=1e-7)
+        if analytical is not None:
+            # The recurrence and the Jet residual share the factorization.
+            a_full, da_full = analytical(
+                *state[:2],
+                dq=state[2],
+                dv=state[3],
+                applied_force=applied_force,
+                dapplied_force=dapplied_force,
+            )
+            assert_allclose(a_full.numpy(), a.numpy(), rtol=1e-10, atol=1e-12)
+            assert_allclose(da_full.numpy(), da.numpy(), rtol=1e-10, atol=1e-10)
         values, dots = full(*state[:2], dq=state[2], dv=state[3])
         # A prescribed acceleration must recover both the applied force
         # and its derivative, including each state's force-only direction.
@@ -762,6 +784,96 @@ def test_prepared_analytical_jvp_tracks_new_inputs(rod_jvp_case, native_warp_dev
             output.zero_()
         wp.capture_launch(capture.graph)
         check(outputs, buffers)
+
+
+def test_prepared_analytical_acceleration_jvp_tracks_new_inputs(
+    rod_jvp_case, native_warp_device
+):
+    """Check changed values, replaced arrays, omitted seeds and CUDA replay.
+
+    Args:
+        rod_jvp_case: Rod and states for the forward dynamics JVPs.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Each result matches a fresh Jet solve.
+    """
+    model, states, _ = rod_jvp_case
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=len(states[0])).dynamics()
+    if getattr(model, "_uses_fixed_strain_basis", True):
+        solve = dyn.prepare_acceleration_jvp(
+            derivative_method=DerivativeMethod.ANALYTICAL
+        )
+        assert isinstance(solve, AnalyticalAccelerationJVP)
+    else:
+        # Nonlinear fields can use the local rule inside Jets.
+        solve = AccelerationJVP(dyn, derivative_method=DerivativeMethod.ANALYTICAL)
+    rng = np.random.default_rng(41)
+
+    def inputs(shift):
+        """Rotate the batch to keep poses valid and draw fresh directions."""
+        q, v, _ = (np.roll(x, shift, axis=0) for x in states)
+        force = rng.normal(size=v.shape)
+        return [
+            wp.array(x, device=device)
+            for x in (q, v, force, *(rng.normal(size=x.shape) for x in (q, v, v)))
+        ]
+
+    def check(outputs, buffers):
+        """Compare both outputs against autodiff with explicit seeds."""
+        q, v, force, dq, dv, dforce = buffers
+        jets = dyn.prepare_acceleration_jvp()
+        reference = jets(q, v, dq=dq, dv=dv, applied_force=force, dapplied_force=dforce)
+        for got, want in zip(outputs, reference, strict=True):
+            assert_allclose(got.numpy(), want.numpy(), rtol=1e-10, atol=1e-10)
+
+    def evaluate(q, v, force, dq=None, dv=None, dforce=None):
+        """Reuse the same analytical operation across calls."""
+        return solve(q, v, dq=dq, dv=dv, applied_force=force, dapplied_force=dforce)
+
+    buffers = inputs(0)
+    check(evaluate(*buffers), buffers)
+    for buffer, x in zip(buffers, inputs(1), strict=True):
+        wp.copy(buffer, x)
+    check(evaluate(*buffers), buffers)
+    replaced = inputs(2)
+    check(evaluate(*replaced), replaced)
+    zeros = [wp.zeros_like(x) for x in replaced[3:]]
+    check(evaluate(*replaced[:3]), [*replaced[:3], *zeros])
+
+    if device.is_cuda:
+        evaluate(*buffers)
+        with wp.ScopedCapture(device=device) as capture:
+            outputs = evaluate(*buffers)
+        for buffer, x in zip(buffers, inputs(1), strict=True):
+            wp.copy(buffer, x)
+        for output in outputs:
+            output.zero_()
+        wp.capture_launch(capture.graph)
+        check(outputs, buffers)
+
+
+def test_analytical_acceleration_jvp_rejects_physical_inputs(
+    make_pcs_model, native_warp_device
+):
+    """Reject per-call physical inputs that the recurrence holds fixed.
+
+    Args:
+        make_pcs_model: Spatial PCS model factory.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. The analytical solve fails before launching.
+    """
+    model = make_pcs_model("jax")
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=1).dynamics()
+    solve = dyn.prepare_acceleration_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+    q = wp.zeros((1, model.num_coordinates), dtype=wp.float64, device=device)
+    v = wp.zeros((1, model.num_velocities), dtype=wp.float64, device=device)
+    with pytest.raises(NotImplementedError, match="physical parameters"):
+        solve(q, v, applied_force=v, dparameters=[{}])
 
 
 @pytest.mark.parametrize(

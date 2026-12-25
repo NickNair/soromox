@@ -590,6 +590,8 @@ def test_inertial_force_and_jvp_reject_unsupported_models(
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
         dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        dyn.prepare_acceleration_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
         gvs_launches.inertial_force_and_jvp(model, 1, device)
     operands = dynamics_operands(model, device)
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
