@@ -41,12 +41,12 @@ from .rod import inverse_dynamics
 from .rod.jets import (
     DynamicsJVP,
     J,
+    acceleration,
     planar_samples,
     spatial_samples,
 )
 from .rod.jets import planar as planar_jets
 from .rod.jets import spatial as spatial_jets
-from .rod.jets.acceleration import AccelerationJVP
 from .rod.jets.inertia import InertiaActionJVP, KineticEnergyJVP
 
 if TYPE_CHECKING:
@@ -632,7 +632,7 @@ class DynamicsEvaluator:
         *,
         directions: int = 1,
         derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
-    ) -> AccelerationJVP:
+    ) -> acceleration.AccelerationJVP | acceleration.AnalyticalAccelerationJVP:
         """Prepare forward dynamics and its derivatives for a dense batch.
 
         Call the result with ``q, v`` and keyword directions ``dq, dv``
@@ -644,15 +644,21 @@ class DynamicsEvaluator:
         Args:
             directions: Consecutive seed rows per state, shared by the state and
                 applied force tangents.
-            derivative_method: Internal selection of the local motion rule.
+            derivative_method: AUTODIFF uses Jets. ANALYTICAL differentiates
+                the inertial force with the complete recurrence for fixed or
+                floating rods with a fixed strain basis and fixed physical
+                parameters, and reuses the mass matrix factorization.
 
         Returns:
             A callable returning acceleration per state and its variation per
             direction. Its two output arrays are reused on subsequent calls.
+
+        Raises:
+            NotImplementedError: Analytical requests with nonlinear strain or
+                design parameters. Per-call physical inputs fail at binding.
         """
-        rows = self._direction_rows(directions)
-        return AccelerationJVP(
-            self, rows, derivative_method=DerivativeMethod(derivative_method)
+        return acceleration.prepare_acceleration_jvp(
+            self, directions=directions, derivative_method=derivative_method
         )
 
     def _prepare_jvp(

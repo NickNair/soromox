@@ -4,6 +4,7 @@ import warp as wp
 
 from ...common.buffers import _check_array, _require_forward_mode
 from ...common.linear_solve import cholesky_solve_at
+from ...derivative_method import DerivativeMethod
 from ...design.directions import PhysicalDirections
 from .common import InertiaAction, LaunchInput
 
@@ -203,43 +204,38 @@ def _solve_acceleration_tangent(
     _solve_cholesky_row(factor, state, result, row)
 
 
-class AccelerationJVP:
-    """Prepared forward dynamics for a dense batch with shared model properties."""
+class _AccelerationSolve:
+    """Factor the mass matrix and solve for acceleration in reusable buffers."""
 
-    def __init__(self, dynamics, rows, *, derivative_method):
-        """Allocate factors per state and residual vectors per direction.
+    def __init__(self, terms, states, n, device):
+        """Allocate the factors and record the primal solve.
 
         Args:
-            dynamics: Prepared dynamics evaluator for a single rod model.
-            rows: Total number of derivative rows across all states.
-            derivative_method: Local motion rule for the acceleration residual.
+            terms: Dynamics terms read by the solve.
+            states: Number of states.
+            n: Number of generalized velocities.
+            device: Target Warp device.
 
         Returns:
-            None. Binds the workspaces for repeated solves.
+            None. Binds the applied force at each call.
         """
-        device = dynamics.owner.device
-        self.directions = PhysicalDirections(dynamics.owner, rows // dynamics._q[0])
-        self._terms = dynamics.allocate_outputs()
-        states, n = dynamics._v
-        self._factor = wp.empty((states, n, n), dtype=wp.float64, device=device)
-        self._value = wp.empty((states, n), dtype=wp.float64, device=device)
-        self._tangent = wp.empty((rows, n), dtype=wp.float64, device=device)
-        planar = dynamics.owner.model.is_planar
+        self.factor = wp.empty((states, n, n), dtype=wp.float64, device=device)
+        self.value = wp.empty((states, n), dtype=wp.float64, device=device)
         args = [
             None,
-            self._terms.inertia,
-            self._terms.bias,
-            self._terms.gravity,
-            self._factor,
-            self._value,
+            terms.inertia,
+            terms.bias,
+            terms.gravity,
+            self.factor,
+            self.value,
             None,
             None,
         ]
         if device.is_cuda:
-            self._rhs = wp.empty_like(self._value)
-            self._workspace = wp.empty_like(self._value)
+            self._rhs = wp.empty_like(self.value)
+            self._workspace = wp.empty_like(self.value)
             self._status = wp.empty(states, dtype=wp.int32, device=device)
-            self._primal = wp.launch_tiled(
+            self.launch = wp.launch_tiled(
                 _cooperative_acceleration,
                 dim=states,
                 inputs=[*args, self._rhs, self._workspace, self._status],
@@ -248,9 +244,39 @@ class AccelerationJVP:
                 record_cmd=True,
             )
         else:
-            self._primal = wp.launch(
+            self.launch = wp.launch(
                 _acceleration, states, args, device=device, record_cmd=True
             )
+        self.force = LaunchInput(self.launch, 0)
+
+
+class AccelerationJVP:
+    """Prepared forward dynamics for a dense batch with shared model properties."""
+
+    def __init__(
+        self, dynamics, *, directions=1, derivative_method=DerivativeMethod.AUTODIFF
+    ):
+        """Allocate factors per state and residual vectors per direction.
+
+        Args:
+            dynamics: Prepared dynamics evaluator for a single rod model.
+            directions: Consecutive seed rows per state.
+            derivative_method: Local motion rule for the acceleration residual.
+
+        Returns:
+            None. Binds the workspaces for repeated solves.
+        """
+        rows = dynamics._direction_rows(directions)
+        device = dynamics.owner.device
+        self.directions = PhysicalDirections(dynamics.owner, directions)
+        self._terms = dynamics.allocate_outputs()
+        states, n = dynamics._v
+        solve = _AccelerationSolve(self._terms, states, n, device)
+        self._factor = solve.factor
+        self._value = solve.value
+        self._primal = solve.launch
+        self._tangent = wp.empty((rows, n), dtype=wp.float64, device=device)
+        planar = dynamics.owner.model.is_planar
         # All directions for a state share its acceleration and factorization.
         action = InertiaAction()
         action.vector = self._value
@@ -277,7 +303,7 @@ class AccelerationJVP:
             record_cmd=True,
         )
 
-        self._force = LaunchInput(self._primal, 0)
+        self._force = solve.force
         self._dforce = LaunchInput(self._push, 0)
 
     def __call__(
@@ -326,3 +352,137 @@ class AccelerationJVP:
         self._dforce.bind(dapplied_force)
         self._push.launch()
         return self._value, self._tangent
+
+
+class AnalyticalAccelerationJVP:
+    """Differentiate forward dynamics with the analytical inertial force recurrence."""
+
+    def __init__(self, dynamics, *, directions=1):
+        """Prepare the primal solve, the recurrence and the directional solves.
+
+        Args:
+            dynamics: Prepared dynamics evaluator for a single rod model.
+            directions: Consecutive seed rows per state.
+
+        Returns:
+            None. Binds the workspaces for repeated solves.
+
+        Raises:
+            NotImplementedError: For bound design parameters or a strain field
+                the recurrence does not support.
+        """
+        rows = dynamics._direction_rows(directions)
+        owner = dynamics.owner
+        if owner.design_parameters is not None:
+            raise NotImplementedError(
+                "The analytical acceleration JVP does not support bound design parameters"
+            )
+        device = owner.device
+        states, n = dynamics._v
+        self._dynamics = dynamics
+        self._terms = dynamics.allocate_outputs()
+        solve = _AccelerationSolve(self._terms, states, n, device)
+        self._value = solve.value
+        self._primal = solve.launch
+        self._force = solve.force
+        self._recurrence = owner._launches.inertial_force_and_jvp(
+            owner.model, states, device, directions=directions
+        )
+        # The recurrence evaluates DI[dq, dv, 0] at the solved acceleration.
+        self._effort = (
+            wp.empty((states, n), dtype=wp.float64, device=device),
+            wp.empty((rows, n), dtype=wp.float64, device=device),
+        )
+        self._zero_v = wp.zeros((rows, n), dtype=wp.float64, device=device)
+        nq = dynamics._q[1]
+        self._zero_q = (
+            self._zero_v
+            if nq == n
+            else wp.zeros((rows, nq), dtype=wp.float64, device=device)
+        )
+        self._tangent = wp.empty((rows, n), dtype=wp.float64, device=device)
+        self._push = wp.launch(
+            _solve_acceleration_tangent,
+            rows,
+            [None, self._effort[1], None, solve.factor, self._tangent],
+            device=device,
+            block_dim=32 if device.is_cuda else None,
+            record_cmd=True,
+        )
+        self._dforce = LaunchInput(self._push, 0)
+
+    def __call__(
+        self,
+        q,
+        v,
+        *,
+        dq=None,
+        dv=None,
+        applied_force,
+        dapplied_force=None,
+        parameters=None,
+        dparameters=None,
+    ):
+        """Evaluate acceleration and its directions with fixed physical inputs.
+
+        Args:
+            q: Configurations shaped (E, Nq).
+            v: Velocities shaped (E, Nv).
+            dq: Configuration directions, (E * D, Nq), zero if omitted.
+            dv: Velocity directions, (E * D, Nv), zero if omitted.
+            applied_force: Actuation plus external force minus passive force, (E, Nv).
+            dapplied_force: Total directions of the applied force, including
+                state dependence, (E * D, Nv). Omit for a constant force.
+            parameters: Unsupported physical operands.
+            dparameters: Unsupported physical directions.
+
+        Returns:
+            Reusable FP64 acceleration (E, Nv) and tangent (E * D, Nv) arrays.
+            Directions for each state are consecutive.
+        """
+        _require_forward_mode()
+        if parameters is not None or dparameters is not None:
+            raise NotImplementedError(
+                "The analytical acceleration JVP does not support physical parameters or directions"
+            )
+        device = self._value.device
+        _check_array(applied_force, self._value.shape, device)
+        if dapplied_force is None:
+            dapplied_force = self._zero_v
+        _check_array(dapplied_force, self._tangent.shape, device)
+        self._dynamics._launch_into(q, v, self._terms)
+        self._force.bind(applied_force)
+        self._primal.launch()
+        self._recurrence(
+            q,
+            v,
+            self._value,
+            self._zero_q if dq is None else dq,
+            self._zero_v if dv is None else dv,
+            self._zero_v,
+            self._effort,
+        )
+        self._dforce.bind(dapplied_force)
+        self._push.launch()
+        return self._value, self._tangent
+
+
+def prepare_acceleration_jvp(
+    dynamics,
+    *,
+    directions: int = 1,
+    derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
+) -> AccelerationJVP | AnalyticalAccelerationJVP:
+    """Select the derivative method once for a prepared forward dynamics call.
+
+    Args:
+        dynamics: Dense rod dynamics evaluator.
+        directions: Consecutive seed rows per state.
+        derivative_method: Use Warp Jets or the analytical inertial force JVP.
+
+    Returns:
+        A callable returning acceleration and its directions in reusable arrays.
+    """
+    if DerivativeMethod(derivative_method) is DerivativeMethod.ANALYTICAL:
+        return AnalyticalAccelerationJVP(dynamics, directions=directions)
+    return AccelerationJVP(dynamics, directions=directions)

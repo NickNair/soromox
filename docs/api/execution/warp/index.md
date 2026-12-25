@@ -150,9 +150,10 @@ and its derivative as `dpassive_force`. Each omitted term contributes zero.
 Products, energies, accelerations and forces have one value per state and
 one derivative per direction.
 
-The inverse dynamics JVP uses Warp Jets by default. For a fixed strain basis and
-fixed physical parameters, pass `derivative_method="analytical"` to
-`prepare_inverse_dynamics_jvp` on an evaluator without a bound design.
+The inverse dynamics and acceleration JVPs use Warp Jets by default. For a
+fixed strain basis and fixed physical parameters, pass
+`derivative_method="analytical"` to `prepare_inverse_dynamics_jvp` or
+`prepare_acceleration_jvp` on an evaluator without a bound design.
 This works with fixed and floating bases. For a floating spatial base,
 include all four quaternion components in `dq`.
 
