@@ -27,6 +27,10 @@ else:
         AnalyticalInverseDynamicsJVP,
         JetInverseDynamicsJVP,
     )
+    from soromox.execution.warp.rod.jets.acceleration import (
+        AccelerationJVP,
+        AnalyticalAccelerationJVP,
+    )
 
 
 def assert_backend_equivalence(
@@ -272,7 +276,107 @@ def assert_inverse_dynamics_jvp(model, device, *, check_curvature=False):
     )
 
 
+def assert_acceleration_jvp(model, device, *, check_curvature=False):
+    """Compare both acceleration methods with JAX and check the force columns.
+
+    The applied force plays the role of the prescribed acceleration in the
+    inverse dynamics samples, so the force seeds are the acceleration seeds.
+
+    Args:
+        model: Fixed or floating PlanarPCS, PCS or GVS.
+        device: Warp device.
+        check_curvature: Include a straight state and a large rotation.
+
+    Returns:
+        None. Checks every state and direction, including the zero seed.
+    """
+
+    def acceleration(q, v, force):
+        m, c, g = model._assemble_dynamics_terms(q, v)
+        return jnp.linalg.solve(m, force - c - g)
+
+    n, nq = model.num_velocities, model.num_coordinates
+    seeds = (6, 7) if model.is_planar else (3, 4)
+    samples = [inertial_directions(n, seed, nq) for seed in seeds]
+    if check_curvature:
+        samples[0][0][:] = 0.0
+        samples[1][0][0] = 4.2
+    inputs = tuple(
+        np.stack(x) if i < 3 else np.concatenate(x)
+        for i, x in enumerate(zip(*samples, strict=True))
+    )
+    q, v, force, dq, dv, dforce = (
+        wp.array(x, dtype=wp.float64, device=device) for x in inputs
+    )
+    states = len(samples)
+    directions = dq.shape[0] // states
+    dyn = WarpEvaluator(model, device=device, batch_size=states).dynamics()
+    analytical = dyn.prepare_acceleration_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    assert isinstance(analytical, AnalyticalAccelerationJVP)
+    results = [
+        tuple(
+            x.numpy().copy()
+            for x in solve(
+                q, v, dq=dq, dv=dv, applied_force=force, dapplied_force=dforce
+            )
+        )
+        for solve in (
+            analytical,
+            dyn.prepare_acceleration_jvp(directions=directions),
+            AccelerationJVP(
+                dyn,
+                directions=directions,
+                derivative_method=DerivativeMethod.ANALYTICAL,
+            ),
+        )
+    ]
+
+    def close(actual, expected, tolerance):
+        """Compare relative to the largest entry.
+
+        Light floating rods have ill-conditioned mass matrices, so entries
+        formed by cancellation differ by rounding of the solve.
+        """
+        scale = max(np.abs(expected).max(), 1.0)
+        assert_allclose(actual, expected, rtol=0.0, atol=tolerance * scale)
+
+    a, da = results[0]
+    for value, tangent in results[1:]:
+        close(a, value, 1e-12)
+        close(da, tangent, 1e-12)
+    for e, (qe, ve, fe, dqe, dve, dfe) in enumerate(samples):
+        x = tuple(jnp.asarray(value) for value in (qe, ve, fe))
+        jvp = da[e * directions : (e + 1) * directions]
+        with custom_jvp_mode(False):
+            mass = np.asarray(model._assemble_dynamics_terms(x[0], x[1])[0])
+            autodiff = jax.vmap(
+                lambda d, e, f, x=x: jax.jvp(acceleration, x, (d, e, f))[1]
+            )(*(jnp.asarray(d) for d in (dqe, dve, dfe)))
+            value = acceleration(*x)
+        close(a[e], np.asarray(value), 1e-11)
+        close(jvp, np.asarray(autodiff), 1e-10)
+        # Unit force seeds give the inverse mass matrix columns.
+        start = nq + n
+        assert_allclose(mass @ jvp[start : start + n].T, np.eye(n), atol=1e-10)
+        assert not jvp[-1].any()
+
+    # Shared state terms equal one independent state per direction.
+    alone = one_direction_per_world(*samples[0])
+    single = WarpEvaluator(model, device=device, batch_size=directions).dynamics()
+    solve = single.prepare_acceleration_jvp(
+        derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    q1, v1, f1, dq1, dv1, df1 = (
+        wp.array(x, dtype=wp.float64, device=device) for x in alone
+    )
+    _, tangent = solve(q1, v1, dq=dq1, dv=dv1, applied_force=f1, dapplied_force=df1)
+    close(tangent.numpy(), da[:directions], 1e-12)
+
+
 __all__ = [
+    "assert_acceleration_jvp",
     "assert_backend_equivalence",
     "assert_inverse_dynamics_jvp",
     "inertial_directions",

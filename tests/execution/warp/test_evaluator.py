@@ -415,44 +415,51 @@ def test_acceleration_jvp(
     # Exchange the first and last directions in each world. PlanarPCS
     # projects the first with the mass matrix and all others after the solve.
     reordered = np.arange(rows).reshape(states, directions)[:, [-1, 0]].ravel()
-    pair = dyn.prepare_acceleration_jvp(directions=2)
-    pair_a, pair_da = pair(
-        *state[:2],
-        dq=array(dq[reordered]),
-        dv=array(dv[reordered]),
-        applied_force=applied_force,
-        dapplied_force=array(df[reordered]),
-    )
-    assert_allclose(pair_a.numpy(), a.numpy(), rtol=2e-8, atol=2e-8)
-    assert_allclose(pair_da.numpy(), da.numpy()[reordered], rtol=2e-8, atol=2e-8)
+    methods = [DerivativeMethod.AUTODIFF]
+    if analytical is not None:
+        methods.append(DerivativeMethod.ANALYTICAL)
+    for method in methods:
+        pair = dyn.prepare_acceleration_jvp(directions=2, derivative_method=method)
+        pair_a, pair_da = pair(
+            *state[:2],
+            dq=array(dq[reordered]),
+            dv=array(dv[reordered]),
+            applied_force=applied_force,
+            dapplied_force=array(df[reordered]),
+        )
+        assert_allclose(pair_a.numpy(), a.numpy(), rtol=2e-8, atol=2e-8)
+        assert_allclose(pair_da.numpy(), da.numpy()[reordered], rtol=2e-8, atol=2e-8)
 
-    # Default one-direction calls use one row per state throughout.
-    single = dyn.prepare_acceleration_jvp()
-    single_a, single_da = single(
-        *state[:2],
-        dq=array(dq[idx]),
-        dv=array(dv[idx]),
-        applied_force=applied_force,
-        dapplied_force=array(df[idx]),
-    )
-    assert_allclose(single_a.numpy(), a.numpy(), rtol=2e-8, atol=2e-8)
-    assert_allclose(single_da.numpy(), da.numpy()[idx], rtol=2e-8, atol=2e-8)
-    with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
-        solve(
+        # Default one-direction calls use one row per state throughout.
+        single = dyn.prepare_acceleration_jvp(derivative_method=method)
+        single_a, single_da = single(
             *state[:2],
-            dq=state[2],
-            dv=state[3],
+            dq=array(dq[idx]),
+            dv=array(dv[idx]),
             applied_force=applied_force,
-            dapplied_force=dapplied_force,
+            dapplied_force=array(df[idx]),
         )
-    with pytest.raises(ValueError, match="FP64"):
-        solve(
-            *state[:2],
-            dq=state[2],
-            dv=state[3],
-            applied_force=applied_force,
-            dapplied_force=applied_force,
-        )
+        assert_allclose(single_a.numpy(), a.numpy(), rtol=2e-8, atol=2e-8)
+        assert_allclose(single_da.numpy(), da.numpy()[idx], rtol=2e-8, atol=2e-8)
+    for prepared in (solve, analytical):
+        if prepared is None:
+            continue
+        with wp.Tape(), pytest.raises(RuntimeError, match="tape"):
+            prepared(
+                *state[:2],
+                dq=state[2],
+                dv=state[3],
+                applied_force=applied_force,
+                dapplied_force=dapplied_force,
+            )
+        with pytest.raises(ValueError, match="FP64"):
+            prepared(
+                *state[:2],
+                dq=state[2],
+                dv=state[3],
+                applied_force=applied_force,
+                dapplied_force=applied_force,
+            )
 
 
 @pytest.mark.parametrize("factory", ["make_planar_pcs_model", "make_pcs_model"])
