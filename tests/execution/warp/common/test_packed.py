@@ -7,7 +7,10 @@ import numpy as np
 import pytest
 import warp as wp
 
-from soromox.execution.warp.common.linear_solve import CholeskySolveData
+from soromox.execution.warp.common.linear_solve import (
+    CholeskySolveData,
+    solve_cholesky_row,
+)
 from soromox.execution.warp.gvs.cell import (
     homogeneous_cell_terms_kernel,
     packed_cell_terms_kernel,
@@ -115,6 +118,38 @@ def test_packed_cells() -> None:
                     )
                 else:
                     np.testing.assert_array_equal(actual, ref)
+
+
+@wp.kernel(enable_backward=False)
+def _solve_rows(factor: wp.array3d[wp.float64], rhs: wp.array2d[wp.float64]):
+    row = wp.tid()
+    directions = rhs.shape[0] // factor.shape[0]
+    solve_cholesky_row(factor, row // directions, rhs, row)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6, 7, 8, 13, 48, 96])
+def test_cholesky_rows(width, native_warp_device):
+    """Check full blocks and partial blocks with multiple directions per state."""
+    rng = np.random.default_rng(width)
+    batch_size, directions = 3, 5
+    a = rng.normal(size=(batch_size, width, width))
+    matrix = a @ a.swapaxes(1, 2) + np.eye(width)
+    factor = np.linalg.cholesky(matrix)
+    # Only the lower triangle belongs to the factor.
+    factor[:, *np.triu_indices(width, 1)] = np.nan
+    rhs = rng.normal(size=(batch_size, directions, width))
+    expected = np.linalg.solve(matrix, rhs.swapaxes(1, 2)).swapaxes(1, 2)
+    device = native_warp_device
+    result = wp.array(rhs.reshape(-1, width), device=device)
+    wp.launch(
+        _solve_rows,
+        batch_size * directions,
+        [wp.array(factor, device=device), result],
+        device=device,
+    )
+    np.testing.assert_allclose(
+        result.numpy().reshape(rhs.shape), expected, rtol=1e-12, atol=1e-13
+    )
 
 
 @pytest.mark.skipif(

@@ -674,10 +674,11 @@ def test_inverse_dynamics_jvp_optional_inputs(
                 inverse(q, v, a, **{name: object()})
 
 
+@pytest.mark.parametrize("single_direction", [False, True])
 def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
-    fixed_basis_rod, native_warp_device
+    fixed_basis_rod, native_warp_device, single_direction
 ):
-    """Replay the low-level multi-direction launch with updated and replaced arrays."""
+    """Replay single and shared state sweeps with updated and replaced arrays."""
     model = fixed_basis_rod
     device = native_warp_device
     family = gvs_launches if isinstance(model, GVS) else pcs_launches
@@ -688,12 +689,15 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
 
     def inputs(sample: tuple[np.ndarray, ...]) -> list[np.ndarray]:
         q, v, a, dq, dv, da = sample
+        if single_direction:
+            # Use a mixed direction with nonzero configuration, velocity and acceleration seeds.
+            return [q[None], v[None], a[None], dq[-2:-1], dv[-2:-1], da[-2:-1]]
         return [q[None], v[None], a[None], dq, dv, da]
 
     def array(x: np.ndarray) -> wp.array:
         return wp.array(x, dtype=wp.float64, device=device)
 
-    rows = samples[0][3].shape[0]
+    rows = inputs(samples[0])[3].shape[0]
     launch = family.inertial_force_and_jvp(model, 1, device, directions=rows)
     outputs = (
         wp.empty((1, n), dtype=wp.float64, device=device),

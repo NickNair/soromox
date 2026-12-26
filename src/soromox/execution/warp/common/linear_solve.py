@@ -1,9 +1,9 @@
 # ruff: noqa: UP018
 """FP64 SPD solves with explicit per-world indexing.
 
-One 32-thread block factors a system. Each dot product keeps scalar accumulation
-order. Status is one when a pivot is floored; zero otherwise. Callers select this
-low-level forward solve explicitly. The public JAX solve policy is unchanged.
+One 32-thread block factors a system in scalar accumulation order.
+Status is one when a pivot is floored and zero otherwise. Additional right
+hand sides reuse the factor with four rows of substitution at a time.
 """
 
 import warp as wp
@@ -30,17 +30,52 @@ def solve_cholesky_row(
         None. Stores the solution in the supplied row.
     """
     n = rhs.shape[1]
-    for i in range(n):
+    # Accumulate four adjacent equations together so each solved entry
+    # loads once per block. Only the diagonal block is serial.
+    end = n - n % 4
+    for start in range(0, end, 4):
+        x = wp.vec4d()
+        for k in range(4):
+            x[k] = rhs[row, start + k]
+        for j in range(start):
+            solved = rhs[row, j]
+            for k in range(4):
+                x[k] -= factor[state, start + k, j] * solved
+        for k in range(4):
+            for col in range(4):
+                if wp.static(col < k):
+                    x[k] -= factor[state, start + k, start + col] * x[col]
+            x[k] = x[k] / factor[state, start + k, start + k]
+            rhs[row, start + k] = x[k]
+
+    # Finish the partial block and solve its transpose first.
+    for i in range(end, n):
         value = rhs[row, i]
         for j in range(i):
             value -= factor[state, i, j] * rhs[row, j]
         rhs[row, i] = value / factor[state, i, i]
-    for k in range(n):
+    for k in range(n - end):
         i = n - 1 - k
         value = rhs[row, i]
         for j in range(i + 1, n):
             value -= factor[state, j, i] * rhs[row, j]
         rhs[row, i] = value / factor[state, i, i]
+
+    for offset in range(0, end, 4):
+        start = end - 4 - offset
+        x = wp.vec4d()
+        for k in range(4):
+            x[k] = rhs[row, start + k]
+        for j in range(start + 4, n):
+            solved = rhs[row, j]
+            for k in range(4):
+                x[k] -= factor[state, j, start + k] * solved
+        for k in range(3, -1, -1):
+            for col in range(4):
+                if wp.static(col > k):
+                    x[k] -= factor[state, start + col, start + k] * x[col]
+            x[k] = x[k] / factor[state, start + k, start + k]
+            rhs[row, start + k] = x[k]
 
 
 @wp.func
