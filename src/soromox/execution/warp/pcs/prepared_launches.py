@@ -124,6 +124,13 @@ def dynamics(model, batch_size, device):
             if floating
             else launch_spatial_persistent_chain
         )
+    # Warp rejects a slice starting at the end of a row. A floating rigid
+    # rod still needs its reference strain operators for the base dynamics.
+    empty_internal = (
+        wp.empty((batch_size, 0), dtype=wp.float64, device=device)
+        if floating and model.num_internal_dofs == 0
+        else None
+    )
     operators = workspace(shapes.operator_outputs(), device)
     local_args = (*strain, points, *eps, *operators)
     prefix = (*operators, *strain[:2], ends)
@@ -147,7 +154,10 @@ def dynamics(model, batch_size, device):
             None. Writes the supplied buffers.
         """
         if floating:
-            local(q[:, nq:], v[:, nv:], *local_args)
+            if empty_internal is None:
+                local(q[:, nq:], v[:, nv:], *local_args)
+            else:
+                local(empty_internal, empty_internal, *local_args)
             chain(*prefix, q[:, :nq], v, *suffix, *outputs)
         else:
             local(q, v, *local_args)

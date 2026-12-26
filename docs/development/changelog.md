@@ -19,10 +19,10 @@ Describe the delta from the last release, not intermediate development changes.
   with Jets. The inverse dynamics and acceleration JVPs can differentiate
   the full inertial force analytically for a fixed strain basis and fixed
   physical parameters. They share state calculations across directions,
-  and the acceleration JVP reuses the mass matrix factorization of its solve.
-  Autodiff remains the default
+  and the acceleration JVP reuses one mass matrix factorization per state
   ([#336](https://github.com/phi-lab-research/soromox/pull/336),
-  [#339](https://github.com/phi-lab-research/soromox/pull/339), [#346](https://github.com/phi-lab-research/soromox/pull/346)).
+  [#339](https://github.com/phi-lab-research/soromox/pull/339),
+  [#346](https://github.com/phi-lab-research/soromox/pull/346)).
 
 ### Changed
 
@@ -33,14 +33,12 @@ Describe the delta from the last release, not intermediate development changes.
 ### Breaking changes
 
 - Replace direct imports of `InverseDynamicsJVP` from `rod.jets.inertia`
-  with `JetInverseDynamicsJVP` from `rod.inverse_dynamics`. Pass
-  `directions` per state by keyword. The public
-  `dynamics.prepare_inverse_dynamics_jvp()` already uses this convention
-  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
-- Construct `AccelerationJVP` from `rod.jets.acceleration` with
-  `directions` per state by keyword instead of the total number of rows.
-  The public `dynamics.prepare_acceleration_jvp()` is unchanged
-  ([#346](https://github.com/phi-lab-research/soromox/pull/346)).
+  with `JetInverseDynamicsJVP` from `rod.inverse_dynamics`, and
+  `AccelerationJVP` from `rod.jets.acceleration` with `JetAccelerationJVP`
+  from `rod.forward_dynamics`. Both constructors take the number of
+  `directions` per state by keyword
+  ([#339](https://github.com/phi-lab-research/soromox/pull/339),
+  [#346](https://github.com/phi-lab-research/soromox/pull/346)).
 - In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
   `SpatialRodOperands` and `FloatingRodOperands` with `FloatingSpatialRodOperands`
   ([#339](https://github.com/phi-lab-research/soromox/pull/339)).

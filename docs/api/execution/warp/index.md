@@ -185,8 +185,9 @@ world, even when several worlds share a design.
 ## Reuse prepared calls
 
 Prepared JVPs and material Jacobians overwrite their outputs on each call.
-Copy values you need to keep and use separate callables for concurrent
-evaluations.
+Copy values you need to keep. An acceleration JVP rejects inputs that overlap
+its output buffers. For example, use `wp.clone(a)` to pass the previous
+acceleration as `dv`. Prepare one callable per concurrent evaluation.
 
 To share the same physical inputs across operations, prepare the design once.
 Pass the resulting operands through `parameters=` on each operation.

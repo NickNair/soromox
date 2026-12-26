@@ -2,7 +2,7 @@
 
 import warp as wp
 
-from ...common.buffers import _check_array, _require_forward_mode
+from ...common.buffers import _check_array, _check_disjoint, _require_forward_mode
 
 
 def direction_rows(batch_size: int, directions: int) -> int:
@@ -20,31 +20,6 @@ def direction_rows(batch_size: int, directions: int) -> int:
     if type(directions) is not int or directions < 1:
         raise ValueError("directions must be a positive integer")
     return batch_size * directions
-
-
-def _check_disjoint(outputs, inputs):
-    """Reject overlapping byte ranges, including slices of a shared allocation.
-
-    Args:
-        outputs: Contiguous FP64 force and force direction buffers.
-        inputs: Read-only FP64 buffers, which may share storage.
-
-    Returns:
-        None. Raises before either sweep can overwrite a live input.
-    """
-    for i, out in enumerate(outputs):
-        if out.size == 0:
-            continue
-        for other in (*outputs[:i], *inputs):
-            if (
-                other is not None
-                and other.size > 0
-                and out.ptr < other.ptr + 8 * other.size
-                and other.ptr < out.ptr + 8 * out.size
-            ):
-                raise ValueError(
-                    "Inertial force outputs must not overlap inputs or each other"
-                )
 
 
 def prepare_launch(data, stages, device, batch_size, rows, nq, nv):

@@ -2,10 +2,10 @@
 
 import warp as wp
 
-from ...common.buffers import _check_array, _require_forward_mode
+from ...common.buffers import LaunchInput, _check_array, _require_forward_mode
 from ...derivative_method import DerivativeMethod
 from ...design.directions import PhysicalDirections
-from .common import InertiaAction, LaunchInput
+from .common import InertiaAction
 
 wp.set_module_options({"enable_backward": False})
 

@@ -1,5 +1,5 @@
 # ruff: noqa: UP018
-"""Optional cooperative FP64 SPD solves with explicit per-world indexing.
+"""FP64 SPD solves with explicit per-world indexing.
 
 One 32-thread block factors a system. Each dot product keeps scalar accumulation
 order. Status is one when a pivot is floored; zero otherwise. Callers select this
@@ -9,6 +9,38 @@ low-level forward solve explicitly. The public JAX solve policy is unchanged.
 import warp as wp
 
 wp.set_module_options({"enable_backward": False})
+
+
+@wp.func
+def solve_cholesky_row(
+    factor: wp.array3d[wp.float64],
+    state: int,
+    rhs: wp.array2d[wp.float64],
+    row: int,
+):
+    """Solve a system using the lower triangular factor of one state.
+
+    Args:
+        factor: Cholesky factors by state.
+        state: Row owning the factor.
+        rhs: Right hand sides to solve in place.
+        row: State or derivative row to update.
+
+    Returns:
+        None. Stores the solution in the supplied row.
+    """
+    n = rhs.shape[1]
+    for i in range(n):
+        value = rhs[row, i]
+        for j in range(i):
+            value -= factor[state, i, j] * rhs[row, j]
+        rhs[row, i] = value / factor[state, i, i]
+    for k in range(n):
+        i = n - 1 - k
+        value = rhs[row, i]
+        for j in range(i + 1, n):
+            value -= factor[state, j, i] * rhs[row, j]
+        rhs[row, i] = value / factor[state, i, i]
 
 
 @wp.func

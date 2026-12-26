@@ -6,11 +6,9 @@ can supply passive effort and its derivative to obtain total required effort.
 
 import warp as wp
 
-from ...common.buffers import _check_array
+from ...common.buffers import LaunchInput, _check_array, _check_disjoint
 from ...derivative_method import DerivativeMethod
-from ..jets.common import LaunchInput
 from ..jets.inertia import _VectorProjection
-from .common import _check_disjoint
 
 wp.set_module_options({"enable_backward": False})
 
@@ -136,6 +134,10 @@ class JetInverseDynamicsJVP(_VectorProjection):
             _check_array(passive_force, self._value.shape, device)
         if dpassive_force is not None:
             _check_array(dpassive_force, self._tangent.shape, device)
+        if passive_force is not None or dpassive_force is not None:
+            _check_disjoint(
+                (self._value, self._tangent), (passive_force, dpassive_force)
+            )
         parameters = self.directions.resolve(parameters, dparameters)
         dq = self.directions.state(q, dq)
         dv = self.directions.state(v, dv)

@@ -790,9 +790,10 @@ def test_rod_derivative_docstrings() -> None:
     """
     pytest.importorskip("warp")
     from soromox.execution.warp.recording import vjp
+    from soromox.execution.warp.rod.forward_dynamics import jvp as forward_jvp
+    from soromox.execution.warp.rod.forward_dynamics import solve
     from soromox.execution.warp.rod.inverse_dynamics import jvp
     from soromox.execution.warp.rod.jets import (
-        acceleration,
         common,
         inertia,
         planar,
@@ -802,7 +803,8 @@ def test_rod_derivative_docstrings() -> None:
     )
 
     functions = [
-        acceleration.AccelerationJVP.__call__,
+        forward_jvp.JetAccelerationJVP.__call__,
+        forward_jvp.AnalyticalAccelerationJVP.__call__,
         inertia.InertiaActionJVP.__call__,
         jvp.AnalyticalInverseDynamicsJVP.__call__,
         jvp.JetInverseDynamicsJVP.__call__,
@@ -811,7 +813,8 @@ def test_rod_derivative_docstrings() -> None:
         vjp.DynamicsVJP.__call__,
     ]
     for module in (
-        acceleration,
+        forward_jvp,
+        solve,
         common,
         inertia,
         jvp,

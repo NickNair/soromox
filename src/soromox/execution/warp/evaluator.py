@@ -37,11 +37,10 @@ from .recording.dynamics import (
 )
 from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
 from .recording.vjp import DynamicsVJP
-from .rod import inverse_dynamics
+from .rod import forward_dynamics, inverse_dynamics
 from .rod.jets import (
     DynamicsJVP,
     J,
-    acceleration,
     planar_samples,
     spatial_samples,
 )
@@ -632,7 +631,9 @@ class DynamicsEvaluator:
         *,
         directions: int = 1,
         derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
-    ) -> acceleration.AccelerationJVP | acceleration.AnalyticalAccelerationJVP:
+    ) -> (
+        forward_dynamics.JetAccelerationJVP | forward_dynamics.AnalyticalAccelerationJVP
+    ):
         """Prepare forward dynamics and its derivatives for a dense batch.
 
         Call the result with ``q, v`` and keyword directions ``dq, dv``
@@ -657,7 +658,7 @@ class DynamicsEvaluator:
             NotImplementedError: Analytical requests with nonlinear strain or
                 design parameters. Per-call physical inputs fail at binding.
         """
-        return acceleration.prepare_acceleration_jvp(
+        return forward_dynamics.prepare_acceleration_jvp(
             self, directions=directions, derivative_method=derivative_method
         )
 

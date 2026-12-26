@@ -23,13 +23,13 @@ else:
     from soromox.execution.warp.derivative_method import DerivativeMethod
     from soromox.execution.warp.gvs import prepared_launches as gvs_launches
     from soromox.execution.warp.pcs import prepared_launches as pcs_launches
+    from soromox.execution.warp.rod.forward_dynamics import (
+        AnalyticalAccelerationJVP,
+        JetAccelerationJVP,
+    )
     from soromox.execution.warp.rod.inverse_dynamics import (
         AnalyticalInverseDynamicsJVP,
         JetInverseDynamicsJVP,
-    )
-    from soromox.execution.warp.rod.jets.acceleration import (
-        AccelerationJVP,
-        AnalyticalAccelerationJVP,
     )
 
 
@@ -325,7 +325,7 @@ def assert_acceleration_jvp(model, device, *, check_curvature=False):
         for solve in (
             analytical,
             dyn.prepare_acceleration_jvp(directions=directions),
-            AccelerationJVP(
+            JetAccelerationJVP(
                 dyn,
                 directions=directions,
                 derivative_method=DerivativeMethod.ANALYTICAL,
