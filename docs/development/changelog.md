@@ -22,7 +22,7 @@ Describe the delta from the last release, not intermediate development changes.
   and the acceleration JVP reuses the mass matrix factorization of its solve.
   Autodiff remains the default
   ([#336](https://github.com/phi-lab-research/soromox/pull/336),
-  [#339](https://github.com/phi-lab-research/soromox/pull/339), PRNUM).
+  [#339](https://github.com/phi-lab-research/soromox/pull/339), [#346](https://github.com/phi-lab-research/soromox/pull/346)).
 
 ### Changed
 
@@ -40,7 +40,7 @@ Describe the delta from the last release, not intermediate development changes.
 - Construct `AccelerationJVP` from `rod.jets.acceleration` with
   `directions` per state by keyword instead of the total number of rows.
   The public `dynamics.prepare_acceleration_jvp()` is unchanged
-  (PRNUM).
+  ([#346](https://github.com/phi-lab-research/soromox/pull/346)).
 - In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
   `SpatialRodOperands` and `FloatingRodOperands` with `FloatingSpatialRodOperands`
   ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
