@@ -18,6 +18,9 @@ The launch shares the state terms across directions and runs seven stages:
 5. Sweep the variations, reusing the composite wrenches of the state.
 6. Project each node wrench and its variation onto the strain samples.
 7. Reduce the projections independently for each joint and link coordinate.
+
+With one direction on CUDA, fuse stages 2 and 3 per node and stages 4 and 5
+per state. Each thread then owns both the value and its variation.
 """
 
 from __future__ import annotations
@@ -510,195 +513,173 @@ def _root_state(data: SpatialInertialForceAndJVPData, state: int, rotation: wp.m
     return velocity, acceleration, bias
 
 
-@wp.func
-def inertial_state_chain_at(
-    data: SpatialInertialForceAndJVPData, state: int, unused: int
-):
-    """Sweep the chain of one state and store composite wrenches.
-
-    From base to tip, with node transport ``X`` and local motion ``r`` and
-    ``rho``, ``eta = X (eta_parent + r)`` and
-    ``eta_dot = X (eta_dot_parent + rho + [eta_parent, r])``. The node force is
-    ``F = M eta_dot - ad(eta).T M eta``. From tip to base,
-    ``W = X.T (W_child + F)``, and each coordinate receives ``(S e).T W``.
+def _make_chain_sweep(*, write_state: bool, directional: bool) -> wp.Function:
+    """Specialize the spatial sweep for values, directions or both.
 
     Args:
-        data: Kernel inputs and workspace.
-        state: State index.
-        unused: Index of the single lane per state.
+        write_state: Compute and store the state wrenches. Only one thread
+            per state may write them.
+        directional: Propagate the variation of each motion and wrench.
 
     Returns:
-        None. Writes ``node_motion`` and any floating base force.
+        A Warp function for one state or direction row. Separate direction
+        sweeps recompute body motion in registers and read shared wrenches.
     """
-    nodes = data.chain.shape[0]
-    velocity = Vec6d()
-    acceleration = Vec6d()
-    rotation = wp.mat33d()
-    if data.floating:
-        rotation = _root_rotation(data.q, state)
-        velocity, rotated, bias = _root_state(data, state, rotation)
-        acceleration = rotated + bias
-    else:
-        for row in range(6):
-            acceleration[row] = -data.gravity[row]
-    for slot in range(nodes):
-        node = data.chain[slot][0]
-        inverse = data.node_rotation[state, node]
-        translation = data.node_translation[state, node]
-        r = data.node_state[state, node, _VELOCITY]
-        rho = data.node_state[state, node, _ACCELERATION]
-        acceleration = _transport_motion(
-            inverse, translation, acceleration + rho + _ad_action(velocity, r)
-        )
-        velocity = _transport_motion(inverse, translation, velocity + r)
-        force = Vec6d()
-        item = data.chain[slot][1]
-        if item >= 0:
-            masses = data.weighted_inertias
-            force = spatial_mass_action(masses, item, acceleration) + momentum_wrench(
-                velocity, spatial_mass_action(masses, item, velocity)
-            )
-        data.node_motion[state, node, _FORCE] = force
 
-    wrench = Vec6d()
-    for offset in range(nodes):
-        node = data.chain[nodes - 1 - offset][0]
-        wrench = _transport_wrench(
-            data.node_rotation[state, node],
-            data.node_translation[state, node],
-            wrench + data.node_motion[state, node, _FORCE],
-        )
-        data.node_motion[state, node, _WRENCH] = wrench
-    if data.floating:
-        data.root_wrench[state] = wrench
-        world = _rotate_spatial_vector(wp.transpose(rotation), wrench)
-        for k in range(6):
-            data.force[state, k] = world[k]
+    @wp.func
+    def sweep(data: SpatialInertialForceAndJVPData, row: int, unused: int):
+        """Transport motion from base to tip, then wrenches from tip to base.
 
+        With node transport X, local motion r and local acceleration rho,
+        eta = X (eta_parent + r) and
+        eta_dot = X (eta_dot_parent + rho + [eta_parent, r]).
+        The pose variation p = T d(omega) gives dX = -X ad(p).
+        In the reverse sweep W = X.T (W_child + F), so
+        dW = X.T (dW_child + dF) - ad(p).T W.
 
-@wp.func
-def inertial_direction_chain_at(
-    data: SpatialInertialForceAndJVPData, row: int, unused: int
-):
-    """Sweep the chain variations of one direction row.
+        Args:
+            data: Kernel inputs and workspace.
+            row: State index for values or direction index for variations.
+            unused: Index of the single lane per row.
 
-    The forward sweep of the state is repeated in registers, which is cheaper
-    than loading it. With pose variation ``p = T @ d(omega)``,
-
-    - ``d(eta) = X (d(eta_parent) + d(r) - [p, eta_parent + r])``,
-    - ``d(eta_dot) = X (d(eta_dot_parent) + d(rho) + [d(eta_parent), r]
-      + [eta_parent, d(r)] - [p, eta_dot_parent + rho + [eta_parent, r]])``,
-
-    because ``d(X) = -X ad(p)``. The node force varies as
-    ``d(F) = M d(eta_dot) - ad(d(eta)).T M eta - ad(eta).T M d(eta)``. From tip
-    to base, ``d(W) = X.T (d(W_child) + d(F)) - ad(p).T W``. With ``S = T B``,
-    ``d((S e).T W) = (S e).T d(W) + (B e).T d(T.T) W + (D(B)[dq] e).T T.T W``.
-
-    Args:
-        data: Kernel inputs, stored state wrenches and workspace.
-        row: Direction row.
-        unused: Index of the single lane per direction row.
-
-    Returns:
-        None. Writes ``node_force_directions`` of active nodes and
-        any floating base force variation.
-    """
-    nodes = data.chain.shape[0]
-    state = row // _directions(data)
-    velocity = Vec6d()
-    acceleration = Vec6d()
-    velocity_direction = Vec6d()
-    acceleration_direction = Vec6d()
-    rotation = wp.mat33d()
-    angle = Vec6d()
-    if data.floating:
-        rotation = _root_rotation(data.q, state)
-        angle = _root_rotation_direction(data.q, data.dq, state, row)
-        velocity, rotated, bias = _root_state(data, state, rotation)
-        acceleration = rotated + bias
-        velocity_direction = _rotate_spatial_vector(
-            rotation, _load_spatial_vector(data.dv, row)
-        ) - _ad_action(angle, velocity)
-        acceleration_direction = _rotate_spatial_vector(
-            rotation, _load_spatial_vector(data.da, row)
-        ) - _ad_action(angle, rotated)
-        # Differentiate -omega x u in the moving base frame.
-        omega = wp.vec3d(velocity[0], velocity[1], velocity[2])
-        linear = wp.vec3d(velocity[3], velocity[4], velocity[5])
-        dw = wp.vec3d(
-            velocity_direction[0], velocity_direction[1], velocity_direction[2]
-        )
-        du = wp.vec3d(
-            velocity_direction[3], velocity_direction[4], velocity_direction[5]
-        )
-        dbias = wp.cross(linear, dw) - wp.cross(omega, du)
-        for k in range(3):
-            acceleration_direction[k + 3] += dbias[k]
-    else:
-        for index in range(6):
-            acceleration[index] = -data.gravity[index]
-    for slot in range(nodes):
-        node = data.chain[slot][0]
-        inverse = data.node_rotation[state, node]
-        translation = data.node_translation[state, node]
-        r = data.node_state[state, node, _VELOCITY]
-        rho = data.node_state[state, node, _ACCELERATION]
-        p = data.node_directions[row, node, _POSE_DIRECTION]
-        dr = data.node_directions[row, node, _VELOCITY_DIRECTION]
-        entry_velocity = velocity + r
-        entry_acceleration = acceleration + rho + _ad_action(velocity, r)
-        entry_velocity_direction = (
-            velocity_direction + dr - _ad_action(p, entry_velocity)
-        )
-        entry_acceleration_direction = (
-            acceleration_direction
-            + data.node_directions[row, node, _ACCELERATION_DIRECTION]
-            + _ad_action(velocity_direction, r)
-            + _ad_action(velocity, dr)
-            - _ad_action(p, entry_acceleration)
-        )
-        velocity = _transport_motion(inverse, translation, entry_velocity)
-        acceleration = _transport_motion(inverse, translation, entry_acceleration)
-        velocity_direction = _transport_motion(
-            inverse, translation, entry_velocity_direction
-        )
-        acceleration_direction = _transport_motion(
-            inverse, translation, entry_acceleration_direction
-        )
-        force_direction = Vec6d()
-        item = data.chain[slot][1]
-        if item >= 0:
-            masses = data.weighted_inertias
-            force_direction = (
-                spatial_mass_action(masses, item, acceleration_direction)
-                + momentum_wrench(
-                    velocity_direction, spatial_mass_action(masses, item, velocity)
+        Returns:
+            None. Writes the requested wrenches and floating base forces.
+        """
+        nodes = data.chain.shape[0]
+        state = row
+        if wp.static(directional and not write_state):
+            state = row // _directions(data)
+        velocity = Vec6d()
+        acceleration = Vec6d()
+        velocity_direction = Vec6d()
+        acceleration_direction = Vec6d()
+        rotation = wp.mat33d()
+        angle = Vec6d()
+        if data.floating:
+            rotation = _root_rotation(data.q, state)
+            velocity, rotated, bias = _root_state(data, state, rotation)
+            acceleration = rotated + bias
+            if wp.static(directional):
+                angle = _root_rotation_direction(data.q, data.dq, state, row)
+                velocity_direction = _rotate_spatial_vector(
+                    rotation, _load_spatial_vector(data.dv, row)
+                ) - _ad_action(angle, velocity)
+                acceleration_direction = _rotate_spatial_vector(
+                    rotation, _load_spatial_vector(data.da, row)
+                ) - _ad_action(angle, rotated)
+                # Differentiate -omega x u in the moving base frame.
+                omega = wp.vec3d(velocity[0], velocity[1], velocity[2])
+                linear = wp.vec3d(velocity[3], velocity[4], velocity[5])
+                dw = wp.vec3d(
+                    velocity_direction[0], velocity_direction[1], velocity_direction[2]
                 )
-                + momentum_wrench(
-                    velocity, spatial_mass_action(masses, item, velocity_direction)
+                du = wp.vec3d(
+                    velocity_direction[3], velocity_direction[4], velocity_direction[5]
                 )
-            )
-        data.node_force_directions[row, node] = force_direction
+                dbias = wp.cross(linear, dw) - wp.cross(omega, du)
+                for k in range(3):
+                    acceleration_direction[k + 3] += dbias[k]
+        else:
+            for index in range(6):
+                acceleration[index] = -data.gravity[index]
 
-    wrench_direction = Vec6d()
-    for offset in range(nodes):
-        node = data.chain[nodes - 1 - offset][0]
-        wrench = data.node_motion[state, node, _WRENCH]
-        # momentum_wrench(p, W) = -ad(p).T W.
-        wrench_direction = _transport_wrench(
-            data.node_rotation[state, node],
-            data.node_translation[state, node],
-            wrench_direction + data.node_force_directions[row, node],
-        ) + momentum_wrench(data.node_directions[row, node, _POSE_DIRECTION], wrench)
-        data.node_force_directions[row, node] = wrench_direction
-    if data.floating:
-        # Both the accumulated wrench and its world axes vary.
-        world = _rotate_spatial_vector(
-            wp.transpose(rotation),
-            wrench_direction + _ad_action(angle, data.root_wrench[state]),
-        )
-        for k in range(6):
-            data.force_jvp[row, k] = world[k]
+        for slot in range(nodes):
+            node = data.chain[slot][0]
+            inverse = data.node_rotation[state, node]
+            translation = data.node_translation[state, node]
+            r = data.node_state[state, node, _VELOCITY]
+            rho = data.node_state[state, node, _ACCELERATION]
+            entry_velocity = velocity + r
+            entry_acceleration = acceleration + rho + _ad_action(velocity, r)
+            if wp.static(directional):
+                p = data.node_directions[row, node, _POSE_DIRECTION]
+                dr = data.node_directions[row, node, _VELOCITY_DIRECTION]
+                entry_velocity_direction = (
+                    velocity_direction + dr - _ad_action(p, entry_velocity)
+                )
+                entry_acceleration_direction = (
+                    acceleration_direction
+                    + data.node_directions[row, node, _ACCELERATION_DIRECTION]
+                    + _ad_action(velocity_direction, r)
+                    + _ad_action(velocity, dr)
+                    - _ad_action(p, entry_acceleration)
+                )
+                velocity_direction = _transport_motion(
+                    inverse, translation, entry_velocity_direction
+                )
+                acceleration_direction = _transport_motion(
+                    inverse, translation, entry_acceleration_direction
+                )
+            velocity = _transport_motion(inverse, translation, entry_velocity)
+            acceleration = _transport_motion(inverse, translation, entry_acceleration)
+            force = Vec6d()
+            force_direction = Vec6d()
+            item = data.chain[slot][1]
+            if item >= 0:
+                masses = data.weighted_inertias
+                momentum = spatial_mass_action(masses, item, velocity)
+                if wp.static(write_state):
+                    force = spatial_mass_action(
+                        masses, item, acceleration
+                    ) + momentum_wrench(velocity, momentum)
+                if wp.static(directional):
+                    force_direction = (
+                        spatial_mass_action(masses, item, acceleration_direction)
+                        + momentum_wrench(velocity_direction, momentum)
+                        + momentum_wrench(
+                            velocity,
+                            spatial_mass_action(masses, item, velocity_direction),
+                        )
+                    )
+            if wp.static(write_state):
+                data.node_motion[state, node, _FORCE] = force
+            if wp.static(directional):
+                data.node_force_directions[row, node] = force_direction
+
+        wrench = Vec6d()
+        wrench_direction = Vec6d()
+        for offset in range(nodes):
+            node = data.chain[nodes - 1 - offset][0]
+            inverse = data.node_rotation[state, node]
+            translation = data.node_translation[state, node]
+            if wp.static(write_state):
+                wrench = _transport_wrench(
+                    inverse, translation, wrench + data.node_motion[state, node, _FORCE]
+                )
+                data.node_motion[state, node, _WRENCH] = wrench
+            else:
+                wrench = data.node_motion[state, node, _WRENCH]
+            if wp.static(directional):
+                # momentum_wrench(p, W) = -ad(p).T W.
+                wrench_direction = _transport_wrench(
+                    inverse,
+                    translation,
+                    wrench_direction + data.node_force_directions[row, node],
+                ) + momentum_wrench(
+                    data.node_directions[row, node, _POSE_DIRECTION], wrench
+                )
+                data.node_force_directions[row, node] = wrench_direction
+        if data.floating:
+            if wp.static(write_state):
+                data.root_wrench[state] = wrench
+                world = _rotate_spatial_vector(wp.transpose(rotation), wrench)
+                for k in range(6):
+                    data.force[state, k] = world[k]
+            if wp.static(directional):
+                # Both the accumulated wrench and its world axes vary.
+                world_direction = _rotate_spatial_vector(
+                    wp.transpose(rotation),
+                    wrench_direction + _ad_action(angle, data.root_wrench[state]),
+                )
+                for k in range(6):
+                    data.force_jvp[row, k] = world_direction[k]
+
+    return sweep
+
+
+inertial_state_chain_at = _make_chain_sweep(write_state=True, directional=False)
+inertial_direction_chain_at = _make_chain_sweep(write_state=False, directional=True)
+_single_chain_at = _make_chain_sweep(write_state=True, directional=True)
 
 
 @wp.kernel(enable_backward=False)
@@ -849,6 +830,22 @@ def homogeneous_inertial_direction_chain_kernel(data: SpatialInertialForceAndJVP
     inertial_direction_chain_at(data, row, unused)
 
 
+@wp.kernel(enable_backward=False)
+def _single_terms_kernel(data: SpatialInertialForceAndJVPData):
+    """Evaluate each node and its sole direction in the same thread."""
+    state, slot = wp.tid()
+    node = data.chain[slot][0]
+    inertial_state_terms_at(data, state, node)
+    inertial_direction_terms_at(data, state, node)
+
+
+@wp.kernel(enable_backward=False)
+def _single_chain_kernel(data: SpatialInertialForceAndJVPData):
+    """Propagate each state and its sole direction together."""
+    state, unused = wp.tid()
+    _single_chain_at(data, state, unused)
+
+
 def prepare_inertial_force_and_jvp(
     operands: SpatialRodOperands | FloatingSpatialRodOperands,
     batch_size: int,
@@ -975,12 +972,23 @@ def prepare_inertial_force_and_jvp(
     data.node_directions = workspace((rows, nodes, DIRECTION_FIELDS))
     data.projection_directions = workspace((rows, nodes, 2))
     data.node_force_directions = workspace((rows, nodes))
+    # With multiple directions a kernel boundary must publish state values
+    # before the direction threads read them.
+    if directions == 1 and device.is_cuda:
+        sweeps = (
+            (_single_terms_kernel, (batch_size, len(chain))),
+            (_single_chain_kernel, (batch_size, 1)),
+        )
+    else:
+        sweeps = (
+            (homogeneous_inertial_state_terms_kernel, (batch_size, len(chain))),
+            (homogeneous_inertial_direction_terms_kernel, (rows, len(chain))),
+            (homogeneous_inertial_state_chain_kernel, (batch_size, 1)),
+            (homogeneous_inertial_direction_chain_kernel, (rows, 1)),
+        )
     stages = (
         (homogeneous_inertial_gather_kernel, (rows, data.link_local_to_global.size)),
-        (homogeneous_inertial_state_terms_kernel, (batch_size, len(chain))),
-        (homogeneous_inertial_direction_terms_kernel, (rows, len(chain))),
-        (homogeneous_inertial_state_chain_kernel, (batch_size, 1)),
-        (homogeneous_inertial_direction_chain_kernel, (rows, 1)),
+        *sweeps,
         (homogeneous_inertial_projection_kernel, (rows, len(chain))),
         (
             homogeneous_inertial_coordinates_kernel,

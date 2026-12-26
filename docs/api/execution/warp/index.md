@@ -150,9 +150,10 @@ and its derivative as `dpassive_force`. Each omitted term contributes zero.
 Products, energies, accelerations and forces have one value per state and
 one derivative per direction.
 
-The inverse dynamics JVP uses Warp Jets by default. For a fixed strain basis and
-fixed physical parameters, pass `derivative_method="analytical"` to
-`prepare_inverse_dynamics_jvp` on an evaluator without a bound design.
+The inverse dynamics and acceleration JVPs use Warp Jets by default. For a
+fixed strain basis and fixed physical parameters, pass
+`derivative_method="analytical"` to `prepare_inverse_dynamics_jvp` or
+`prepare_acceleration_jvp` on an evaluator without a bound design.
 This works with fixed and floating bases. For a floating spatial base,
 include all four quaternion components in `dq`.
 
@@ -184,8 +185,9 @@ world, even when several worlds share a design.
 ## Reuse prepared calls
 
 Prepared JVPs and material Jacobians overwrite their outputs on each call.
-Copy values you need to keep and use separate callables for concurrent
-evaluations.
+Copy values you need to keep. An acceleration JVP rejects inputs that overlap
+its output buffers. For example, use `wp.clone(a)` to pass the previous
+acceleration as `dv`. Prepare one callable per concurrent evaluation.
 
 To share the same physical inputs across operations, prepare the design once.
 Pass the resulting operands through `parameters=` on each operation.

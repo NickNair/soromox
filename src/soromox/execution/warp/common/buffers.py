@@ -97,6 +97,62 @@ def chain_workspace(shapes, device, *, jacobians_only=False):
     return workspace(scratch, device)
 
 
+class LaunchInput:
+    """Keep the last object bound to one argument of a prepared Warp launch."""
+
+    __slots__ = ("command", "index", "value")
+
+    def __init__(self, command, index):
+        """Track a parameter initially recorded as None.
+
+        Args:
+            command: Prepared Warp launch.
+            index: Argument position in the kernel signature.
+
+        Returns:
+            None. Stores the parameter location.
+        """
+        self.command = command
+        self.index = index
+        self.value = None
+
+    def bind(self, value):
+        """Update a binding when the caller replaces or removes a buffer.
+
+        Args:
+            value: Validated array or None for an omitted argument.
+
+        Returns:
+            None. In-place updates are visible through the existing binding.
+        """
+        if value is not self.value:
+            self.command.set_param_at_index(self.index, value)
+            self.value = value
+
+
+def _check_disjoint(outputs, inputs):
+    """Reject overlapping byte ranges, including slices of a shared allocation.
+
+    Args:
+        outputs: Contiguous FP64 result buffers on the same device.
+        inputs: Read-only FP64 buffers, which may share storage.
+
+    Returns:
+        None. Raises before a kernel can overwrite a live input.
+    """
+    for i, out in enumerate(outputs):
+        if out.size == 0:
+            continue
+        for other in (*outputs[:i], *inputs):
+            if (
+                other is not None
+                and other.size > 0
+                and out.ptr < other.ptr + 8 * other.size
+                and other.ptr < out.ptr + 8 * out.size
+            ):
+                raise ValueError("Outputs must not overlap inputs or each other")
+
+
 def _check_array(value: wp.array, shape: tuple[int, ...], device: wp.Device) -> None:
     """Validate a native buffer before dispatch.
 

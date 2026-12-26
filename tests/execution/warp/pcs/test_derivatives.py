@@ -22,7 +22,7 @@ from soromox.execution.warp.pcs.operands import (
 )
 from soromox.systems import PCS, PCSStructure, PlanarPCS, PlanarPCSStructure
 
-from .._equivalence import assert_inverse_dynamics_jvp
+from .._equivalence import assert_acceleration_jvp, assert_inverse_dynamics_jvp
 from ..conftest import ModelFactory, _planar_link, _spatial_link
 
 
@@ -464,9 +464,9 @@ def test_planar_inertial_force_and_jvp_match_jax_and_jets(
 ):
     """Check the planar recurrence with different strain selections and tip masses."""
     model = _planar_model(variant, make_planar_pcs_model)
-    assert_inverse_dynamics_jvp(
-        model, native_warp_device, check_curvature=variant == "planar_all_strains"
-    )
+    curvature = variant == "planar_all_strains"
+    assert_inverse_dynamics_jvp(model, native_warp_device, check_curvature=curvature)
+    assert_acceleration_jvp(model, native_warp_device, check_curvature=curvature)
 
 
 @pytest.mark.parametrize("floating", [False, True])
@@ -478,6 +478,7 @@ def test_spatial_inertial_force_and_jvp_match_jax_and_jets(
     if floating:
         model = PCS(model.params, floating_base=True)
     assert_inverse_dynamics_jvp(model, native_warp_device, check_curvature=not floating)
+    assert_acceleration_jvp(model, native_warp_device, check_curvature=not floating)
 
 
 @pytest.mark.parametrize(
@@ -506,3 +507,35 @@ def test_analytical_inverse_dynamics_jvp_rigid_rod(
     inverse(state, state, state, dq=seed, passive_force=state, dpassive_force=seed)
     with pytest.raises(ValueError, match="shape"):
         inverse(state, state, state, dv=state)
+
+
+@pytest.mark.parametrize(
+    ("rod", "structure", "link"),
+    [(PlanarPCS, PlanarPCSStructure, _planar_link), (PCS, PCSStructure, _spatial_link)],
+)
+@pytest.mark.parametrize("floating", [False, True])
+def test_acceleration_jvp_rigid_rod(rod, structure, link, floating, native_warp_device):
+    """An empty strain basis leaves only the floating base coordinates, if any."""
+    model = rod.from_links(
+        [link(0.12), link(0.21)],
+        structure=structure(strain_components=(), num_gauss_points=3),
+        backend="jax",
+        floating_base=floating,
+    )
+    device = native_warp_device
+    dynamics = WarpEvaluator(model, batch_size=2, device=device).dynamics()
+    q = wp.ones((2, model.num_coordinates), dtype=wp.float64, device=device)
+    v = wp.ones((2, model.num_velocities), dtype=wp.float64, device=device)
+    seed = wp.ones((6, model.num_velocities), dtype=wp.float64, device=device)
+    results = []
+    for method in DerivativeMethod:
+        solve = dynamics.prepare_acceleration_jvp(
+            directions=3, derivative_method=method
+        )
+        a, da = solve(q, v, applied_force=v, dapplied_force=seed)
+        assert a.shape == v.shape
+        assert da.shape == seed.shape
+        results.append((a.numpy().copy(), da.numpy().copy()))
+    for actual, expected in zip(*results, strict=True):
+        assert np.isfinite(actual).all()
+        assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)

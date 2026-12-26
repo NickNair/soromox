@@ -1,45 +1,16 @@
-"""Implicit forward derivatives of the generalized acceleration solve."""
+"""Shared primal and directional solves for forward dynamics."""
 
 import warp as wp
 
-from ...common.buffers import _check_array, _require_forward_mode
-from ...common.linear_solve import cholesky_solve_at
-from ...design.directions import PhysicalDirections
-from .common import InertiaAction, LaunchInput
+from ...common.buffers import (
+    LaunchInput,
+    _check_array,
+    _check_disjoint,
+    _require_forward_mode,
+)
+from ...common.linear_solve import cholesky_solve_at, solve_cholesky_row
 
 wp.set_module_options({"enable_backward": False})
-
-
-@wp.func
-def _solve_cholesky_row(
-    factor: wp.array3d[wp.float64],
-    state: int,
-    rhs: wp.array2d[wp.float64],
-    row: int,
-):
-    """Solve a system using the lower triangular factor of one state.
-
-    Args:
-        factor: Cholesky factors by state.
-        state: Row owning the factor.
-        rhs: Right hand sides to solve in place.
-        row: State or derivative row to update.
-
-    Returns:
-        None. Stores the solution in the supplied row.
-    """
-    n = rhs.shape[1]
-    for i in range(n):
-        value = rhs[row, i]
-        for j in range(i):
-            value -= factor[state, i, j] * rhs[row, j]
-        rhs[row, i] = value / factor[state, i, i]
-    for k in range(n):
-        i = n - 1 - k
-        value = rhs[row, i]
-        for j in range(i + 1, n):
-            value -= factor[state, j, i] * rhs[row, j]
-        rhs[row, i] = value / factor[state, i, i]
 
 
 @wp.func
@@ -107,7 +78,7 @@ def _acceleration(
                 )
             else:
                 factor[state, i, j] = value / factor[state, j, j]
-    _solve_cholesky_row(factor, state, result, state)
+    solve_cholesky_row(factor, state, result, state)
     if first_inertia:
         for i in range(result.shape[1]):
             _add_inertia_variation(state, i, first_inertia, result, first_gravity)
@@ -184,8 +155,8 @@ def _solve_acceleration_tangent(
     """Solve M da = dapplied_force - dbias - dgravity - dM a for one seed.
 
     Args:
-        dapplied_force: Directions of the net applied force.
-        dbias: Bias variations or the complete spatial force variations.
+        dapplied_force: Directions of the net applied force, or None for zero.
+        dbias: Bias variations or the complete inertial force variations.
         dgravity_inertia: Variation of gravity plus M a, or None if included in dbias.
         factor: Cholesky factors from the primal solve.
         result: Acceleration directions grouped by state.
@@ -196,133 +167,120 @@ def _solve_acceleration_tangent(
     row = wp.tid()
     state = row // (result.shape[0] // factor.shape[0])
     for i in range(result.shape[1]):
-        value = dapplied_force[row, i] - dbias[row, i]
+        value = -dbias[row, i]
+        if dapplied_force:
+            value += dapplied_force[row, i]
         if dgravity_inertia:
             value -= dgravity_inertia[row, i]
         result[row, i] = value
-    _solve_cholesky_row(factor, state, result, row)
+    solve_cholesky_row(factor, state, result, row)
 
 
-class AccelerationJVP:
-    """Prepared forward dynamics for a dense batch with shared model properties."""
+class _AccelerationSolve:
+    """Own the factorization and both solves for a single prepared operation."""
 
-    def __init__(self, dynamics, rows, *, derivative_method):
-        """Allocate factors per state and residual vectors per direction.
+    def __init__(self, dynamics, *, directions):
+        """Record the primal solve before the residual schedule is prepared.
 
         Args:
-            dynamics: Prepared dynamics evaluator for a single rod model.
-            rows: Total number of derivative rows across all states.
-            derivative_method: Local motion rule for the acceleration residual.
+            dynamics: Dense rod dynamics evaluator.
+            directions: Number of seed rows per state.
 
         Returns:
-            None. Binds the workspaces for repeated solves.
+            None. Allocates factors per state and a solution per direction.
         """
-        device = dynamics.owner.device
-        self.directions = PhysicalDirections(dynamics.owner, rows // dynamics._q[0])
-        self._terms = dynamics.allocate_outputs()
-        states, n = dynamics._v
-        self._factor = wp.empty((states, n, n), dtype=wp.float64, device=device)
-        self._value = wp.empty((states, n), dtype=wp.float64, device=device)
-        self._tangent = wp.empty((rows, n), dtype=wp.float64, device=device)
-        planar = dynamics.owner.model.is_planar
+        rows = dynamics._direction_rows(directions)
+        self.terms = dynamics.allocate_outputs()
+        batch_size, num_velocities = self.terms.bias.shape
+        device = self.terms.bias.device
+        self.factor = wp.empty_like(self.terms.inertia)
+        self.value = wp.empty_like(self.terms.bias)
+        self.tangent = wp.empty((rows, num_velocities), dtype=wp.float64, device=device)
+        self.outputs = (self.value, self.tangent)
+        self._q_shape = dynamics._q
+        self._dq_shape = (rows, self._q_shape[1])
+        self._bound = None
         args = [
             None,
-            self._terms.inertia,
-            self._terms.bias,
-            self._terms.gravity,
-            self._factor,
-            self._value,
+            self.terms.inertia,
+            self.terms.bias,
+            self.terms.gravity,
+            self.factor,
+            self.value,
             None,
             None,
         ]
         if device.is_cuda:
-            self._rhs = wp.empty_like(self._value)
-            self._workspace = wp.empty_like(self._value)
-            self._status = wp.empty(states, dtype=wp.int32, device=device)
-            self._primal = wp.launch_tiled(
+            self._rhs = wp.empty_like(self.value)
+            self._workspace = wp.empty_like(self.value)
+            self._status = wp.empty(batch_size, dtype=wp.int32, device=device)
+            self.primal = wp.launch_tiled(
                 _cooperative_acceleration,
-                dim=states,
+                dim=batch_size,
                 inputs=[*args, self._rhs, self._workspace, self._status],
                 block_dim=32,
                 device=device,
                 record_cmd=True,
             )
         else:
-            self._primal = wp.launch(
-                _acceleration, states, args, device=device, record_cmd=True
+            self.primal = wp.launch(
+                _acceleration, batch_size, args, device=device, record_cmd=True
             )
-        # All directions for a state share its acceleration and factorization.
-        action = InertiaAction()
-        action.vector = self._value
-        self._residual = dynamics._prepare_jvp(
-            rows,
-            False,
-            derivative_method=derivative_method,
-            action=action,
-            primal=(self._terms, self._primal),
-        )
-        dots = self._residual.results[1]
-        self._push = wp.launch(
+        self._force = LaunchInput(self.primal, 0)
+        self._dforce = None
+
+    def prepare_tangent(self, dbias, dgravity_inertia=None):
+        """Record the directional solve with the residual buffers of one method.
+
+        Args:
+            dbias: Bias directions or the complete inertial force directions.
+            dgravity_inertia: Separate gravity and inertia term for planar Jets.
+
+        Returns:
+            None. Binds the factor from the primal solve.
+        """
+        device = self.value.device
+        self.tangent_solve = wp.launch(
             _solve_acceleration_tangent,
-            rows,
-            [
-                None,
-                dots.bias,
-                dots.gravity if planar else None,
-                self._factor,
-                self._tangent,
-            ],
+            self.tangent.shape[0],
+            [None, dbias, dgravity_inertia, self.factor, self.tangent],
             device=device,
             block_dim=32 if device.is_cuda else None,
             record_cmd=True,
         )
+        self._dforce = LaunchInput(self.tangent_solve, 0)
 
-        self._force = LaunchInput(self._primal, 0)
-        self._dforce = LaunchInput(self._push, 0)
-
-    def __call__(
-        self,
-        q,
-        v,
-        *,
-        dq=None,
-        dv=None,
-        applied_force,
-        dapplied_force=None,
-        parameters=None,
-        dparameters=None,
-    ):
-        """Evaluate acceleration and its directions outside a Warp tape.
+    def bind(self, q, v, applied_force, dq, dv, dapplied_force):
+        """Validate inputs before either solve overwrites a reusable output.
 
         Args:
-            q: Configurations shaped (E, Nq).
-            v: Velocities shaped (E, Nv).
-            dq: Configuration directions, (E * D, Nq).
-            dv: Velocity directions, (E * D, Nv).
-            applied_force: Actuation plus external force minus passive force, (E, Nv).
-            dapplied_force: Total directions of the applied force, including
-                state dependence, (E * D, Nv). Omit for a constant force.
-            parameters: Previously prepared physical Jets.
-            dparameters: Optional seeds for bound designs.
+            q: Configurations.
+            v: Velocities.
+            applied_force: Net applied forces.
+            dq: Optional configuration directions.
+            dv: Optional velocity directions.
+            dapplied_force: Optional force directions.
 
         Returns:
-            Reusable FP64 acceleration (E, Nv) and tangent (E * D, Nv) arrays.
-            Directions for each state are consecutive.
+            None. Reuses bindings when all input arrays are unchanged.
         """
         _require_forward_mode()
-        device = self._value.device
-        _check_array(applied_force, self._value.shape, device)
-        params = self.directions.resolve(parameters, dparameters)
-        dapplied_force = self.directions.state(applied_force, dapplied_force)
-        _check_array(dapplied_force, self._tangent.shape, device)
+        arrays = (q, v, applied_force, dq, dv, dapplied_force)
+        if self._bound is not None and all(
+            x is y for x, y in zip(arrays, self._bound, strict=True)
+        ):
+            return
+        device = self.value.device
+        _check_array(q, self._q_shape, device)
+        _check_array(v, self.value.shape, device)
+        _check_array(applied_force, self.value.shape, device)
+        if dq is not None:
+            _check_array(dq, self._dq_shape, device)
+        for x in (dv, dapplied_force):
+            if x is not None:
+                _check_array(x, self.tangent.shape, device)
+        _check_disjoint(self.outputs, arrays)
         self._force.bind(applied_force)
-        self._residual(
-            q,
-            v,
-            self.directions.state(q, dq),
-            self.directions.state(v, dv),
-            parameters=params,
-        )
-        self._dforce.bind(dapplied_force)
-        self._push.launch()
-        return self._value, self._tangent
+        if self._dforce is not None:
+            self._dforce.bind(dapplied_force)
+        self._bound = arrays

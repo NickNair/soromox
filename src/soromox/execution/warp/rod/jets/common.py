@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 
 import warp as wp
 
-from ...common.buffers import _check_array, _require_forward_mode
+from ...common.buffers import LaunchInput, _check_array, _require_forward_mode
 from ...common.jets import J
 from ...common.recorded import recorded_descriptors
 from ...design import PreparedRodParameters
@@ -282,39 +282,6 @@ class ProjectionOutputs(NamedTuple):
         if self.inertia is not None:
             return self.inertia.shape[2] + 2
         return 1 if self.bias is None else 2
-
-
-class LaunchInput:
-    """Keep the last object bound to one argument of a prepared Warp launch."""
-
-    __slots__ = ("command", "index", "value")
-
-    def __init__(self, command, index):
-        """Track a parameter initially recorded as None.
-
-        Args:
-            command: Prepared Warp launch.
-            index: Argument position in the kernel signature.
-
-        Returns:
-            None. Stores the parameter location.
-        """
-        self.command = command
-        self.index = index
-        self.value = None
-
-    def bind(self, value):
-        """Update a binding when the caller replaces or removes a buffer.
-
-        Args:
-            value: Validated array or None for an omitted argument.
-
-        Returns:
-            None. In-place updates are visible through the existing binding.
-        """
-        if value is not self.value:
-            self.command.set_param_at_index(self.index, value)
-            self.value = value
 
 
 def direction_rows(parameters, worlds, directions):

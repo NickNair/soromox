@@ -15,10 +15,10 @@ class DerivativeMethod(Enum):
 
     Attributes:
         AUTODIFF: Differentiate every stage with Warp Jets or the recorded tape.
-        ANALYTICAL: For the inverse dynamics JVP, differentiate the inertial
-            force recurrence with fixed strain bases and physical parameters.
-            For dynamics and acceleration JVPs, compose analytical SE(2) or
-            SE(3) local motion with Jets. Unsupported operations raise
+        ANALYTICAL: For the inverse dynamics and acceleration JVPs,
+            differentiate the inertial force recurrence with fixed strain bases
+            and physical parameters. For dynamics JVPs, compose analytical
+            SE(2) or SE(3) local motion with Jets. Unsupported operations raise
             NotImplementedError.
     """
 

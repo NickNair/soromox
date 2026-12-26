@@ -28,6 +28,7 @@ from soromox.execution.warp.rod.inverse_dynamics import prepare_inertial_force_a
 from soromox.systems import GVS, FixedBasisStrainParameterization, GVSSegment, JointSpec
 
 from .._equivalence import (
+    assert_acceleration_jvp,
     assert_inverse_dynamics_jvp,
     inertial_directions,
     inertial_force_jvp,
@@ -533,6 +534,7 @@ def test_inertial_force_and_jvp_match_jax_and_jets(
     operands = dynamics_operands(model, native_warp_device)
     assert not np.asarray(operands.link_constant_strain).all()
     assert_inverse_dynamics_jvp(model, native_warp_device)
+    assert_acceleration_jvp(model, native_warp_device)
 
 
 def test_pcs_matches_constant_strain_gvs_on_identical_grids(
@@ -589,6 +591,8 @@ def test_inertial_force_and_jvp_reject_unsupported_models(
     dyn.prepare_inverse_dynamics_jvp()
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
         dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        dyn.prepare_acceleration_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
         gvs_launches.inertial_force_and_jvp(model, 1, device)
     operands = dynamics_operands(model, device)

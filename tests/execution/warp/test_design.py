@@ -17,6 +17,7 @@ from soromox.execution.warp.derivative_method import (
     DerivativeMethod,
     derivative_method_code,
 )
+from soromox.execution.warp.rod.forward_dynamics import JetAccelerationJVP
 from soromox.execution.warp.rod.inverse_dynamics import JetInverseDynamicsJVP
 
 
@@ -619,7 +620,7 @@ def test_derivative_method_survives_design_binding(
     options = {"directions": directions, "derivative_method": derivative_method}
     terms = dyn.prepare_jvp(**options)
     inverse = JetInverseDynamicsJVP(dyn, **options)
-    solve = dyn.prepare_acceleration_jvp(**options)
+    solve = JetAccelerationJVP(dyn, **options)
     plans = (terms.kernel, inverse.project, solve._residual)
     expected = derivative_method_code(derivative_method)
     for plan in plans:
@@ -740,3 +741,5 @@ def test_analytical_inverse_dynamics_jvp_rejects_bound_design(
     ).dynamics()
     with pytest.raises(NotImplementedError, match="bound design"):
         dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+    with pytest.raises(NotImplementedError, match="bound design"):
+        dyn.prepare_acceleration_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
