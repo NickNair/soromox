@@ -19,8 +19,6 @@ from soromox.execution.warp.gvs.actuation import threadlike
 from soromox.execution.warp.gvs.actuation.operands import GVSThreadlikeOperands
 from soromox.execution.warp.gvs.executor import _local_dynamics_terms
 from soromox.execution.warp.gvs.operands import (
-    GVSFloatingOperands,
-    GVSFloatingPipelineShapes,
     GVSKinematicsOperands,
     GVSKinematicsShapes,
     GVSOperands,
@@ -104,9 +102,7 @@ def _stage_worlds() -> list[dict]:
                 actuators=ThreadlikeActuator.tendons(routing),
                 backend="jax",
             )
-            op = (GVSFloatingOperands if floating else GVSOperands).from_model(
-                model, block_dim=1
-            )
+            op = GVSOperands.from_model(model, block_dim=1)
             count, width, cells = model.num_internal_dofs, op.max_dof, op.num_cells
             q_internal = jnp.linspace(-0.004, 0.003, count)[None] * (
                 1 + len(worlds) * 0.2
@@ -143,10 +139,8 @@ def _stage_worlds() -> list[dict]:
                 ),
                 num_cells_array=np.array([cells], np.int32),
                 lanes_per_block=np.array([32 if device.is_cuda else 1], np.int32),
-                gravity_base=np.asarray(
-                    op.gravity_world if floating else op.gravity_base
-                ),
-                gravity_world=np.array([0.0, 0.0, 0.0, 0.0, 0.0, -9.81]),
+                gravity_base=np.asarray(op.gravity),
+                gravity_world=np.asarray(op.gravity),
                 base_pose=np.array(
                     [[0.1, -0.2, 0.05, np.sqrt(0.9475), 0.02, -0.01, 0.03]]
                 ),
@@ -156,10 +150,8 @@ def _stage_worlds() -> list[dict]:
                 if floating
                 else v_internal,
             )
-            shape_type = GVSFloatingPipelineShapes if floating else GVSPipelineShapes
-            for name, shape in (
-                shape_type.from_operands(op, batch_size=1).chain_outputs().items()
-            ):
+            shapes = GVSPipelineShapes.from_operands(op, batch_size=1)
+            for name, shape in shapes.chain_outputs().items():
                 values[name] = np.zeros(shape)
             kop = GVSKinematicsOperands.from_model(model, block_dim=1)
             for name in (

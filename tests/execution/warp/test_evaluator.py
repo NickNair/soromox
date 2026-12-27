@@ -1798,6 +1798,11 @@ def test_recording_adapters(request, factory, floating):
     assert first is second
     assert type(first.dynamics) is RecordedDynamics
     assert first.dynamics is evaluator._recorders[0] is evaluator._recorders[1]
+    cells = first.dynamics.operands
+    assert cells.floating is floating
+    assert cells.num_internal_dofs == model.num_internal_dofs
+    # Planar PCS also uses six root velocities in the spatial recorder.
+    assert cells.num_velocities == model.num_internal_dofs + (6 if floating else 0)
     mask = first.dynamics.arrays["link_constant_strain"]
     assert first.constants["link_constant_strain"] is mask
     np.testing.assert_array_equal(

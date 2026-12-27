@@ -50,7 +50,10 @@ from soromox.execution.warp.rod.cell import (
     parameterized_cell_column,
     parameterized_cell_terms_at,
 )
-from soromox.execution.warp.rod.operands import SpatialPointOperands
+from soromox.execution.warp.rod.operands import (
+    SpatialCellOperands,
+    SpatialPointOperands,
+)
 from soromox.execution.warp.rod.strain import RodStrainData
 
 
@@ -648,10 +651,9 @@ class RecordedDynamics:
 
     def __init__(
         self,
-        operands,
+        operands: SpatialCellOperands,
         *,
         device="cpu",
-        floating=False,
         strain=None,
         point_operands: SpatialPointOperands | None = None,
     ):
@@ -661,11 +663,9 @@ class RecordedDynamics:
         evaluation uses Warp only.
 
         Args:
-            operands (SpatialCellOperands | FloatingSpatialCellOperands): Spatial
-                model arrays for a fixed or floating base.
+            operands: Spatial cells and joints for a fixed or floating base.
             device (str | wp.Device): Warp device or device alias for copied constants and recorded
                 evaluation.
-            floating (bool): Whether operands and input states include a spatial floating base.
             strain: Native spatial strain terms or None for a fixed basis.
             point_operands: Shared device constants for spatial PCS.
 
@@ -674,13 +674,11 @@ class RecordedDynamics:
         """
         self.device = wp.get_device(device)
         self.operands = operands
-        self.floating = floating
+        self.floating = operands.floating
         self.segments = int(operands.num_segments)
         self.cells = int(operands.num_cells)
-        self.internal = int(
-            operands.num_internal_dofs if floating else operands.num_dofs
-        )
-        self.velocities = self.internal + (6 if floating else 0)
+        self.internal = int(operands.num_internal_dofs)
+        self.velocities = int(operands.num_velocities)
         self.local = int(operands.max_dof)
         # A joint or strain coordinate belongs to exactly one segment.
         self.dof_to_segment = wp.array(
@@ -721,9 +719,7 @@ class RecordedDynamics:
                 mass.reshape((-1, mass.shape[-1])), dtype=wp.float64, device=self.device
             )
             self.gravity = wp.array(
-                np.asarray(
-                    operands.gravity_world if floating else operands.gravity_base
-                ),
+                np.asarray(operands.gravity),
                 dtype=wp.float64,
                 device=self.device,
             )

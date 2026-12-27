@@ -3,7 +3,6 @@
 from collections.abc import Callable
 
 from ..operands import (
-    FloatingSpatialCellOperands,
     PlanarCellOperands,
     PlanarPointOperands,
     SpatialCellOperands,
@@ -31,8 +30,7 @@ def prepare_inertial_force_and_jvp(
     operands: PlanarPointOperands
     | SpatialPointOperands
     | PlanarCellOperands
-    | SpatialCellOperands
-    | FloatingSpatialCellOperands,
+    | SpatialCellOperands,
     batch_size: int,
     device,
     *,
@@ -61,7 +59,7 @@ def prepare_inertial_force_and_jvp(
         return planar_cells.prepare_inertial_force_and_jvp(
             operands, batch_size, device, directions=directions
         )
-    if isinstance(operands, (SpatialCellOperands, FloatingSpatialCellOperands)):
+    if isinstance(operands, SpatialCellOperands):
         return spatial_cells.prepare_inertial_force_and_jvp(
             operands, batch_size, device, directions=directions
         )

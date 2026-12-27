@@ -60,7 +60,7 @@ def validate_history_shapes(
     if tuple(array.shape for array in history) != expected:
         raise ValueError(
             "Recursive GVS dynamics requires node-history buffers allocated by "
-            "GVSPipelineShapes.chain_outputs() (or its floating variant)."
+            "GVSPipelineShapes.chain_outputs()."
         )
 
 

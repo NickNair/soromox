@@ -86,39 +86,14 @@ class PlanarCellOperands:
 
 
 class SpatialCellOperands(eqx.Module):
-    """SE(3) cells and joints for a fixed base with gravity in the mount frame."""
+    """SE(3) cells and joints for GVS dynamics and recorded PCS dynamics.
 
-    num_segments: int = eqx.field(static=True)
-    num_cells: int = eqx.field(static=True)
-    num_dofs: int = eqx.field(static=True)
-    max_dof: int = eqx.field(static=True)
-    block_dim: int = eqx.field(static=True)
+    Joint and link indices address internal coordinates. A floating base adds
+    seven configuration entries and six velocities before those coordinates.
+    Gravity uses world axes for floating rods and mount axes for fixed rods.
+    """
 
-    segment_lengths: Array
-    cell_widths: Array
-
-    joint_local_to_global: Array
-    joint_global_to_local: Array
-    link_local_to_global: Array
-    link_global_to_local: Array
-    active_dofs_per_segment: Array
-
-    joint_basis: Array
-    joint_reference: Array
-    link_basis_rows: Array
-    link_basis_z1_values: Array
-    link_basis_z2_values: Array
-    link_constant_strain: Array
-    link_reference_z1: Array
-    link_reference_z2: Array
-
-    weighted_inertias: Array
-    gravity_base: Array
-
-
-class FloatingSpatialCellOperands(eqx.Module):
-    """SE(3) cells and joints with floating base velocities and world gravity."""
-
+    floating: bool = eqx.field(static=True)
     num_segments: int = eqx.field(static=True)
     num_cells: int = eqx.field(static=True)
     num_internal_dofs: int = eqx.field(static=True)
@@ -145,7 +120,7 @@ class FloatingSpatialCellOperands(eqx.Module):
     link_reference_z2: Array
 
     weighted_inertias: Array
-    gravity_world: Array
+    gravity: Array
 
 
 @dataclass(frozen=True, slots=True)

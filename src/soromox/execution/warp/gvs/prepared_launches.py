@@ -30,7 +30,6 @@ from . import (
 from .cell import CellProjection
 from .operands import (
     GVSFloatingKinematicsOperands,
-    GVSFloatingPipelineShapes,
     GVSKinematicsOperands,
     GVSKinematicsShapes,
     GVSPipelineShapes,
@@ -228,18 +227,16 @@ def dynamics(model, batch_size, device):
     Returns:
         Callable writing the three dynamics terms.
     """
-    floating = model.floating_base
     op = dynamics_operands(model, device)
-    local = _LocalTerms(op, batch_size, model.num_internal_dofs, device)
-    shapes = (
-        GVSFloatingPipelineShapes if floating else GVSPipelineShapes
-    ).from_operands(op, batch_size=batch_size)
+    floating = op.floating
+    local = _LocalTerms(op, batch_size, op.num_internal_dofs, device)
+    shapes = GVSPipelineShapes.from_operands(op, batch_size=batch_size)
     masses = op.weighted_inertias
     args = (
         local.inverse,
         array(op.active_dofs_per_segment, device),
         array(masses.reshape(-1, masses.shape[-1]), device),
-        array(op.gravity_world if floating else op.gravity_base, device),
+        array(op.gravity, device),
         *local.terms,
         local.count,
         array([op.block_dim], device),

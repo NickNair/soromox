@@ -41,7 +41,6 @@ from soromox.execution.warp.gvs.actuation.operands import (
 )
 from soromox.execution.warp.gvs.operands import (
     GVSFloatingKinematicsOperands,
-    GVSFloatingOperands,
     GVSKinematicsOperands,
     GVSOperands,
 )
@@ -384,12 +383,7 @@ def _execute_gvs_batch(model: DynamicsModel, q: Array, v: Array) -> DynamicsTerm
     """
 
     _validate_batch(q, v, "GVS")
-    block_dim = _gvs_model_block_dim(model)
-    operands = (
-        GVSFloatingOperands.from_model(model, block_dim=block_dim)
-        if model.floating_base
-        else GVSOperands.from_model(model, block_dim=block_dim)
-    )
+    operands = GVSOperands.from_model(model, block_dim=_gvs_model_block_dim(model))
     return execute_dynamics_terms("gvs", operands, q, v)
 
 
@@ -426,19 +420,8 @@ def _execute_gvs_dynamics_actuation_batch(
 
     _validate_batch(q, v, "GVS")
     _validate_actuation_batch(q, controls, "GVS")
-    floating = model.floating_base
-    dynamics = (
-        GVSFloatingOperands.from_model(
-            model,
-            block_dim=_gvs_model_block_dim(model),
-        )
-        if floating
-        else GVSOperands.from_model(
-            model,
-            block_dim=_gvs_model_block_dim(model),
-        )
-    )
-    actuation_model = model._fixed_base_robot_at_pose() if floating else model
+    dynamics = GVSOperands.from_model(model, block_dim=_gvs_model_block_dim(model))
+    actuation_model = model._fixed_base_robot_at_pose() if dynamics.floating else model
     actuation = GVSThreadlikeOperands.from_model(actuation_model)
     return execute_dynamics_and_threadlike_actuation_force(
         "gvs", dynamics, actuation, q, v, controls

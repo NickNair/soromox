@@ -52,10 +52,7 @@ from soromox.execution.warp.rod.cell import (
     _dynamic_strain_rate,
     evaluate_cell_kinematics,
 )
-from soromox.execution.warp.rod.operands import (
-    FloatingSpatialCellOperands,
-    SpatialCellOperands,
-)
+from soromox.execution.warp.rod.operands import SpatialCellOperands
 
 from ..common import direction_rows, prepare_launch
 from ..spatial_motion import (
@@ -659,7 +656,7 @@ def _single_chain_kernel(data: SpatialInertialForceAndJVPData):
 
 
 def prepare_inertial_force_and_jvp(
-    operands: SpatialCellOperands | FloatingSpatialCellOperands,
+    operands: SpatialCellOperands,
     batch_size: int,
     device,
     *,
@@ -683,8 +680,8 @@ def prepare_inertial_force_and_jvp(
         )
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
-    floating = isinstance(operands, FloatingSpatialCellOperands)
-    nv = int(operands.num_velocities if floating else operands.num_dofs)
+    floating = operands.floating
+    nv = int(operands.num_velocities)
     nq = nv + int(floating)
     segments = int(operands.num_segments)
     cells = int(operands.num_cells)
@@ -743,9 +740,7 @@ def prepare_inertial_force_and_jvp(
     data.cell_widths = array(np.reshape(operands.cell_widths, (items,)), device)
     masses = np.asarray(operands.weighted_inertias)
     data.weighted_inertias = array(masses.reshape(-1, masses.shape[-1]), device)
-    data.gravity = array(
-        operands.gravity_world if floating else operands.gravity_base, device
-    )
+    data.gravity = array(operands.gravity, device)
     data.num_cells = array([cells], device)
     data.link_constant_strain = array(operands.link_constant_strain, device)
 

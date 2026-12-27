@@ -9,7 +9,6 @@ from numpy.testing import assert_allclose
 
 from soromox.execution.warp import RodDesignParameters
 from soromox.execution.warp.gvs import (
-    GVSFloatingOperands,
     GVSOperands,
 )
 from soromox.execution.warp.gvs import recording as gvs_recording
@@ -367,9 +366,7 @@ def test_native_strain_dynamics_and_recorded_gradients(
             q.at[:7].set(jnp.array([1.0, 0.02, -0.03, 0.04, 0.1, 0.2, 0.3]))
         )
     v = jnp.linspace(0.08, -0.06, model.num_velocities)
-    operands = (GVSFloatingOperands if floating else GVSOperands).from_model(
-        model, block_dim=1
-    )
+    operands = GVSOperands.from_model(model, block_dim=1)
     expected = model.dynamics_terms(q, v, backend="jax")
     actual = execute_dynamics_terms(operands, q[None], v[None])
     for a, e in zip(actual, expected, strict=True):

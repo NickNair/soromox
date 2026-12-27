@@ -23,9 +23,7 @@ def dynamics(model, device) -> RecordedDynamics:
     strain = native_strain_data(
         operands.strain_parameterization, device=device, requires_grad=True
     )
-    return RecordedDynamics(
-        operands, device=device, floating=model.floating_base, strain=strain
-    )
+    return RecordedDynamics(operands, device=device, strain=strain)
 
 
 def kinematics(model, material_points, dynamics) -> RecordedKinematics:

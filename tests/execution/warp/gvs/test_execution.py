@@ -147,44 +147,57 @@ def _all_basis_family_model() -> GVS:
     )
 
 
+@pytest.mark.parametrize("floating", [False, True])
 def test_gvs_operands_are_views_over_precomputed_model_data(
-    make_gvs_model: Callable[[str], Any],
+    make_gvs_model: Callable[..., Any],
+    floating: bool,
 ) -> None:
     """Keep preprocessing in the model and the executor contract minimal.
 
     Args:
         make_gvs_model: Factory for the GVS model and its backend configuration.
+        floating: Whether to include the six base velocities.
 
     Returns:
         None.
     """
 
-    model = make_gvs_model("jax")
+    model = make_gvs_model("jax", floating_base=floating, fixed_mount=floating)
     operands = GVSOperands.from_model(model, block_dim=128)
 
     assert operands.num_segments == model.num_segments
-    assert operands.num_dofs == model.num_internal_dofs
+    assert operands.floating is floating
+    assert operands.num_internal_dofs == model.num_internal_dofs
+    assert operands.num_velocities == model.num_velocities
     assert operands.num_cells == model.max_num_integration_points - 1
     assert operands.block_dim == 128
     assert operands.joint_basis is model.B_joint
     assert operands.link_basis_z1_values is model.scaled_B_Z1_values
     assert operands.weighted_inertias is model.weighted_inertias
-    assert_allclose(operands.gravity_base, model.gravity_base, rtol=0.0, atol=0.0)
+    assert_allclose(
+        operands.gravity,
+        model.g if floating else model.gravity_base,
+        rtol=0.0,
+        atol=0.0,
+    )
 
 
+@pytest.mark.parametrize("floating", [False, True])
 def test_gvs_pipeline_shapes_cover_public_workspace_and_outputs(
-    make_gvs_model: Callable[[str], Any],
+    make_gvs_model: Callable[..., Any],
+    floating: bool,
 ) -> None:
     """Provide external Warp solvers one allocation contract for fixed topology.
 
     Args:
         make_gvs_model: Factory for the GVS model and its backend configuration.
+        floating: Whether to include the six base velocities.
 
     Returns:
         None.
     """
 
-    model = make_gvs_model("jax")
+    model = make_gvs_model("jax", floating_base=floating, fixed_mount=floating)
     operands = GVSOperands.from_model(model, block_dim=128)
     shapes = GVSPipelineShapes.from_operands(operands, batch_size=3)
 
@@ -196,10 +209,10 @@ def test_gvs_pipeline_shapes_cover_public_workspace_and_outputs(
     )
     assert shapes.chain_outputs()["inertia"] == (
         3,
-        model.num_internal_dofs,
-        model.num_internal_dofs,
+        model.num_velocities,
+        model.num_velocities,
     )
-    assert shapes.chain_outputs()["gravity_force"] == (3, model.num_internal_dofs)
+    assert shapes.chain_outputs()["gravity_force"] == (3, model.num_velocities)
 
 
 @pytest.mark.parametrize(

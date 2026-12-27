@@ -72,8 +72,6 @@ def test_gvs_public_names_are_discoverable_without_loading_warp() -> None:
         "GVSOperandSource",
         "GVSKinematicsOperands",
         "GVSKinematicsShapes",
-        "GVSFloatingOperands",
-        "GVSFloatingPipelineShapes",
         "GVSOperands",
         "GVSPipelineShapes",
         "GVSThreadlikeOperands",
@@ -732,12 +730,12 @@ def test_warp_model_import_boundaries() -> None:
 
 
 def test_spatial_cell_operands() -> None:
-    """GVS extends the same fixed and floating spatial layouts used by PCS."""
-    from soromox.execution.warp.gvs.operands import GVSFloatingOperands, GVSOperands
+    """GVS and recorded PCS share one spatial cell layout for either base."""
+    from soromox.execution.warp.gvs.operands import GVSOperands
     from soromox.execution.warp.rod import operands
 
     assert issubclass(GVSOperands, operands.SpatialCellOperands)
-    assert issubclass(GVSFloatingOperands, operands.FloatingSpatialCellOperands)
+    assert not hasattr(operands, "FloatingSpatialCellOperands")
     assert not hasattr(operands, "RodOperands")
     assert not hasattr(operands, "FloatingRodOperands")
 

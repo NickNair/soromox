@@ -12,7 +12,6 @@ from jax import Array
 from soromox.execution.types import GVSStrainOperands
 from soromox.execution.warp.config import gvs_block_dim
 from soromox.execution.warp.rod.operands import (
-    FloatingSpatialCellOperands,
     RodKinematicsOperands,
     SpatialCellOperands,
 )
@@ -39,7 +38,6 @@ class GVSOperandSource(Protocol):
     floating_base: bool
     num_internal_dofs: int
     num_velocities: int
-    num_dofs: int
     max_dof: int
     max_num_integration_points: int
     B_Xs: Array
@@ -106,9 +104,11 @@ class GVSOperands(SpatialCellOperands):
     views and caller-owned output buffers for steady-state stepping.
 
     Attributes:
+        floating: Whether the base moves.
         num_segments: Number of serial joint-link segments.
         num_cells: Integration cells per padded segment.
-        num_dofs: Number of active generalized coordinates.
+        num_internal_dofs: Number of joint and link coordinates.
+        num_velocities: Total velocity width, including any base velocities.
         max_dof: Padded local coordinate width shared by joints and links.
         block_dim: Cooperative lanes used by the persistent chain launch.
         segment_lengths: Physical length of every segment.
@@ -129,7 +129,7 @@ class GVSOperands(SpatialCellOperands):
         link_reference_z2: Reference strains at second Magnus nodes.
         weighted_inertias: Weighted diagonal inertia, or row-major full
             matrices with an additional unit-weight link-tip slot.
-        gravity_base: Spatial gravity acceleration expressed in the base frame.
+        gravity: Spatial gravity in world axes for floating bases and mount axes otherwise.
         strain_parameterization: Native GVS strain operands or None for a fixed basis.
     """
 
@@ -147,67 +147,8 @@ class GVSOperands(SpatialCellOperands):
         Returns:
             Model arrays and the per-segment integration flags.
         """
-        if model.floating_base:
-            raise ValueError("Fixed GVS Warp operands require a fixed-base model.")
         return cls(
-            num_segments=model.num_segments,
-            num_cells=model.max_num_integration_points - 1,
-            num_dofs=model.num_internal_dofs,
-            max_dof=model.max_dof,
-            block_dim=block_dim,
-            segment_lengths=model.segment_lengths,
-            cell_widths=model.cell_widths,
-            joint_local_to_global=model.joint_local_to_global,
-            joint_global_to_local=model.joint_global_to_local,
-            link_local_to_global=model.link_local_to_global,
-            link_global_to_local=model.link_global_to_local,
-            active_dofs_per_segment=model.active_dofs_per_segment,
-            joint_basis=model.B_joint,
-            joint_reference=model.xi_ref_joint,
-            link_basis_rows=model.link_basis_rows,
-            link_basis_z1_values=model.scaled_B_Z1_values,
-            link_basis_z2_values=model.scaled_B_Z2_values,
-            link_constant_strain=_link_constant_strain(model),
-            link_reference_z1=model.xi_ref_Z1,
-            link_reference_z2=model.xi_ref_Z2,
-            weighted_inertias=model.weighted_inertias,
-            gravity_base=model.gravity_base,
-            strain_parameterization=None
-            if model._uses_fixed_strain_basis
-            else GVSStrainOperands.from_model(model),
-        )
-
-
-class GVSFloatingOperands(FloatingSpatialCellOperands):
-    """Runtime data for a statically augmented floating GVS Warp pipeline.
-
-    Local joint and link operands are shared with :class:`GVSOperands`.
-    Separate static internal and total dimensions keep runtime base state out
-    of the fixed persistent kernel and allocate augmented workspaces only for
-    floating models.
-    """
-
-    strain_parameterization: GVSStrainOperands | None = None
-
-    @classmethod
-    def from_model(
-        cls, model: GVSOperandSource, *, block_dim: int
-    ) -> GVSFloatingOperands:
-        """Build floating operands over a precomputed GVS model.
-
-        Args:
-            model: Floating GVS model satisfying :class:`GVSOperandSource`.
-            block_dim: Cooperative threads per chain block, or one on CPU.
-
-        Returns:
-            Operand bundle referencing existing model arrays without copies.
-
-        Raises:
-            ValueError: If ``model`` is fixed-base.
-        """
-        if not model.floating_base:
-            raise ValueError("Floating GVS Warp operands require a floating model.")
-        return cls(
+            floating=model.floating_base,
             num_segments=model.num_segments,
             num_cells=model.max_num_integration_points - 1,
             num_internal_dofs=model.num_internal_dofs,
@@ -230,7 +171,7 @@ class GVSFloatingOperands(FloatingSpatialCellOperands):
             link_reference_z1=model.xi_ref_Z1,
             link_reference_z2=model.xi_ref_Z2,
             weighted_inertias=model.weighted_inertias,
-            gravity_world=model.g,
+            gravity=model.g if model.floating_base else model.gravity_base,
             strain_parameterization=None
             if model._uses_fixed_strain_basis
             else GVSStrainOperands.from_model(model),
@@ -243,21 +184,21 @@ class GVSPipelineShapes:
 
     External integrators can construct this object once for their fixed batch
     size, allocate Warp arrays for each returned output mapping, and reuse those
-    buffers for every step and CUDA graph replay. The names match the arguments
-    of :func:`launch_homogeneous_joint_terms`, :func:`launch_homogeneous_cell_terms`, and
-    :func:`launch_homogeneous_persistent_chain`.
+    buffers for every step and CUDA graph replay. The joint and cell stages
+    operate on internal coordinates. Chain outputs include all velocities,
+    including the six root velocities of a floating base.
 
     Attributes:
         batch_size: Number of independent environments.
         num_segments: Number of serial joint-link segments.
-        num_dofs: Number of active generalized coordinates.
+        num_velocities: Number of generalized velocities, including any base motion.
         max_dof: Padded local coordinate width.
         num_cells: Integration cells per segment.
     """
 
     batch_size: int
     num_segments: int
-    num_dofs: int
+    num_velocities: int
     max_dof: int
     num_cells: int
 
@@ -287,7 +228,7 @@ class GVSPipelineShapes:
         return cls(
             batch_size=batch_size,
             num_segments=operands.num_segments,
-            num_dofs=operands.num_dofs,
+            num_velocities=operands.num_velocities,
             max_dof=operands.max_dof,
             num_cells=operands.num_cells,
         )
@@ -347,47 +288,13 @@ class GVSPipelineShapes:
         rows = self.batch_size * 6
         history_rows = rows * (self.num_segments * (self.num_cells + 1) + 1)
         return {
-            "mass_wrenches": (history_rows, self.num_dofs),
+            "mass_wrenches": (history_rows, self.num_velocities),
             "velocity_wrenches": (history_rows, 1),
             "gravity_wrenches": (history_rows, 1),
-            "inertia": (self.batch_size, self.num_dofs, self.num_dofs),
-            "coriolis_v": (self.batch_size, self.num_dofs),
-            "gravity_force": (self.batch_size, self.num_dofs),
+            "inertia": (self.batch_size, self.num_velocities, self.num_velocities),
+            "coriolis_v": (self.batch_size, self.num_velocities),
+            "gravity_force": (self.batch_size, self.num_velocities),
         }
-
-
-@dataclass(frozen=True)
-class GVSFloatingPipelineShapes(GVSPipelineShapes):
-    """Allocation contract for augmented floating GVS workspaces."""
-
-    @classmethod
-    def from_operands(
-        cls, operands: GVSFloatingOperands, *, batch_size: int
-    ) -> GVSFloatingPipelineShapes:
-        """Construct augmented shapes using the total velocity dimension.
-
-        Args:
-            operands: Floating runtime operand bundle.
-            batch_size: Positive number of independent environments.
-
-        Returns:
-            Immutable floating GVS allocation contract.
-
-        Raises:
-            TypeError: If ``batch_size`` is not an integer or is a boolean.
-            ValueError: If ``batch_size`` is not positive.
-        """
-        if isinstance(batch_size, bool) or not isinstance(batch_size, int):
-            raise TypeError("batch_size must be an integer.")
-        if batch_size < 1:
-            raise ValueError("batch_size must be positive.")
-        return cls(
-            batch_size=batch_size,
-            num_segments=operands.num_segments,
-            num_dofs=operands.num_velocities,
-            max_dof=operands.max_dof,
-            num_cells=operands.num_cells,
-        )
 
 
 class GVSKinematicsOperands(eqx.Module):
@@ -690,8 +597,8 @@ class GVSKinematicsShapes:
         return self.batch_size, self.num_dofs
 
 
-def dynamics_operands(model, device) -> GVSOperands | GVSFloatingOperands:
-    """Choose fixed or augmented GVS dynamics operands.
+def dynamics_operands(model, device) -> GVSOperands:
+    """Prepare GVS dynamics operands for either base type.
 
     Args:
         model: GVS model.
@@ -700,13 +607,12 @@ def dynamics_operands(model, device) -> GVSOperands | GVSFloatingOperands:
     Returns:
         Runtime model operands with a device-specific lane count.
     """
-    cls = GVSFloatingOperands if model.floating_base else GVSOperands
-    return cls.from_model(
+    return GVSOperands.from_model(
         model, block_dim=gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
     )
 
 
-def recorded_dynamics_operands(model, device) -> GVSOperands | GVSFloatingOperands:
+def recorded_dynamics_operands(model, device) -> GVSOperands:
     """Prepare the same GVS geometry and strain fields as the forward sweep.
 
     Args:
@@ -751,8 +657,6 @@ __all__ = [
     "GVSKinematicsOperands",
     "GVSKinematicsShapes",
     "GVSOperandSource",
-    "GVSFloatingOperands",
-    "GVSFloatingPipelineShapes",
     "GVSOperands",
     "GVSPipelineShapes",
     "dynamics_operands",

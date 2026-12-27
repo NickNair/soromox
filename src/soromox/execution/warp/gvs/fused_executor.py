@@ -24,8 +24,6 @@ from soromox.execution.warp.gvs.fused import (
     gvs_dynamics_and_threadlike_actuation_force,
 )
 from soromox.execution.warp.gvs.operands import (
-    GVSFloatingOperands,
-    GVSFloatingPipelineShapes,
     GVSOperands,
     GVSPipelineShapes,
 )
@@ -34,7 +32,7 @@ SPATIAL_DIM = 6
 
 
 def execute_dynamics_and_threadlike_actuation_force(
-    dynamics: GVSOperands | GVSFloatingOperands,
+    dynamics: GVSOperands,
     actuation: GVSThreadlikeOperands,
     q: Array,
     v: Array,
@@ -53,7 +51,7 @@ def execute_dynamics_and_threadlike_actuation_force(
         Batched inertia, convective force, gravity force and actuator effort.
     """
 
-    floating = isinstance(dynamics, GVSFloatingOperands)
+    floating = dynamics.floating
     q_internal = q[:, 7:] if floating else q
     v_internal = v[:, 6:] if floating else v
     if dynamics.strain_parameterization is not None:
@@ -79,11 +77,7 @@ def execute_dynamics_and_threadlike_actuation_force(
     num_segments = dynamics.num_segments
     joint_rows = batch_size * num_segments * SPATIAL_DIM
     cell_rows = batch_size * num_segments * dynamics.num_cells * SPATIAL_DIM
-    dynamics_shapes = (
-        GVSFloatingPipelineShapes.from_operands(dynamics, batch_size=batch_size)
-        if floating
-        else GVSPipelineShapes.from_operands(dynamics, batch_size=batch_size)
-    )
+    dynamics_shapes = GVSPipelineShapes.from_operands(dynamics, batch_size=batch_size)
     actuation_shapes = GVSThreadlikeShapes.from_operands(
         actuation, batch_size=batch_size
     )
@@ -108,7 +102,7 @@ def execute_dynamics_and_threadlike_actuation_force(
         dynamics.link_global_to_local,
         dynamics.active_dofs_per_segment,
         dynamics.weighted_inertias.reshape(-1, dynamics.weighted_inertias.shape[-1]),
-        dynamics.gravity_world if floating else dynamics.gravity_base,
+        dynamics.gravity,
         joint[0].reshape(joint_rows, SPATIAL_DIM),
         joint[1].reshape(joint_rows, SPATIAL_DIM),
         joint[2].reshape(joint_rows, q_internal.shape[1]),

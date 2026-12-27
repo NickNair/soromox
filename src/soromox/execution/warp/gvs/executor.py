@@ -15,8 +15,6 @@ from soromox.execution.warp.gvs.floating_chain import (
     scalable_floating_persistent_chain,
 )
 from soromox.execution.warp.gvs.operands import (
-    GVSFloatingOperands,
-    GVSFloatingPipelineShapes,
     GVSOperands,
     GVSPipelineShapes,
 )
@@ -43,7 +41,7 @@ def _gather_local(values: Array, local_to_global: Array) -> Array:
 
 
 def _cell_terms(
-    operands: GVSOperands | GVSFloatingOperands,
+    operands: GVSOperands,
     q_link: Array,
     v_link: Array,
 ) -> tuple[Array, Array, Array, Array, Array]:
@@ -64,12 +62,7 @@ def _cell_terms(
     num_segments = operands.num_segments
     num_cells = operands.num_cells
     max_dof = operands.max_dof
-    shape_type = (
-        GVSFloatingPipelineShapes
-        if isinstance(operands, GVSFloatingOperands)
-        else GVSPipelineShapes
-    )
-    output_dims = shape_type.from_operands(
+    output_dims = GVSPipelineShapes.from_operands(
         operands, batch_size=batch_size
     ).cell_outputs()
     field = operands.strain_parameterization
@@ -142,7 +135,7 @@ def _cell_terms(
 
 
 def _local_dynamics_terms(
-    operands: GVSOperands | GVSFloatingOperands,
+    operands: GVSOperands,
     q_internal: Array,
     v_internal: Array,
 ) -> tuple[Array, ...]:
@@ -171,7 +164,7 @@ def _local_dynamics_terms(
 
 
 def execute_dynamics_terms(
-    operands: GVSOperands | GVSFloatingOperands, q: Array, v: Array
+    operands: GVSOperands, q: Array, v: Array
 ) -> tuple[Array, Array, Array]:
     """Assemble batched fixed or floating GVS dynamics in Warp.
 
@@ -187,7 +180,7 @@ def execute_dynamics_terms(
     Returns:
         Batched inertia, convective-force, and gravity-force terms.
     """
-    floating = isinstance(operands, GVSFloatingOperands)
+    floating = operands.floating
     q_internal = q[:, 7:] if floating else q
     v_internal = v[:, 6:] if floating else v
     (
@@ -210,15 +203,14 @@ def execute_dynamics_terms(
     max_dof = operands.max_dof
     joint_rows = batch_size * num_segments * SPATIAL_DIM
     cell_rows = batch_size * num_segments * num_cells * SPATIAL_DIM
-    shape_type = GVSFloatingPipelineShapes if floating else GVSPipelineShapes
-    output_dims = shape_type.from_operands(
+    output_dims = GVSPipelineShapes.from_operands(
         operands, batch_size=batch_size
     ).chain_outputs()
     common = (
         operands.link_global_to_local,
         operands.active_dofs_per_segment,
         operands.weighted_inertias.reshape(-1, operands.weighted_inertias.shape[-1]),
-        operands.gravity_world if floating else operands.gravity_base,
+        operands.gravity,
         joint_adjoint.reshape(joint_rows, SPATIAL_DIM),
         joint_adjoint_dot.reshape(joint_rows, SPATIAL_DIM),
         joint_tangent.reshape(joint_rows, num_internal_dofs),

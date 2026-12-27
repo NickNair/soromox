@@ -54,8 +54,12 @@ Describe the delta from the last release, not intermediate development changes.
   `directions` per state by keyword
   ([#339](https://github.com/phi-lab-research/soromox/pull/339),
   [#346](https://github.com/phi-lab-research/soromox/pull/346)).
-- In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
-  `SpatialCellOperands` and `FloatingRodOperands` with `FloatingSpatialCellOperands`
+- In `soromox.execution.warp.rod.operands`, use `SpatialCellOperands` for
+  both `RodOperands` and `FloatingRodOperands`. In `soromox.execution.warp.gvs`,
+  replace `GVSFloatingOperands` and `GVSFloatingPipelineShapes` with
+  `GVSOperands` and `GVSPipelineShapes`. Use `floating` and `gravity` on
+  the operands, `num_internal_dofs` for internal coordinates and
+  `num_velocities` for [dynamics output shapes](../api/execution/warp/index.md#evaluate-a-rod)
   ([#339](https://github.com/phi-lab-research/soromox/pull/339),
   [#358](https://github.com/phi-lab-research/soromox/pull/358)).
 - Custom Warp kernels should import `SpatialRodJetData` from

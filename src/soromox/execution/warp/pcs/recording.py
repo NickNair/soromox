@@ -26,7 +26,6 @@ def dynamics(model, device, *, point_operands=None) -> RecordedDynamics:
     return RecordedDynamics(
         operands,
         device=device,
-        floating=model.floating_base,
         point_operands=point_operands,
     )
 

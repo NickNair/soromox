@@ -18,7 +18,6 @@ from ..common import joints, joints_cooperative
 from . import cell, kinematics, packed
 from .operands import (
     GVSFloatingKinematicsOperands,
-    GVSFloatingPipelineShapes,
     GVSKinematicsOperands,
     GVSKinematicsShapes,
     GVSPipelineShapes,
@@ -319,19 +318,14 @@ class PackedGVSLaunches(PackedLaunches):
             None. Appends the chain commands.
         """
         worlds = []
-        counts = [m.num_velocities for m in self.models]
+        counts = [op.num_velocities for op in self.ops]
         lanes = array([self.block], self.device)
-        for model, op, local, q_row, v_row, out in zip(
-            self.models, self.ops, self.local, q, v, outputs, strict=True
+        for op, local, q_row, v_row, out in zip(
+            self.ops, self.local, q, v, outputs, strict=True
         ):
-            shapes = (
-                GVSFloatingPipelineShapes if model.floating_base else GVSPipelineShapes
-            ).from_operands(op, batch_size=1)
+            shapes = GVSPipelineShapes.from_operands(op, batch_size=1)
             mass, bias, gravity = chain_workspace(shapes, self.device)
-            g = array(
-                op.gravity_world if model.floating_base else op.gravity_base,
-                self.device,
-            )
+            g = array(op.gravity, self.device)
             weights = op.weighted_inertias
             worlds.append(
                 descriptor(
@@ -361,11 +355,11 @@ class PackedGVSLaunches(PackedLaunches):
                     inertia=out.inertia,
                     coriolis_v=out.bias,
                     gravity_force=out.gravity,
-                    base_pose=q_row[:, :7] if model.floating_base else q_row,
+                    base_pose=q_row[:, :7] if op.floating else q_row,
                 )
             )
         table = self._table(worlds, packed.GVSMixedChainData)
-        variants = array([int(m.floating_base) for m in self.models], self.device)
+        variants = array([int(op.floating) for op in self.ops], self.device)
         self.storage.append(variants)
         sweep = (
             packed.packed_mixed_chain_sweep_kernel

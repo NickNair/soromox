@@ -11,7 +11,6 @@ from jax import Array
 
 from soromox.execution.config import PCSBackendParams
 from soromox.execution.warp.rod.operands import (
-    FloatingSpatialCellOperands,
     RodKinematicsOperands,
     SpatialCellOperands,
 )
@@ -694,9 +693,7 @@ def _cell_endpoints(model):
     return np.asarray(model.dynamics_local_points) / np.asarray(model.L)[:, None]
 
 
-def recorded_dynamics_operands(
-    model, device
-) -> SpatialCellOperands | FloatingSpatialCellOperands:
+def recorded_dynamics_operands(model, device) -> SpatialCellOperands:
     """Build the shared spatial recording operands from the PCS quadrature grid.
 
     Args:
@@ -743,36 +740,33 @@ def recorded_dynamics_operands(
     basis[segment, local] = scales[active]
     values = np.repeat(basis[:, None, :], cells, axis=1)
     strains = np.repeat(reference[:, None, :], cells, axis=1)
-    common = {
-        "num_segments": count,
-        "num_cells": cells,
-        "max_dof": width,
-        "block_dim": 1,
-        "segment_lengths": lengths,
-        "cell_widths": np.diff(points, axis=1, prepend=0.0),
-        "joint_local_to_global": np.full_like(mapping, -1),
-        "joint_global_to_local": np.full_like(inverse, -1),
-        "link_local_to_global": mapping,
-        "link_global_to_local": inverse,
-        "active_dofs_per_segment": model.active_dof_ends,
-        "joint_basis": np.zeros((count, 6, width)),
-        "joint_reference": np.zeros((count, 6)),
-        "link_basis_rows": rows,
-        "link_basis_z1_values": values,
-        "link_basis_z2_values": values,
-        "link_constant_strain": np.ones(count, dtype=np.int32),
-        "link_reference_z1": strains,
-        "link_reference_z2": strains,
-        "weighted_inertias": masses,
-    }
-    if model.floating_base:
-        return FloatingSpatialCellOperands(
-            **common,
-            num_internal_dofs=dofs,
-            num_velocities=dofs + 6,
-            gravity_world=gravity,
-        )
-    return SpatialCellOperands(**common, num_dofs=dofs, gravity_base=gravity)
+    # Recording embeds planar rods in SE(3), including all six base velocities.
+    return SpatialCellOperands(
+        floating=model.floating_base,
+        num_segments=count,
+        num_cells=cells,
+        num_internal_dofs=dofs,
+        num_velocities=dofs + (6 if model.floating_base else 0),
+        max_dof=width,
+        block_dim=1,
+        segment_lengths=lengths,
+        cell_widths=np.diff(points, axis=1, prepend=0.0),
+        joint_local_to_global=np.full_like(mapping, -1),
+        joint_global_to_local=np.full_like(inverse, -1),
+        link_local_to_global=mapping,
+        link_global_to_local=inverse,
+        active_dofs_per_segment=model.active_dof_ends,
+        joint_basis=np.zeros((count, 6, width)),
+        joint_reference=np.zeros((count, 6)),
+        link_basis_rows=rows,
+        link_basis_z1_values=values,
+        link_basis_z2_values=values,
+        link_constant_strain=np.ones(count, dtype=np.int32),
+        link_reference_z1=strains,
+        link_reference_z2=strains,
+        weighted_inertias=masses,
+        gravity=gravity,
+    )
 
 
 def recorded_kinematics_operands(model) -> RodKinematicsOperands:
