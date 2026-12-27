@@ -34,7 +34,7 @@ from soromox.execution.warp.gvs.kinematics import (
     GVSNodePosesData,
     homogeneous_gvs_node_poses_kernel,
 )
-from soromox.execution.warp.rod.samples import (
+from soromox.execution.warp.rod.samples.spatial_cells import (
     _basis_column_value,
     _load_node_pose,
     _relative_pose_from_inverse_adjoint,

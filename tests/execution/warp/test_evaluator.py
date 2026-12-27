@@ -1,6 +1,7 @@
 """Contracts shared by prepared native PCS and GVS operations."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -28,7 +29,7 @@ from soromox.execution.warp.recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
-from soromox.execution.warp.rod.cells.grid import GVSCellGrid
+from soromox.execution.warp.rod.cells.grid import RodCellGrid
 from soromox.execution.warp.rod.forward_dynamics import (
     AnalyticalAccelerationJVP,
     JetAccelerationJVP,
@@ -41,28 +42,37 @@ from soromox.execution.warp.rod.operands import (
     PlanarPointOperands,
     SpatialPointOperands,
 )
+from soromox.execution.warp.rod.points.grid import RodPointGrid
 from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
 
-from ._equivalence import inertial_directions, inertial_force_jvp
+from ._equivalence import (
+    inertial_directions,
+    inertial_force_jvp,
+    jax_dynamics_terms,
+    jax_material_samples,
+)
 
 
 @pytest.mark.parametrize(
-    "factory, constant_segments",
+    "family, constant_segments",
     [
-        ("make_planar_pcs_model", ()),
-        ("make_pcs_model", ()),
-        ("make_gvs_model", ()),
-        pytest.param("make_gvs_model", (0, 1), id="gvs-constant"),
-        pytest.param("make_gvs_model", (1,), id="gvs-mixed"),
+        ("planar_pcs", ()),
+        ("pcs", ()),
+        ("gvs", ()),
+        ("planar_gvs", ()),
+        pytest.param("gvs", (0, 1), id="gvs-constant"),
+        pytest.param("gvs", (1,), id="gvs-mixed"),
     ],
 )
 @pytest.mark.parametrize("floating", [False, True])
-def test_forward(request, factory, constant_segments, floating, native_warp_device):
+def test_forward(
+    make_rod_model, family, constant_segments, floating, native_warp_device
+):
     """Compare dense native launches with JAX, including reduced outputs.
 
     Args:
-        request: Fixture resolver.
-        factory: Model factory name.
+        make_rod_model: Reference rod factory.
+        family: Rod family.
         constant_segments: GVS links with order zero on every active row.
         floating: Include the base configuration and velocity.
         native_warp_device: CPU or CUDA device.
@@ -70,13 +80,9 @@ def test_forward(request, factory, constant_segments, floating, native_warp_devi
     Returns:
         None. Checks both rows, runtime samples and repeated launches.
     """
-    make = request.getfixturevalue(factory)
-    if factory == "make_gvs_model":
-        model = make("jax", floating_base=floating, constant_segments=constant_segments)
-    else:
-        model = make("jax")
-        if floating:
-            model = type(model)(model.params, floating_base=True)
+    model = make_rod_model(
+        family, floating_base=floating, constant_segments=constant_segments
+    )
     rng = np.random.default_rng(17)
     q = rng.uniform(-0.12, 0.12, (2, model.num_coordinates))
     if floating and not model.is_planar:
@@ -93,7 +99,7 @@ def test_forward(request, factory, constant_segments, floating, native_warp_devi
     dyn.evaluate(q=q_wp, v=v_wp, outputs=terms)
     dyn.evaluate(q_wp, v_wp, outputs=terms)
     for i in range(2):
-        ref = model.dynamics_terms(jnp.asarray(q[i]), jnp.asarray(v[i]), backend="jax")
+        ref = jax_dynamics_terms(model, jnp.asarray(q[i]), jnp.asarray(v[i]))
         for value, expected in zip(
             (terms.inertia, terms.bias, terms.gravity), ref, strict=True
         ):
@@ -103,11 +109,7 @@ def test_forward(request, factory, constant_segments, floating, native_warp_devi
         samples = kin.allocate_outputs()
         kin.evaluate(q=q_wp, outputs=samples, s=distances)
         for i in range(2):
-            poses, jac = (
-                model.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
-                    jnp.asarray(q[i]), jnp.asarray(s[i]), backend="jax"
-                )
-            )
+            poses, jac = jax_material_samples(model, jnp.asarray(q[i]), s[i])
             if mode != "jacobian":
                 assert_allclose(samples.poses.numpy()[i], poses, rtol=2e-8, atol=2e-9)
             if mode != "pose":
@@ -118,12 +120,19 @@ def test_forward(request, factory, constant_segments, floating, native_warp_devi
 
 @pytest.mark.parametrize("floating", [False, True])
 @pytest.mark.parametrize(
-    "family", ["planar", "planar-rotation", "pcs", "pcs-rotation", "gvs", "sigmoid"]
+    "family",
+    [
+        "planar_pcs",
+        "planar_gvs",
+        "planar_pcs-rotation",
+        "pcs",
+        "pcs-rotation",
+        "gvs",
+        "sigmoid",
+    ],
 )
 def test_rod_jvp(
-    make_planar_pcs_model,
-    make_pcs_model,
-    make_gvs_model,
+    make_rod_model,
     family,
     floating,
     native_warp_device,
@@ -131,34 +140,20 @@ def test_rod_jvp(
     """Compare directional dynamics and material samples with centered differences.
 
     Args:
-        make_planar_pcs_model: Planar PCS factory.
-        make_pcs_model: Spatial PCS factory.
-        make_gvs_model: Spatial GVS factory.
-        family: PlanarPCS, PCS, linear GVS or GVS with a nonlinear strain field.
+        make_rod_model: Reference rod factory.
+        family: Rod family or special rotation or strain case.
         floating: Include the base and its rotation direction.
         native_warp_device: CPU or CUDA device.
 
     Returns:
         None. Checks the values and derivatives for both rows of a batch.
     """
-    if family.startswith(("pcs", "planar")):
-        factory = (
-            make_planar_pcs_model if family.startswith("planar") else make_pcs_model
-        )
-        model = factory("jax")
-        if floating:
-            model = type(model)(model.params, floating_base=True)
-    else:
-        model = make_gvs_model(
-            "jax",
-            floating_base=floating,
-            strain="sigmoid" if family == "sigmoid" else "linear",
-        )
+    model = make_rod_model(family.removesuffix("-rotation"), floating_base=floating)
     rng = np.random.default_rng(31)
     q = rng.uniform(-0.2, 0.2, (2, model.num_coordinates))
     if floating and not model.is_planar:
         q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
-    if family == "planar-rotation":
+    if family == "planar_pcs-rotation":
         # Include straight segments and both signs beyond the series cutoff.
         internal = q[:, 3:] if floating else q
         internal[0] = 0.0
@@ -247,12 +242,12 @@ def test_rod_jvp(
         )
 
 
-@pytest.mark.parametrize("family", ["planar", "pcs", "gvs", "sigmoid"])
+@pytest.mark.parametrize(
+    "family", ["planar_pcs", "planar_gvs", "pcs", "gvs", "sigmoid"]
+)
 @pytest.mark.parametrize("floating", [False, True])
 def test_acceleration_jvp(
-    make_planar_pcs_model,
-    make_pcs_model,
-    make_gvs_model,
+    make_rod_model,
     family,
     floating,
     native_warp_device,
@@ -260,27 +255,15 @@ def test_acceleration_jvp(
     """Check the implicit solve against explicit inertia derivatives and differences.
 
     Args:
-        make_planar_pcs_model: Planar model factory.
-        make_pcs_model: Spatial model factory.
-        make_gvs_model: GVS factory with linear and nonlinear strain fields.
-        family: Model case to exercise.
+        make_rod_model: Reference rod factory.
+        family: Rod family or special rotation or strain case.
         floating: Include base coordinates and velocities.
         native_warp_device: CPU or CUDA device.
 
     Returns:
         None. Checks mixed state and force directions and workspace reuse.
     """
-    if family in ("pcs", "planar"):
-        model = (make_planar_pcs_model if family == "planar" else make_pcs_model)("jax")
-        if floating:
-            model = type(model)(model.params, floating_base=True)
-    else:
-        model = make_gvs_model(
-            "jax",
-            floating_base=floating,
-            fixed_mount=floating,
-            strain="sigmoid" if family == "sigmoid" else "linear",
-        )
+    model = make_rod_model(family, floating_base=floating, fixed_mount=floating)
     device = native_warp_device
     states, directions = 2, 4
     rows = states * directions
@@ -329,7 +312,7 @@ def test_acceleration_jvp(
 
     for _ in range(2):
         q, v, force = [rng.normal(size=(states, width)) * 0.1 for width in (nq, n, n)]
-        if floating and family != "planar":
+        if floating and not model.is_planar:
             q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
         if family == "sigmoid":
             # A flat sigmoid makes width and center locally unobservable.
@@ -599,15 +582,25 @@ def test_pcs_point_operands(request, factory, floating, full, native_warp_device
     owner = WarpEvaluator(model, device=native_warp_device, batch_size=2)
     dynamics = owner.dynamics()
     grid = owner._point_grid
+    assert isinstance(grid, RodPointGrid)
+    assert grid.device == owner.device
+    assert grid.operands.floating == floating
+    assert grid.operands.num_velocities == model.num_velocities
+    if grid.device.is_cuda:
+        with pytest.raises(ValueError, match="different device"):
+            prepare_inertial_force_and_jvp(grid, 2, "cpu")
     assert "derivative_operands" not in vars(grid)
     assert "_recorders" not in vars(owner)
     assert "_planar_recording" not in vars(owner)
+    dynamics.prepare_inverse_dynamics_jvp(derivative_method="analytical")
+    shared = grid.derivative_operands
     first = dynamics.prepare_jvp().kernel
     second = owner.dynamics().prepare_jvp().kernel
     assert first.recorder is second.recorder
     assert first.results[0].bias.ptr != second.results[0].bias.ptr
     assert owner._point_grid is grid
     points = grid.derivative_operands
+    assert points is shared
     assert isinstance(
         points, PlanarPointOperands if model.is_planar else SpatialPointOperands
     )
@@ -661,40 +654,38 @@ def test_inertial_force_and_jvp_from_operands(native_warp_device, planar):
 
     # A 2 kg mass halfway along a unit rod with a single extension coordinate.
     # The effective inertia is 2 * 0.5**2, independent of the extension.
-    if planar:
-        operands = PlanarPointOperands(
-            num_velocities=1,
-            floating=False,
-            indices=array([[-1, 0, -1]], wp.int32),
-            scales=array([[0.0, 1.0, 0.0]]),
-            reference=array([[0.0, 1.0, 0.0]], wp.vec3d),
-            points=array([[0.5, 1.0]]),
-            masses=array(np.diag([0.0, 2.0, 2.0])[None, None], wp.mat33d),
-            gravity=array([[0.0, 0.0, 0.0]], wp.vec3d),
-            eps=array([1e-6, 1e-6]),
-        )
-    else:
-        operands = SpatialPointOperands(
-            num_velocities=1,
-            floating=False,
-            indices=array([[-1, -1, -1, 0, -1, -1]], wp.int32),
-            scales=array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]]),
-            reference=array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]]),
-            points=array([[0.5, 1.0]]),
-            masses=array([[0.0, 0.0, 0.0, 2.0, 2.0, 2.0]]),
-            gravity=array(np.zeros(6)),
-        )
+    dim = 3 if planar else 6
+    extension = 1 if planar else 3
+    direction = np.eye(dim)[extension]
+    source = SimpleNamespace(
+        is_planar=planar,
+        floating=False,
+        num_segments=1,
+        num_velocities=1,
+        active_strain_indices=np.where(direction[None], 0, -1),
+        active_strain_scales=direction[None],
+        reference_strain=direction[None],
+        local_points=np.array([[0.5, 1.0]]),
+        weighted_inertias=np.where(np.arange(dim) >= extension, 2.0, 0.0)[None, None],
+        gravity=np.zeros(dim),
+        global_eps=1e-6,
+        tangent_eps=1e-6,
+    )
+    grid = RodPointGrid(source, device)
+    operands = grid.derivative_operands
+    if not planar:
         # Missing masses or a second tip would break the point to row mapping.
         invalid = replace(operands, masses=array(np.zeros((3, 6))))
         with pytest.raises(ValueError, match="inertia per point"):
             prepare_inertial_force_and_jvp(invalid, 1, device)
-    launch = prepare_inertial_force_and_jvp(operands, 1, device, directions=2)
     q, v, a = array([[0.1]]), array([[0.0]]), array([[3.0]])
     dq, dv, da = array([[1.0], [0.0]]), array([[0.0], [0.0]]), array([[0.0], [2.0]])
-    force, dforce = wp.empty_like(a), wp.empty_like(da)
-    launch(q, v, a, dq, dv, da, (force, dforce))
-    assert_allclose(force.numpy(), [[1.5]])
-    assert_allclose(dforce.numpy(), [[0.0], [1.0]])
+    for inputs in (grid, operands):
+        launch = prepare_inertial_force_and_jvp(inputs, 1, device, directions=2)
+        force, dforce = wp.empty_like(a), wp.empty_like(da)
+        launch(q, v, a, dq, dv, da, (force, dforce))
+        assert_allclose(force.numpy(), [[1.5]])
+        assert_allclose(dforce.numpy(), [[0.0], [1.0]])
 
 
 @pytest.mark.parametrize("factory", ["make_planar_pcs_model", "make_pcs_model"])
@@ -717,7 +708,7 @@ def test_inertial_force_jvp_coordinate_map(
     if floating:
         model = type(model)(model.params, floating_base=True)
     device = native_warp_device
-    operands = pcs_launches.PCSPointGrid(model, device).derivative_operands
+    operands = pcs_launches.point_grid(model, device).derivative_operands
     indices = operands.indices.numpy().copy()
     flat = indices.ravel()
     first, second = np.flatnonzero(flat >= 0)[:2]
@@ -758,7 +749,15 @@ def test_inertial_force_jvp_coordinate_map(
 
 
 def test_inertial_force_jvp_launch_contract(analytical_rod, native_warp_device):
-    """Reject invalid dimensions, overlapping buffers and tape recording."""
+    """Reject invalid dimensions, overlapping buffers and tape recording.
+
+    Args:
+        analytical_rod: Rod with analytical inverse dynamics derivatives.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks the errors raised by invalid launches.
+    """
     model = analytical_rod
     prepare = (
         gvs_launches if isinstance(model, (GVS, PlanarGVS)) else pcs_launches
@@ -799,10 +798,19 @@ def test_inertial_force_jvp_launch_contract(analytical_rod, native_warp_device):
 
 @pytest.mark.parametrize("derivative_method", ["autodiff", "analytical"])
 def test_inverse_dynamics_jvp_optional_inputs(
-    fixed_basis_rod, native_warp_device, derivative_method
+    analytical_rod, native_warp_device, derivative_method
 ):
-    """Check omitted seeds, passive terms, output aliasing and unsupported inputs."""
-    model = fixed_basis_rod
+    """Check omitted seeds, passive terms, output aliasing and unsupported inputs.
+
+    Args:
+        analytical_rod: Rod with analytical inverse dynamics derivatives.
+        native_warp_device: CPU or CUDA device under test.
+        derivative_method: Requested rule for motion derivatives.
+
+    Returns:
+        None. Compares optional inputs with explicit seeds and checks validation.
+    """
+    model = analytical_rod
     device = native_warp_device
     dyn = WarpEvaluator(model, device=device, batch_size=2).dynamics()
     inverse = dyn.prepare_inverse_dynamics_jvp(
@@ -837,7 +845,16 @@ def test_inverse_dynamics_jvp_optional_inputs(
 def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
     analytical_rod, native_warp_device, single_direction
 ):
-    """Replay single and shared state sweeps with updated and replaced arrays."""
+    """Replay single and shared state sweeps with updated and replaced arrays.
+
+    Args:
+        analytical_rod: Rod with analytical inverse dynamics derivatives.
+        native_warp_device: CPU or CUDA device under test.
+        single_direction: Whether to keep just one mixed direction.
+
+    Returns:
+        None. Checks every invocation against the reference.
+    """
     model = analytical_rod
     device = native_warp_device
     family = gvs_launches if isinstance(model, (GVS, PlanarGVS)) else pcs_launches
@@ -847,6 +864,14 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
     ]
 
     def inputs(sample: tuple[np.ndarray, ...]) -> list[np.ndarray]:
+        """Batch one state with the requested seed rows.
+
+        Args:
+            sample: State and direction arrays.
+
+        Returns:
+            Batched q, v, a, dq, dv and da in launch order.
+        """
         q, v, a, dq, dv, da = sample
         if single_direction:
             # Use a mixed direction with nonzero configuration, velocity and acceleration seeds.
@@ -854,6 +879,14 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
         return [q[None], v[None], a[None], dq, dv, da]
 
     def array(x: np.ndarray) -> wp.array:
+        """Copy test inputs to the launch device.
+
+        Args:
+            x: Host values.
+
+        Returns:
+            A double precision Warp array.
+        """
         return wp.array(x, dtype=wp.float64, device=device)
 
     rows = inputs(samples[0])[3].shape[0]
@@ -864,10 +897,27 @@ def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
     )
 
     def call(arrays: list[wp.array]) -> tuple[np.ndarray, ...]:
+        """Run the prepared force evaluation.
+
+        Args:
+            arrays: State and direction arrays on the device.
+
+        Returns:
+            Host copies of the force and its directions.
+        """
         launch(*arrays, outputs)
         return tuple(output.numpy() for output in outputs)
 
     def check(actual: tuple[np.ndarray, ...], x: list[np.ndarray]) -> None:
+        """Check that the launch reads the current inputs.
+
+        Args:
+            actual: Force and derivative arrays.
+            x: Host inputs for the JAX reference.
+
+        Returns:
+            None. Compares both outputs with JAX.
+        """
         for got, want in zip(
             actual, inertial_force_jvp(model, device, *x), strict=True
         ):
@@ -1015,6 +1065,14 @@ def test_analytical_acceleration_jvp_concurrent_replay(request, factory):
     ]
 
     def evaluate(index):
+        """Run one of the independent acceleration plans.
+
+        Args:
+            index: Plan and input pair to use.
+
+        Returns:
+            Acceleration and its velocity derivative.
+        """
         q, v, force, dv = inputs[index]
         return solves[index](q, v, applied_force=force, dv=dv)
 
@@ -1155,21 +1213,62 @@ def test_unsupported_analytical_requests(operation, make_pcs_model, native_warp_
 
 @pytest.mark.parametrize("planar", [False, True], ids=["spatial", "planar"])
 def test_shared_gvs_grid(planar_gvs_model, planar, native_warp_device, monkeypatch):
-    """Each evaluator uploads the model only once across operations."""
+    """Each evaluator uploads the model only once across operations.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        planar: Select the XY view or its spatial source.
+        native_warp_device: CPU or CUDA device under test.
+        monkeypatch: Pytest helper for tracking preparation calls.
+
+    Returns:
+        None. Checks that the operations use one cell grid.
+    """
     grids = []
-    prepare = GVSCellGrid.__post_init__
+    prepare = RodCellGrid.__post_init__
 
     def track(grid):
+        """Record grid construction for the reuse check.
+
+        Args:
+            grid: Newly constructed rod grid.
+
+        Returns:
+            None. Appends the initialized grid.
+        """
         prepare(grid)
         grids.append(grid)
 
-    monkeypatch.setattr(GVSCellGrid, "__post_init__", track)
+    monkeypatch.setattr(RodCellGrid, "__post_init__", track)
     model = planar_gvs_model if planar else planar_gvs_model.spatial
     rod = WarpEvaluator(model, device=native_warp_device)
     first, second = rod.dynamics(), rod.dynamics()
     first.prepare_inverse_dynamics_jvp(derivative_method="analytical")
     second.prepare_acceleration_jvp(directions=2, derivative_method="analytical")
-    assert grids == [rod._cell_grid]
+    grid = rod._cell_grid
+    assert "_recorders" not in vars(rod)
+    if planar:
+        assert "spatial_data" not in vars(grid)
+    sample = rod.kinematics(material_points=[0.04, 0.34])
+    sample.prepare_jvp(directions=2)
+    first.prepare_jvp(directions=2)
+    if planar:
+        recorder = rod._planar_recording
+        assert recorder.grid is grid
+        assert grid.data.sources.ptr == grid.sampling_data.sources.ptr
+        assert grid.data.basis.ptr == grid.sampling_data.basis.ptr
+        assert grid.sampling_data.sources.numpy()[-1, 0] == (
+            grid.operands.num_segments * (grid.operands.num_cells + 1) - 1
+        )
+        assert "_recorders" not in vars(rod)
+        assert "spatial_data" not in vars(grid)
+    else:
+        recorder = rod._recorders[0]
+        assert grid.spatial_data is grid.data
+        assert recorder.arrays["joint_basis"] is grid.data.joint_basis
+        assert recorder.masses is grid.data.weighted_inertias
+        assert recorder.gravity is grid.data.gravity
+    assert grids == [grid]
     assert rod._cell_grid.is_planar == planar
     assert first._launch is not second._launch
     if rod.device.is_cuda:
@@ -1177,19 +1276,57 @@ def test_shared_gvs_grid(planar_gvs_model, planar, native_warp_device, monkeypat
             prepare_inertial_force_and_jvp(rod._cell_grid, 1, "cpu")
 
 
-def test_unsupported_planar_gvs_derivatives(planar_gvs_model):
-    """Reject unsupported derivatives when preparing the operation."""
+def test_unsupported_planar_gvs_recording(planar_gvs_model):
+    """Reject reverse mode when preparing the operation.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+
+    Returns:
+        None. Checks that unsupported calls fail during preparation.
+    """
     dyn = WarpEvaluator(planar_gvs_model, device="cpu").dynamics()
-    for operation in (
-        dyn.prepare_jvp,
-        dyn.prepare_inverse_dynamics_jvp,
-        dyn.prepare_acceleration_jvp,
-        dyn.prepare_inertia_action_jvp,
-        dyn.prepare_kinetic_energy_jvp,
-        dyn.prepare_vjp,
-    ):
-        with pytest.raises(NotImplementedError, match="Planar GVS"):
-            operation()
+    with pytest.raises(NotImplementedError, match="Planar GVS"):
+        dyn.prepare_vjp()
+
+
+def test_sample_jvp_replay(analytical_rod, native_warp_device):
+    """A captured sample plan must keep reading the current state and seeds.
+
+    Args:
+        analytical_rod: Rod with analytical inverse dynamics derivatives.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks replay with updated inputs on CUDA.
+    """
+    device = wp.get_device(native_warp_device)
+    if not device.is_cuda:
+        pytest.skip("CUDA graph replay")
+    model = analytical_rod
+    rod = WarpEvaluator(model, device=device)
+    rng = np.random.default_rng(427)
+    states = rng.normal(scale=0.2, size=(2, model.num_coordinates))
+    if model.floating_base and not model.is_planar:
+        states[:, :4] /= np.linalg.norm(states[:, :4], axis=1, keepdims=True)
+    q, new_q = (wp.array(x[None], device=device) for x in states)
+    dq, new_dq = (
+        wp.array(x, device=device)
+        for x in rng.normal(size=(2, 2, model.num_coordinates))
+    )
+    push = rod.kinematics(
+        material_points=[0.04, float(model.length) * 0.8]
+    ).prepare_jvp(directions=2)
+    expected = [a.numpy().copy() for pair in push(new_q, dq=new_dq) for a in pair]
+    push(q, dq=dq)
+    with wp.ScopedCapture(device=device) as cap:
+        result = push(q, dq=dq)
+    wp.copy(q, new_q)
+    wp.copy(dq, new_dq)
+    for _ in range(5):
+        wp.capture_launch(cap.graph)
+    for got, ref in zip([a for pair in result for a in pair], expected, strict=True):
+        assert_allclose(got.numpy(), ref, atol=1e-12)
 
 
 def test_spatial_cell_columns(make_gvs_model, native_warp_device):
@@ -1202,14 +1339,15 @@ def test_spatial_cell_columns(make_gvs_model, native_warp_device):
     Returns:
         None. Checks active columns, their variations and untouched padding.
     """
-    from soromox.execution.warp.rod.jets import J, seeded, spatial
+    from soromox.execution.warp.rod.jets import J, SpatialVectorJet, seeded
+    from soromox.execution.warp.rod.jets.cells import spatial
 
     @wp.kernel(enable_backward=False)
     def columns(
         model: spatial.SpatialRodJetData,
         q: wp.array2d[J.scalar],
         v: wp.array2d[J.scalar],
-        out: wp.array3d[spatial.SpatialVectorJet],
+        out: wp.array3d[SpatialVectorJet],
     ):
         """Write the map one slot per thread.
 
@@ -1236,9 +1374,7 @@ def test_spatial_cell_columns(make_gvs_model, native_warp_device):
     data = op.kernel.model
     items = data.segment_lengths.shape[0] * (data.cells + 1)
     width = data.link_local_to_global.shape[1]
-    full = wp.zeros(
-        (1, items, 8 + width), dtype=spatial.SpatialVectorJet, device=device
-    )
+    full = wp.zeros((1, items, 8 + width), dtype=SpatialVectorJet, device=device)
     packed = wp.zeros_like(full)
     args = [data, seeded(q, dq), seeded(v, dv)]
     wp.launch(spatial.cell_transforms, (1, items), [*args, full], device=device)
@@ -1801,16 +1937,14 @@ def test_pcs_passive_segment(request, factory):
         assert_allclose(actual.numpy()[0], expected, rtol=2e-8, atol=2e-9)
 
 
-@pytest.mark.parametrize(
-    "factory", ["make_planar_pcs_model", "make_pcs_model", "make_gvs_model"]
-)
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 @pytest.mark.parametrize("floating", [False, True])
-def test_recording_adapters(request, factory, floating):
+def test_recording_adapters(make_rod_model, family, floating):
     """Check that each family prepares the same recorders only when requested.
 
     Args:
-        request: Fixture resolver for the model builder.
-        factory: PlanarPCS, PCS or GVS fixture name.
+        make_rod_model: Reference rod factory.
+        family: Rod family.
         floating: Whether to include a floating base.
 
     Returns:
@@ -1819,20 +1953,28 @@ def test_recording_adapters(request, factory, floating):
     from soromox.execution.warp.recording.dynamics import RecordedDynamics
     from soromox.execution.warp.recording.kinematics import RecordedKinematics
 
-    make = request.getfixturevalue(factory)
-    model = make("jax")
-    if floating:
-        model = (
-            make("jax", floating_base=True)
-            if factory == "make_gvs_model"
-            else type(model)(model.params, floating_base=True)
-        )
+    model = make_rod_model(family, floating_base=floating)
     evaluator = WarpEvaluator(model, device="cpu", batch_size=2)
     evaluator.dynamics()
     samples = evaluator.kinematics(material_points=[0.0, float(model.length)])
     assert "_recorders" not in vars(evaluator)
     assert "_sampler" not in vars(samples)
 
+    if model.is_planar:
+        from soromox.execution.warp.pcs.recording import PlanarPointRecording
+        from soromox.execution.warp.recording.planar_cells import PlanarCellRecording
+
+        plan = evaluator._planar_recording
+        assert isinstance(
+            plan,
+            PlanarCellRecording if family == "planar_gvs" else PlanarPointRecording,
+        )
+        samples.prepare_jvp()
+        assert "_sampler" not in vars(samples)
+        assert "_recorders" not in vars(evaluator)
+        if family == "planar_gvs":
+            assert "spatial_data" not in vars(evaluator._cell_grid)
+        return
     first, second = samples._sampler.evaluators
     assert type(first) is RecordedKinematics
     assert first is second
@@ -1841,13 +1983,22 @@ def test_recording_adapters(request, factory, floating):
     cells = first.dynamics.operands
     assert cells.floating is floating
     assert cells.num_internal_dofs == model.num_internal_dofs
-    # Planar PCS also uses six root velocities in the spatial recorder.
+    assert first.dynamics.direct_points == (family == "pcs")
+    if family == "pcs":
+        # Distances start at each segment entrance, including the terminal tip.
+        expected_points = (
+            np.asarray(model.dynamics_local_points) / np.asarray(model.L)[:, None]
+        )
+        assert_allclose(
+            first.dynamics.arrays["point_fractions"].numpy(), expected_points
+        )
+        assert "cell_widths" not in first.dynamics.arrays
+        np.testing.assert_array_equal(first.sample_cells.numpy(), 0)
     assert cells.num_velocities == model.num_internal_dofs + (6 if floating else 0)
     mask = first.dynamics.arrays["link_constant_strain"]
     assert first.constants["link_constant_strain"] is mask
-    np.testing.assert_array_equal(
-        mask.numpy(), np.full(first.dynamics.segments, factory != "make_gvs_model")
-    )
+    expected = np.full(first.dynamics.segments, family == "pcs")
+    np.testing.assert_array_equal(mask.numpy(), expected)
 
 
 @pytest.mark.parametrize(
@@ -2012,6 +2163,14 @@ def test_inertial_force_jvp_is_adjoint_to_recorded_vjp(
     state = np.repeat(np.arange(len(samples)), rows)
 
     def array(x: np.ndarray) -> wp.array:
+        """Copy test inputs to the launch device.
+
+        Args:
+            x: Host values.
+
+        Returns:
+            A double precision Warp array.
+        """
         return wp.array(x, dtype=wp.float64, device=device)
 
     dyn = WarpEvaluator(model, device=device, batch_size=len(samples)).dynamics()

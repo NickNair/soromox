@@ -17,7 +17,8 @@ from ..common.recorded import (
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
 from ..rod.jets import J, seeded
-from .prepared_launches import PCSPointGrid
+from ..rod.points.grid import RodPointGrid
+from ..rod.samples.locations import prepare_point_sample_locations
 from .serial_chain import _planar_point_motion
 
 
@@ -425,7 +426,15 @@ def _samples(
 
 @wp.struct
 class _PlanarJetConversion:
-    """Live physical inputs and SE(2) destinations for one planar design."""
+    """Live physical inputs and SE(2) destinations for one planar design.
+
+    Attributes:
+        length: Segment length Jets.
+        weighted: Packed inertia components with quadrature weights.
+        scales: Strain scales after length normalization.
+        points: Local point distances including segment tips.
+        masses: Dense planar inertia Jets at each point.
+    """
 
     length: wp.array[J.scalar]
     weighted: wp.array2d[J.scalar]
@@ -584,23 +593,20 @@ def _physical_operands(jets):
     return convert
 
 
-class PlanarRecording:
+class PlanarPointRecording:
     """Shared SE(2) constants for planar state derivatives."""
 
-    def __init__(self, model, device, *, point_grid: PCSPointGrid | None = None):
+    def __init__(self, model, grid: RodPointGrid):
         """Bind planar point arrays and build the active coordinate map.
 
         Args:
             model: Fixed or floating PlanarPCS model.
-            device: Warp device for constants and recordings.
-            point_grid: Optional PCS arrays shared with forward and analytical launches.
+            grid: Point arrays shared with forward and analytical launches.
 
         Returns:
             None. Stores the constant arrays shared by all batch rows.
         """
-        if point_grid is None:
-            point_grid = PCSPointGrid(model, device)
-        op = point_grid.derivative_operands
+        op, device = grid.derivative_operands, grid.device
         self.device = device
         self.floating = op.floating
         self.count = model.num_segments
@@ -614,7 +620,7 @@ class PlanarRecording:
             device,
         )
         self.lengths = array(model.L, device)
-        self.ends = np.cumsum(np.asarray(model.L))
+        self.reference_lengths = np.asarray(model.L)
         indices = np.asarray(model.active_strain_indices)
         active = np.full((op.num_velocities, 2), -1, dtype=np.int32)
         offset = 3 if op.floating else 0
@@ -629,7 +635,7 @@ class PlanarRecording:
                 device=device,
             )
         )
-        self.weighted = point_grid.masses
+        self.weighted = grid.masses
 
     def jet_conversion(self, bindings):
         """Bind one reusable launch to the distinct designs in a batch.
@@ -864,11 +870,7 @@ class PlanarRecording:
         Returns:
             Device arrays of segment indices and fractions of segment length.
         """
-        indices = np.minimum(np.searchsorted(self.ends, s, side="left"), self.count - 1)
-        local = np.asarray(s) - np.r_[0.0, self.ends[:-1]][indices]
-        return array(indices, self.device), array(
-            local / np.diff(np.r_[0.0, self.ends])[indices], self.device
-        )
+        return prepare_point_sample_locations(self.reference_lengths, s, self.device)
 
     def sample(self, nodes, locations, *, pose_only):
         """Record planar samples on the same tape as their boundary states.

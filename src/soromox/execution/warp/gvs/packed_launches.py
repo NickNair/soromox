@@ -10,7 +10,7 @@ from soromox.execution.warp.common.buffers import (
 )
 from soromox.execution.warp.common.packed_launches import PackedLaunches, descriptor
 from soromox.execution.warp.rod.cells.spatial import SpatialCellTermsData
-from soromox.execution.warp.rod.samples import RodSamplesData
+from soromox.execution.warp.rod.samples.spatial_cells import SpatialCellSamplesData
 from soromox.execution.warp.rod.strain import sample_strain_data
 
 from ..common import floating_kinematics as floating
@@ -166,7 +166,7 @@ class PackedGVSLaunches(PackedLaunches):
                 op = (
                     GVSFloatingKinematicsOperands.from_model(
                         model, block_dim=self.block
-                    ).relative
+                    ).base_relative_kinematics
                     if model.floating_base
                     else GVSKinematicsOperands.from_model(model, block_dim=self.block)
                 )
@@ -400,7 +400,9 @@ class PackedGVSLaunches(PackedLaunches):
         node_type = (
             kinematics.GVSNodePosesData if pose_only else kinematics.GVSNodeStatesData
         )
-        sample_type = kinematics.GVSPoseSamplesData if pose_only else RodSamplesData
+        sample_type = (
+            kinematics.GVSPoseSamplesData if pose_only else SpatialCellSamplesData
+        )
         nodes, samples, poses, jacobians = [], [], [], []
         node_work, sample_work, base_work = [], [], []
         for i, (model, op, local, q_row, points, out) in enumerate(

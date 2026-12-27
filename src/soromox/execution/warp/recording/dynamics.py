@@ -42,6 +42,7 @@ from soromox.execution.warp.common.spatial import (
     transport_joint_motion,
 )
 from soromox.execution.warp.common.spatial_inertia import spatial_mass_action
+from soromox.execution.warp.rod.cells.grid import SpatialCellData
 from soromox.execution.warp.rod.cells.spatial import (
     SpatialCellTermsData,
     _prepare_affine_cell,
@@ -83,6 +84,7 @@ class _NodeTerms:
 @wp.func
 def _transport_state(
     node: int,
+    parent: int,
     item: int,
     joint: bool,
     terms: _NodeTerms,
@@ -93,7 +95,8 @@ def _transport_state(
     """Propagate body velocity, gravity and convective acceleration to one node.
 
     Args:
-        node: Destination node index; node - 1 is the already-written parent.
+        node: Destination node index.
+        parent: Segment entrance for a PCS point or preceding node for a cell.
         item: Flattened joint or cell index into the node terms.
         joint: Whether terms describe a joint rather than a Magnus cell.
         terms: Relative adjoint, tangent and coordinate mapping views for the node.
@@ -105,9 +108,9 @@ def _transport_state(
         result (None): Writes row node of bias, vel and g using the preceding node.
     """
     base = item * 6
-    previous_bias = _load_spatial_vector(bias, node - 1)
-    previous_velocity = _load_spatial_vector(vel, node - 1)
-    previous_gravity = _load_spatial_vector(g, node - 1)
+    previous_bias = _load_spatial_vector(bias, parent)
+    previous_velocity = _load_spatial_vector(vel, parent)
+    previous_gravity = _load_spatial_vector(g, parent)
     relative_velocity = _column_vector(terms.relative_velocity, base, 0)
     derivative = _column_vector(terms.tangent_dot, base, 0)
     next_velocity, next_bias = wp.spatial_vectord(), wp.spatial_vectord()
@@ -141,6 +144,7 @@ def _transport_state(
 def _transport_node(
     col: int,
     node: int,
+    parent: int,
     segment: int,
     item: int,
     base_dofs: int,
@@ -151,7 +155,8 @@ def _transport_node(
 
     Args:
         col: Generalized velocity column owned by this invocation.
-        node: Destination node index; node - 1 is the already-written parent.
+        node: Destination node index.
+        parent: Segment entrance for a PCS point or preceding node for a cell.
         segment: Segment row used to map global coordinates to local basis columns.
         item: Flattened joint or cell index into the node terms.
         base_dofs: Six for a floating base, otherwise zero.
@@ -166,7 +171,7 @@ def _transport_node(
         local = terms.mapping[segment, col - base_dofs]
     column = wp.spatial_vectord()
     for k in range(6):
-        column[k] = jac[node - 1, k, col]
+        column[k] = jac[parent, k, col]
         if local >= 0:
             column[k] += terms.tangent[item * 6 + k, local]
     value = _motion_action(terms.adjoint, item * 6, column)
@@ -185,6 +190,7 @@ class _RecordedDynamicsData:
         q: Input configuration (1, Nq).
         v: Input generalized velocity (1, Nv).
         floating: Whether q/v include spatial floating-base coordinates/velocities.
+        direct_points: Evaluate each PCS distance from the segment entrance.
         points: Number of padded mass points per segment, including any tip.
         root_gravity: Six-vector gravity in the world frame for floating bases,
             otherwise the fixed base frame.
@@ -220,6 +226,7 @@ class _RecordedDynamicsData:
     v: wp.array2d[wp.float64]
     floating: bool
     points: int
+    direct_points: bool
     root_gravity: wp.array[wp.float64]
     link_mapping: wp.array2d[wp.int32]
     dof_to_segment: wp.array[wp.int32]
@@ -398,12 +405,20 @@ def _transport_chain(frame: _RecordedDynamicsData, index: int):
     for segment in range(start, frame.joint_nodes.mapping.shape[0]):
         node = segment * (cells + 1) + 1
         _transport_node(
-            index, node, segment, segment, base_dofs, frame.joint_nodes, frame.jac
+            index,
+            node,
+            node - 1,
+            segment,
+            segment,
+            base_dofs,
+            frame.joint_nodes,
+            frame.jac,
         )
         for cell in range(cells):
             _transport_node(
                 index,
                 node + cell + 1,
+                node if frame.direct_points else node + cell,
                 segment,
                 segment * cells + cell,
                 base_dofs,
@@ -429,6 +444,7 @@ def _transport_motion(frame: _RecordedDynamicsData, index: int):
         node = segment * (cells + 1) + 1
         _transport_state(
             node,
+            node - 1,
             segment,
             True,
             frame.joint_nodes,
@@ -439,6 +455,7 @@ def _transport_motion(frame: _RecordedDynamicsData, index: int):
         for cell in range(cells):
             _transport_state(
                 node + cell + 1,
+                node if frame.direct_points else node + cell,
                 segment * cells + cell,
                 False,
                 frame.cell_nodes,
@@ -539,7 +556,12 @@ def _accumulate_wrenches(frame: _RecordedDynamicsData, column: int):
         segment = node // (cells + 1)
         cell = node % (cells + 1) - 1
         wrench = wp.spatial_vectord()
-        if reverse > 0:
+        # PCS points are siblings. Only the tip carries the next segment.
+        if frame.direct_points and cell < 0:
+            for point in range(cells):
+                for k in range(6):
+                    wrench[k] += history[node + point + 1, k, column]
+        elif reverse > 0 and (not frame.direct_points or cell == cells - 1):
             for k in range(6):
                 wrench[k] = history[node + 1, k, column]
         if cell >= 0 and cell < frame.points:
@@ -651,11 +673,12 @@ class RecordedDynamics:
 
     def __init__(
         self,
-        operands: SpatialCellOperands,
+        operands: SpatialCellOperands | SpatialCellData,
         *,
         device="cpu",
         strain=None,
         point_operands: SpatialPointOperands | None = None,
+        point_fractions=None,
     ):
         """Prepare immutable model arrays and a single-rod launch schedule.
 
@@ -663,16 +686,23 @@ class RecordedDynamics:
         evaluation uses Warp only.
 
         Args:
-            operands: Spatial cells and joints for a fixed or floating base.
+            operands: Spatial cells and joints, or the prepared spatial grid data.
             device (str | wp.Device): Warp device or device alias for copied constants and recorded
                 evaluation.
             strain: Native spatial strain terms or None for a fixed basis.
+            point_fractions: Normalized PCS distances, or None for ordered cells.
             point_operands: Shared device constants for spatial PCS.
 
         Returns:
             result (None): Copies model constants to the device and caches workspace shapes.
         """
         self.device = wp.get_device(device)
+        cells = operands if isinstance(operands, SpatialCellData) else None
+        if cells is not None:
+            if self.device != cells.device:
+                raise ValueError("Cell data belongs to a different device")
+            operands = cells.operands
+        self.direct_points = point_fractions is not None
         self.operands = operands
         self.floating = operands.floating
         self.segments = int(operands.num_segments)
@@ -707,13 +737,27 @@ class RecordedDynamics:
             "segment_lengths": None,
             "cell_widths": (self.segments * self.cells,),
         }
+        if self.direct_points:
+            # Keep PCS abscissae distinct from incremental GVS widths.
+            del names["cell_widths"]
+            self.arrays["point_fractions"] = wp.array(
+                point_fractions, dtype=wp.float64, device=self.device
+            )
         for name, shape in names.items():
+            if cells is not None:
+                shared = getattr(cells, name, None)
+                if shared is not None:
+                    self.arrays[name] = shared
+                    continue
             value = np.asarray(getattr(operands, name))
             if shape is not None:
                 value = value.reshape(shape)
             dtype = wp.int32 if value.dtype.kind in "iu" else wp.float64
             self.arrays[name] = wp.array(value, dtype=dtype, device=self.device)
-        if point_operands is None:
+        if cells is not None:
+            self.masses = cells.weighted_inertias
+            self.gravity = cells.gravity
+        elif point_operands is None:
             mass = np.asarray(operands.weighted_inertias)
             self.masses = wp.array(
                 mass.reshape((-1, mass.shape[-1])), dtype=wp.float64, device=self.device
@@ -735,7 +779,11 @@ class RecordedDynamics:
 
         self.strain = RodStrainData() if strain is None else strain
         self.cell_lanes = 1 if self.device.is_cpu else max(6, self.local)
-        self.cell_count = wp.array([self.cells], dtype=wp.int32, device=self.device)
+        self.cell_count = (
+            cells.num_cells
+            if cells is not None
+            else wp.array([self.cells], dtype=wp.int32, device=self.device)
+        )
 
         nodes, rows = (
             self.segments * (self.cells + 1) + 1,
@@ -846,6 +894,7 @@ class RecordedDynamics:
         a = operands
         data = _RecordedDynamicsData()
         data.q, data.v, data.floating, data.points = q, v, self.floating, self.points
+        data.direct_points = self.direct_points
         data.root_gravity, data.link_mapping = self.gravity, a["link_local_to_global"]
         data.dof_to_segment = self.dof_to_segment
         data.masses = a["weighted_masses"]
@@ -871,10 +920,14 @@ class RecordedDynamics:
             ("reference_z1", "link_reference_z1"),
             ("reference_z2", "link_reference_z2"),
             ("segment_lengths", "segment_lengths"),
-            ("cell_widths", "cell_widths"),
             ("link_constant_strain", "link_constant_strain"),
         ]:
             setattr(cell, field, a[name])
+        # The recorded local exponential takes a step from its parent.
+        # A PCS point always has the segment entrance as its parent.
+        cell.cell_widths = (
+            a["point_fractions"].flatten() if self.direct_points else a["cell_widths"]
+        )
         cell.num_cells = self.cell_count
         cell.adjoint, cell.tangent_local = buffers["ca"], buffers["ct"]
         cell.link_velocity, cell.step_velocity, cell.tangent_velocity_dot = (

@@ -2,13 +2,12 @@
 
 import warp as wp
 
-from .common import J, model_at, model_rows, seed_states
-from .planar import (
-    PlanarRodJetData,
+from ..bindings import SampleBindings
+from ..common import J, model_at, seed_states
+from ..motion.planar import rotate, rotation_coefficients, segment_step
+from ..points.planar import (
+    PlanarPointJetData,
     model_data,
-    rotate,
-    rotation_coefficients,
-    segment_step,
     segment_strain,
 )
 
@@ -17,7 +16,7 @@ wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
 @wp.func
 def _endpoint(
-    model: PlanarRodJetData,
+    model: PlanarPointJetData,
     q: wp.array2d[J.scalar],
     environment: int,
     segment: int,
@@ -48,7 +47,7 @@ def _endpoint(
 
 @wp.kernel
 def _boundaries(
-    models: wp.array[PlanarRodJetData],
+    models: wp.array[PlanarPointJetData],
     q: wp.array2d[J.scalar],
     poses: wp.array2d[J.vec3],
     tangents: wp.array2d[J.mat33],
@@ -100,7 +99,7 @@ def _lever(origin: J.vec3, sample: J.vec3, twist: J.vec3):
 
 @wp.kernel
 def _samples(
-    models: wp.array[PlanarRodJetData],
+    models: wp.array[PlanarPointJetData],
     q: wp.array2d[J.scalar],
     boundaries: wp.array2d[J.vec3],
     tangents: wp.array2d[J.mat33],
@@ -171,34 +170,44 @@ def _samples(
                     djacobians[environment, sample, r, index] = column.grad[r, 0]
 
 
-def launch_kinematics_jvp(
-    recorder, locations, q, dq, outputs, tangents, parameters, state, workspace
-):
-    """Evaluate planar poses and Jacobians at fixed material points.
+class PlanarPointSampleJVP:
+    """Prepared planar PCS sampling at fixed reference locations."""
 
-    Args:
-        recorder: Planar recorder holding the segment constants.
-        locations: Segment indices and segment fractions of the fixed samples.
-        q: FP64 configurations.
-        dq: Configuration directions.
-        outputs: Destination poses and Jacobians.
-        tangents: Destination variations of the same arrays.
-        parameters: Optional physical operands.
-        state: Reusable configuration Jets.
-        workspace: Planar boundary buffers or spatial sampling constants.
+    def __init__(self, recorder, locations, shape):
+        """Bind the authored rod and allocate the segment boundary history.
 
-    Returns:
-        None. Writes both result bundles.
-    """
-    model = model_rows(model_data, recorder, parameters, q.shape[0], dq.shape[0])
-    rows = dq.shape[0]
-    seed_states(q, dq, state)
-    poses, columns = workspace
-    args = [model, state, poses, columns]
-    wp.launch(_boundaries, rows, args, device=q.device)
-    wp.launch(
-        _samples,
-        (rows, locations[0].size),
-        [*args, *locations, *outputs, *tangents],
-        device=q.device,
-    )
+        Args:
+            recorder: Planar PCS point bindings.
+            locations: Segment indices and normalized distances.
+            shape: Direction rows and configuration width.
+        """
+        self.locations = locations
+        self.bindings = SampleBindings(model_data, recorder)
+        device, rows = recorder.device, shape[0]
+        self.state = wp.empty(shape, dtype=J.scalar, device=device)
+        self.poses = wp.empty((rows, recorder.count + 1), dtype=J.vec3, device=device)
+        self.columns = wp.empty((rows, recorder.count), dtype=J.mat33, device=device)
+
+    def __call__(self, q, dq, outputs, tangents, parameters):
+        """Sample all points from the current segment entrances.
+
+        Args:
+            q: Configuration rows.
+            dq: Configuration directions grouped by state.
+            outputs: Planar poses and inertial Jacobians.
+            tangents: Pose and Jacobian variations.
+            parameters: Optional physical Jets.
+
+        Returns:
+            None. Writes both supplied output bundles.
+        """
+        model = self.bindings.resolve(parameters, q.shape[0], dq.shape[0])
+        seed_states(q, dq, self.state)
+        args = [model, self.state, self.poses, self.columns]
+        wp.launch(_boundaries, dq.shape[0], args, device=q.device)
+        wp.launch(
+            _samples,
+            (dq.shape[0], self.locations.segments.size),
+            [*args, *self.locations, *outputs, *tangents],
+            device=q.device,
+        )

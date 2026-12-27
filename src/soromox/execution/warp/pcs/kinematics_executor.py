@@ -20,12 +20,12 @@ from soromox.execution.warp.pcs.operands import (
     PCSKinematicsOperands,
     PCSKinematicsShapes,
 )
-from soromox.execution.warp.pcs.planar_kinematics import (
+from soromox.execution.warp.rod.samples.planar_points import (
     planar_forward_kinematics,
     planar_inertial_jacobians,
     planar_kinematics,
 )
-from soromox.execution.warp.pcs.spatial_kinematics import (
+from soromox.execution.warp.rod.samples.spatial_points import (
     spatial_cooperative_inertial_jacobians,
     spatial_cooperative_kinematics,
     spatial_forward_kinematics,
@@ -60,7 +60,7 @@ def execute_kinematics(
             "pose" if operation == "pose" else "both"
         )
         relative = execute_kinematics(
-            operands.relative, q_internal, s, relative_operation
+            operands.base_relative_kinematics, q_internal, s, relative_operation
         )
         if operation == "pose":
             relative_pose = relative
@@ -86,7 +86,9 @@ def execute_kinematics(
             3 if operands.is_planar else 6,
             operands.num_velocities,
         )
-        composition_args = () if operands.is_planar else (operands.relative.block_dim,)
+        composition_args = (
+            () if operands.is_planar else (operands.base_relative_kinematics.block_dim,)
+        )
         if operation == "jacobian":
             callable_ = (
                 planar_floating_jacobian_composition

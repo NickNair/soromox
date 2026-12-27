@@ -24,7 +24,7 @@ from soromox.execution.warp.gvs.operands import (
     GVSOperands,
     GVSPipelineShapes,
 )
-from soromox.execution.warp.rod.samples import RodSamplesData
+from soromox.execution.warp.rod.samples.spatial_cells import SpatialCellSamplesData
 from soromox.systems import (
     GVS,
     FixedBasisStrainParameterization,
@@ -485,7 +485,7 @@ def test_packed_kinematics_stages(stage_worlds: list[dict]) -> None:
         (
             kinematics,
             "gvs_samples",
-            RodSamplesData,
+            SpatialCellSamplesData,
             True,
             ("poses", "jacobians"),
         ),
@@ -590,7 +590,7 @@ def test_packed_floating_composition_stages(stage_worlds: list[dict]) -> None:
             [w],
             kinematics.homogeneous_gvs_samples_kernel,
             kinematics.packed_gvs_samples_kernel,
-            RodSamplesData,
+            SpatialCellSamplesData,
             [w["samples"]],
             ("poses", "jacobians"),
             samples=True,

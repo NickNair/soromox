@@ -1,14 +1,12 @@
 """Shared geometry, state seeding and prepared dynamics calls for rod Jets."""
 
-from functools import partial
 from typing import Any, NamedTuple
 
 import warp as wp
 
 from ...common.buffers import LaunchInput, _check_array, _require_forward_mode
 from ...common.jets import J
-from ...common.recorded import recorded_descriptors
-from ...design import PreparedRodParameters
+from .bindings import JetBindings
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 1})
 
@@ -284,60 +282,6 @@ class ProjectionOutputs(NamedTuple):
         return 1 if self.bias is None else 2
 
 
-def direction_rows(parameters, worlds, directions):
-    """Expand shared or per-world operands in state-major direction order.
-
-    Args:
-        parameters: A shared design, or one bundle or sequence per world.
-        worlds: Number of independent state rows.
-        directions: Seed rows per state.
-
-    Returns:
-        One physical bundle per direction row.
-    """
-    if not isinstance(parameters, (list, tuple)):
-        return [parameters] * (worlds * directions)
-    if len(parameters) == worlds * directions and not any(
-        isinstance(p, (list, tuple)) for p in parameters
-    ):
-        return parameters
-    if len(parameters) != worlds:
-        raise ValueError("Expected one physical design per world or direction")
-    rows = []
-    for p in parameters:
-        if isinstance(p, (list, tuple)):
-            if len(p) != directions:
-                raise ValueError("Expected one physical seed per direction")
-            rows.extend(p)
-        else:
-            rows.extend([p] * directions)
-    return rows
-
-
-def model_rows(builder, recorder, parameters, worlds, rows):
-    """Upload per-direction descriptors, retaining the referenced arrays.
-
-    Args:
-        builder: Model-specific physical operand binder.
-        recorder: Model constants and device.
-        parameters: Shared or independent physical operands.
-        worlds: Number of states.
-        rows: Number of state and direction pairs.
-
-    Returns:
-        One descriptor for a shared design or one per direction row.
-    """
-    bound = {}
-    entries = []
-    for p in direction_rows(parameters, worlds, rows // worlds):
-        if id(p) not in bound:
-            bound[id(p)] = builder(recorder, p)
-        entries.append(bound[id(p)])
-    if len(bound) == 1:
-        entries = entries[:1]
-    return recorded_descriptors(entries, entries[0]._cls, device=recorder.device)
-
-
 def seed_states(q, dq, out):
     """Attach multiple directions to each state.
 
@@ -391,7 +335,7 @@ class DynamicsJVP:
         Returns:
             None. Retains the launch commands and their workspaces.
         """
-        self._model_data = model_data
+        self._bindings = JetBindings(model_data, recorder)
         self.recorder = recorder
         self.results = results
         descriptor = (
@@ -440,8 +384,6 @@ class DynamicsJVP:
         self._action_inputs = []
         self._launches = []
         self._design_commands = None
-        self._physical_rows = None
-        self._conversion = None
 
         def record(kernel, dim=None, *args):
             """Retain fixed inputs and workspace storage with the launch.
@@ -536,16 +478,8 @@ class DynamicsJVP:
         """
         worlds = self.inputs[0][0][0]
         rows = self.inputs[0][1].shape[0]
-        ordered = tuple(direction_rows(parameters, worlds, rows // worlds))
-        if self._physical_rows is None or not all(
-            a is b for a, b in zip(self._physical_rows, ordered, strict=True)
-        ):
-            builder = self._model_data
-            bindings = []
-            if hasattr(self.recorder, "jet_conversion"):
-                builder = partial(builder, bindings=bindings)
-            model = model_rows(builder, self.recorder, ordered, worlds, rows)
-            conversion = self.recorder.jet_conversion(bindings) if bindings else None
+        model = self._bindings.resolve(parameters, worlds, rows)
+        if model is not self.bound:
             if self._design_commands is None:
                 commands = [
                     kernel if dim is None else self._command(model, kernel, dim, args)
@@ -561,28 +495,6 @@ class DynamicsJVP:
                     if dim is not None:
                         cmd.set_param_at_index(0, model)
             self.bound = model
-            self._conversion = conversion
-            # Prepared bundles are frozen. FP64 fields are copied when seeded,
-            # whereas Jet views observe edits in the underlying buffers.
-            self._physical_rows = (
-                ordered
-                if all(
-                    isinstance(p, PreparedRodParameters)
-                    and all(
-                        getattr(p, field).dtype == J.scalar
-                        for field in (
-                            "segment_lengths",
-                            "weighted_masses",
-                            "link_basis_z1_values",
-                            "link_basis_z2_values",
-                        )
-                    )
-                    for p in ordered
-                )
-                else None
-            )
-        if self._conversion is not None:
-            self._conversion.launch()
         return self._design_commands
 
     def __call__(self, q, v, dq, dv, *, parameters=None):
@@ -643,3 +555,31 @@ def seeded(values, directions=None):
             device=values.device,
         )
     return out.reshape(values.shape)
+
+
+def physical_operand(parameters, name, default):
+    """Validate replacement buffers before the kernels use topology indices.
+
+    Args:
+        parameters: Prepared physical inputs or None for authored values.
+        name: Canonical operand name.
+        default: Array defining the expected device and shape.
+
+    Returns:
+        Matching FP64 or Jet array.
+    """
+    if parameters is None:
+        return default
+    x = getattr(parameters, name)
+    if (
+        not isinstance(x, wp.array)
+        or x.dtype not in (wp.float64, J.scalar)
+        or x.device != default.device
+        or not x.is_contiguous
+        or not (
+            x.shape == default.shape
+            or (name == "weighted_masses" and x.shape == (default.shape[0], 36))
+        )
+    ):
+        raise ValueError(f"Incompatible {name} for this rod on {default.device}")
+    return x

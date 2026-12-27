@@ -7,9 +7,9 @@ from typing import Any
 
 import warp as wp
 
-from soromox.execution.warp.rod.samples import (
+from soromox.execution.warp.rod.samples.spatial_cells import (
     SPATIAL_DIM,
-    RodSamplesData,
+    SpatialCellSamplesData,
     _relative_pose_from_inverse_adjoint,
     _store_node_pose,
     material_sample_at,
@@ -605,7 +605,7 @@ def packed_gvs_cooperative_node_states_kernel(
 
 
 @wp.func
-def _sample_inputs(data: Any) -> RodSamplesData:
+def _sample_inputs(data: Any) -> SpatialCellSamplesData:
     """Bind the inputs shared by the pose and Jacobian sample kernels.
 
     Args:
@@ -615,7 +615,7 @@ def _sample_inputs(data: Any) -> RodSamplesData:
         Spatial sampler with the common inputs bound. The caller supplies
         the requested output and any Jacobian inputs.
     """
-    samples = RodSamplesData()
+    samples = SpatialCellSamplesData()
     samples.strain = data.strain
     samples.q_internal = data.q_internal
     samples.s = data.s
@@ -879,7 +879,7 @@ def packed_gvs_jacobian_samples_kernel(
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_gvs_samples_kernel(data: RodSamplesData):
+def homogeneous_gvs_samples_kernel(data: SpatialCellSamplesData):
     """Evaluate sampled poses and Jacobians for a homogeneous batch.
 
     All worlds use the same structural dimensions and coordinate layout. Dimensions:
@@ -899,7 +899,7 @@ def homogeneous_gvs_samples_kernel(data: RodSamplesData):
     Launch with ``dim=(E, N)``: one thread per world/sample pair.
 
     Args:
-        data: Shared RodSamplesData layout referencing the complete homogeneous
+        data: Shared SpatialCellSamplesData layout referencing the complete homogeneous
             batch (E worlds). See the struct for field shapes and ownership.
 
     Returns:
@@ -911,7 +911,7 @@ def homogeneous_gvs_samples_kernel(data: RodSamplesData):
 
 @wp.kernel(enable_backward=False)
 def packed_gvs_samples_kernel(
-    world_data: wp.array[RodSamplesData], work_items: wp.array[wp.vec3i]
+    world_data: wp.array[SpatialCellSamplesData], work_items: wp.array[wp.vec3i]
 ):
     """Evaluate fused GVS poses and inertial Jacobians at runtime samples using packed world data.
 
@@ -1324,7 +1324,7 @@ def launch_homogeneous_gvs_kinematics(
         node_pose,
         node_jacobian,
     )
-    data = RodSamplesData()
+    data = SpatialCellSamplesData()
     data.q_internal = q_internal
     data.s = s
     data.link_local_to_global = link_local_to_global
@@ -1428,7 +1428,7 @@ def packed_gvs_pose_samples_warp_kernel(
 
 @wp.kernel(enable_backward=False)
 def packed_gvs_samples_warp_kernel(
-    world_data: wp.array[RodSamplesData], work_items: wp.array[wp.vec3i]
+    world_data: wp.array[SpatialCellSamplesData], work_items: wp.array[wp.vec3i]
 ):
     """Evaluate fused GVS poses and inertial Jacobians at runtime samples using packed world data.
 
@@ -1551,7 +1551,7 @@ def launch_parameterized_gvs_kinematics(
         node_pose,
         node_jacobian,
     )
-    data = RodSamplesData()
+    data = SpatialCellSamplesData()
     data.strain.kinds, data.strain.coordinates = kinds, coordinates
     data.strain.basis, data.strain.weights = basis, weights
     data.strain.angular_scaling = angular_scaling

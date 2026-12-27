@@ -12,7 +12,7 @@ from ...common.se2 import (
     _rotate_planar_vector,
     compose_planar_motion,
 )
-from ...rod.cells.grid import GVSCellGrid, PlanarCellData
+from ...rod.cells.grid import PlanarCellData, RodCellGrid
 from ...rod.cells.planar import (
     cell_kinematics_from_samples,
     make_planar_samples,
@@ -154,7 +154,7 @@ def _project(
         gravity[e, row] = total
 
 
-def prepare_planar_dynamics(grid: GVSCellGrid, batch_size: int):
+def prepare_planar_dynamics(grid: RodCellGrid, batch_size: int):
     """Prepare planar GVS dynamics with a private workspace.
 
     Args:

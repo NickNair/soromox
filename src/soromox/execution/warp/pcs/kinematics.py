@@ -8,16 +8,16 @@ from soromox.execution.warp.pcs.planar_directional_kinematics import (
     launch_planar_forward_kinematics_and_jvp,
     launch_planar_inertial_jacobian_vjp,
 )
-from soromox.execution.warp.pcs.planar_kinematics import (
-    launch_planar_forward_kinematics,
-    launch_planar_inertial_jacobians,
-    launch_planar_kinematics,
-)
 from soromox.execution.warp.pcs.spatial_directional_kinematics import (
     launch_spatial_forward_kinematics_and_jvp,
     launch_spatial_inertial_jacobian_vjp,
 )
-from soromox.execution.warp.pcs.spatial_kinematics import (
+from soromox.execution.warp.rod.samples.planar_points import (
+    launch_planar_forward_kinematics,
+    launch_planar_inertial_jacobians,
+    launch_planar_kinematics,
+)
+from soromox.execution.warp.rod.samples.spatial_points import (
     launch_spatial_forward_kinematics,
     launch_spatial_inertial_jacobians,
     launch_spatial_kinematics,

@@ -513,6 +513,52 @@ def test_prepared_design_jvp(request, family, native_warp_device):
 
 
 @pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+@pytest.mark.parametrize("use_default", [True, False], ids=["default", "independent"])
+def test_sample_design_replay(make_rod_model, family, use_default, native_warp_device):
+    """Replay sampling with fresh lengths and seeds in two independent worlds.
+
+    Args:
+        make_rod_model: Factory for fixed basis rods.
+        family: Geometry and strain model under test.
+        use_default: Use the authored model in the second world.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Compares every value and direction with fresh, uncaptured calls.
+    """
+    device = wp.get_device(native_warp_device)
+    model = make_rod_model(family)
+    first = _design(model, device)
+    second = None if use_default else _design(model, device)
+    refresh = RodDesignParametersBatch([first, second]).prepare_jvp()
+    kin = WarpEvaluator(model, device=device, batch_size=2).kinematics(
+        material_points=[0.015, float(model.length) * 0.85]
+    )
+    push = kin.prepare_jvp()
+    q = wp.full((2, model.num_coordinates), 0.11, dtype=wp.float64, device=device)
+    dq = wp.zeros_like(q)
+    seed = wp.ones_like(first.length, requires_grad=False)
+    params = refresh({first: {"length": seed}})
+    result = push(q, dq=dq, parameters=params)
+    if device.is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            result = push(q, dq=dq, parameters=params)
+
+    for scale in (0.5, 0.25):
+        seed.fill_(scale)
+        first.length.fill_(0.1 + 0.1 * scale)
+        params = refresh({first: {"length": seed}})
+        reference = kin.jvp(q, dq=dq, parameters=params)
+        if device.is_cuda:
+            wp.capture_launch(capture.graph)
+        else:
+            result = push(q, dq=dq, parameters=params)
+        for got, expected in zip(result, reference, strict=True):
+            for actual, wanted in zip(got, expected, strict=True):
+                assert_allclose(actual.numpy(), wanted.numpy(), rtol=1e-11, atol=1e-12)
+
+
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
 def test_live_jet_bindings(request, family, native_warp_device):
     """Check mutable seeds, changed geometry and replaced physical bundles.
 

@@ -1,14 +1,11 @@
 """Prepared native forward launches shared by planar and spatial PCS."""
 
-from functools import cached_property
-
-import numpy as np
 import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
 from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
-from ..rod.operands import PlanarPointOperands, SpatialPointOperands
+from ..rod.points.grid import RodPointGrid
 from . import (
     launch_planar_floating_persistent_chain,
     launch_planar_forward_kinematics,
@@ -36,116 +33,42 @@ from .operands import (
 from .serial_chain import planar_serial_chain, spatial_serial_chain
 
 
-def _constants(op, device):
-    """Copy active strain data and planar tolerances.
+def point_grid(model, device) -> RodPointGrid:
+    """Prepare planar or spatial PCS constants once on the selected device.
 
     Args:
-        op: PCS dynamics or kinematics operands.
-        device: Target Warp device.
+        model: Planar or spatial PCS model with either base type.
+        device: Warp device that owns the arrays.
 
     Returns:
-        Common strain arrays and optional planar tolerances.
+        The point grid shared by forward, recording and derivative plans.
     """
-    strain = (
-        array(op.active_strain_indices, device),
-        array(op.active_strain_scales, device),
-        array(np.asarray(op.reference_strain).reshape(op.num_segments, -1), device),
+
+    def sampling(grid):
+        """Use the mounting frame for fixed rods and the root frame for floating rods."""
+        if grid.operands.floating:
+            return PCSFloatingKinematicsOperands.from_model(
+                model
+            ).base_relative_kinematics
+        return PCSKinematicsOperands.from_model(model)
+
+    return RodPointGrid(
+        dynamics_operands(model, device), device, sampling_factory=sampling
     )
-    eps = (array([op.global_eps, op.tangent_eps], device),) if op.is_planar else ()
-    return strain, eps
 
 
-class PCSPointGrid:
-    """Bind one model's immutable quadrature data for all prepared operations."""
-
-    def __init__(self, model, device):
-        """Bind the model constants used by the PCS point kernels.
-
-        Args:
-            model: Planar or spatial PCS rod with a fixed or floating base.
-            device: Warp device that owns the point arrays.
-
-        Returns:
-            None. Stores strain data, local distances, weighted inertias and gravity
-            on the grid.
-        """
-        self.device = device
-        self.floating = model.floating_base
-        self.num_velocities = model.num_velocities
-        op = dynamics_operands(model, device)
-        self.operands = op
-        self.strain, self.eps = _constants(op, device)
-        self.points = array(op.local_points, device)
-        # Reshape the host view to avoid dispatching a JAX reshape when
-        # binding the flattened inertia rows.
-        weighted = np.asarray(op.weighted_inertias)
-        self.masses = array(weighted.reshape(-1, weighted.shape[-1]), device)
-        self.gravity = array(
-            op.gravity_world if self.floating else op.gravity_base, device
-        )
-
-    @cached_property
-    def derivative_operands(self) -> PlanarPointOperands | SpatialPointOperands:
-        """Prepare the derivative layout on first use.
-
-        Returns:
-            Planar or spatial point operands sharing the forward arrays where
-            possible. Planar derivatives require dense inertias and velocity indices
-            that include the base.
-        """
-        indices, scales, reference = self.strain
-        if not self.operands.is_planar:
-            return SpatialPointOperands(
-                self.num_velocities,
-                self.floating,
-                indices,
-                scales,
-                reference,
-                self.points,
-                self.masses,
-                self.gravity,
-            )
-
-        # Planar derivatives address all velocity columns and read dense
-        # inertias. Allocate extra storage only for the two differing layouts.
-        if self.floating:
-            internal = np.asarray(self.operands.active_strain_indices)
-            indices = array(
-                np.where(internal >= 0, internal + 3, internal), self.device
-            )
-        weighted = self.operands.weighted_inertias
-        if weighted.shape[-1] == 3:
-            dense = np.asarray(weighted)[..., None] * np.eye(3)
-            masses = wp.array(dense, dtype=wp.mat33d, device=self.device)
-        else:
-            masses = self.masses.reshape((*weighted.shape[:2], 3, 3)).view(wp.mat33d)
-        return PlanarPointOperands(
-            self.num_velocities,
-            self.floating,
-            indices,
-            scales,
-            reference.view(wp.vec3d),
-            self.points,
-            masses,
-            self.gravity.reshape((1, 3)).view(wp.vec3d),
-            self.eps[0],
-        )
-
-
-def dynamics(model, batch_size, device, *, point_grid: PCSPointGrid | None = None):
+def dynamics(grid: RodPointGrid, batch_size: int):
     """Prepare the fused serial or cooperative PCS dynamics sweep.
 
     Args:
-        model: Planar or spatial PCS model.
+        grid: Device grid for a planar or spatial PCS model.
         batch_size: Number of configurations.
-        device: Target Warp device.
-        point_grid: Optional PCS arrays shared with derivative plans.
 
     Returns:
         Callable writing inertia, bias and gravity into supplied arrays.
     """
-    grid = point_grid if point_grid is not None else PCSPointGrid(model, device)
-    op, floating = grid.operands, grid.floating
+    op, device = grid.operands, grid.device
+    floating = op.floating
     shapes = (
         PCSFloatingPipelineShapes if floating else PCSPipelineShapes
     ).from_operands(op, batch_size=batch_size)
@@ -203,7 +126,7 @@ def dynamics(model, batch_size, device, *, point_grid: PCSPointGrid | None = Non
     # rod still needs its reference strain operators for the base dynamics.
     empty_internal = (
         wp.empty((batch_size, 0), dtype=wp.float64, device=device)
-        if floating and model.num_internal_dofs == 0
+        if floating and op.num_internal_dofs == 0
         else None
     )
     operators = workspace(shapes.operator_outputs(), device)
@@ -257,35 +180,28 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
         ``(E * directions, N)`` into supplied arrays.
     """
     device = wp.get_device(device)
-    operands = PCSPointGrid(model, device).derivative_operands
     return prepare_inertial_force_and_jvp(
-        operands, batch_size, device, directions=directions
+        point_grid(model, device), batch_size, device, directions=directions
     )
 
 
-def kinematics(model, batch_size, device, count, operation):
-    """Select the reduced or combined PCS sample pipeline.
+def kinematics(grid: RodPointGrid, batch_size, num_samples, operation):
+    """Prepare the reduced or combined PCS sample pipeline.
 
     Args:
-        model: Planar or spatial PCS model.
+        grid: Shared point grid from point_grid().
         batch_size: Number of configurations.
-        device: Target Warp device.
-        count: Number of samples per configuration.
+        num_samples: Samples per configuration.
         operation: Requested pose, Jacobian or combined output.
 
     Returns:
         Callable writing the requested world quantities.
     """
-    floating = model.floating_base
-    op = (
-        PCSFloatingKinematicsOperands.from_model(model).relative
-        if floating
-        else PCSKinematicsOperands.from_model(model)
-    )
+    device, floating, op = grid.device, grid.operands.floating, grid.sampling
     shapes = PCSKinematicsShapes.from_operands(
-        op, batch_size=batch_size, num_samples=count
+        op, batch_size=batch_size, num_samples=num_samples
     )
-    strain, eps = _constants(op, device)
+    strain, eps = grid.strain, grid.eps
     if operation == "pose":
         sample = (
             launch_planar_forward_kinematics

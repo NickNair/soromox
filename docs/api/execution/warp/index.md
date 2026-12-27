@@ -26,13 +26,17 @@ from soromox.execution.warp import WarpEvaluator
 
 rod = WarpEvaluator(model, device=q.device)
 dynamics = rod.dynamics()
+kinematics = rod.kinematics(material_points=[0.0, float(model.length)])
 terms = dynamics.evaluate(q, v)
+samples = kinematics.evaluate(q)
 ```
 
 `terms` contains inertia, velocity bias and gravity. Pass `outputs=terms` to
-reuse storage outside a tape. All four model types support dynamics
-and analytical JVPs of inverse dynamics and acceleration. Sampling, design
-parameters, Jets and recording are available for both PCS models and spatial GVS.
+reuse storage outside a tape. All four model types support Jets and analytical
+JVPs of inverse dynamics and acceleration. `samples` contains base and tip
+poses and their inertial Jacobians. Planar GVS poses contain principal yaw
+in radians followed by x and y in metres.
+Design parameters and recording are available for both PCS models and spatial GVS.
 
 Use `model.num_internal_dofs` for joint and strain coordinates. Size the
 inertia matrix and generalized forces using `model.num_velocities`, which
@@ -55,14 +59,12 @@ design = RodDesignParameters(
 rod = WarpEvaluator(model, device=q.device, design_parameters=design)
 dynamics = rod.dynamics()
 kinematics = rod.kinematics(material_points=[0.0, float(model.length)])
-samples = kinematics.evaluate(q)
 material = rod.material_response()
 design.density.fill_(1050.0)
 terms = dynamics.evaluate(q, v)
 energy, force, damping = material.evaluate(q_internal)
 ```
 
-`samples` contains the base and tip poses and their inertial Jacobians.
 Pass only internal coordinates to the material response. Link properties
 can be scalars or per segment. Joint properties stay fixed.
 
@@ -166,9 +168,8 @@ and its derivative as `dpassive_force`. Each omitted term contributes zero.
 Products, energies, accelerations and forces have one value per state and
 one derivative per direction.
 
-The inverse dynamics and acceleration JVPs default to Warp Jets. For
-`PlanarGVS`, explicitly select analytical derivatives. For any model with
-a fixed strain basis and fixed physical parameters, pass
+The inverse dynamics and acceleration JVPs default to Warp Jets. For a
+fixed strain basis and fixed physical parameters, pass
 `derivative_method="analytical"` to `prepare_inverse_dynamics_jvp` or
 `prepare_acceleration_jvp` on an evaluator without a bound design.
 This works with fixed and floating bases. For a floating spatial base,
@@ -188,9 +189,11 @@ nodes of each cell and the weighted inertia at its exit.
 
 Reuse a single `WarpEvaluator` for operations on the same model. Forward
 dynamics and analytical JVPs share the PCS quadrature points or GVS cell
-grid. PCS also reuses point data for Jets and reverse mode. Each operation
-owns its output buffers and workspace. Prepare separate operations for
-concurrent calls.
+grid. Jets use the same traversal. Planar rods use
+SE(2) throughout. Spatial rods use SE(3). Sampling includes the complete
+interval to the tip, even when the dynamics sweep ends at the last mass.
+Each operation owns its output buffers and workspace. Prepare separate
+operations for concurrent calls.
 
 ## Batch worlds and directions
 
@@ -234,11 +237,19 @@ terms, dterms = dynamics.jvp(q, v, parameters=parameters)
 ```
 
 Use `design.prepare_evaluation()` for ordinary values. For CUDA graph
-capture, warm up the operations with the arrays used for replay and
-prepare physical operands outside capture. Evaluate full material
-Jacobians outside capture.
+capture, prepare the physical operands and warm up the operation with
+those buffers before capture. Keep the prepared call and its bindings alive.
+Refresh the same buffers before replay. Use a separate call for a different
+set of buffers. A `None` entry in a design batch uses that rod’s defaults.
+Evaluate full material Jacobians outside capture.
 
 ## API reference
+
+::: soromox.execution.warp.gvs.planar.PlanarGVS
+    options:
+      heading_level: 3
+      show_root_full_path: false
+      members: false
 
 ::: soromox.execution.warp.evaluator
     options:

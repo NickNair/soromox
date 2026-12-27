@@ -31,9 +31,11 @@ Describe the delta from the last release, not intermediate development changes.
   with fixed or floating bases and sparse or dense strain bases
   ([#358](https://github.com/phi-lab-research/soromox/pull/358),
   [#364](https://github.com/phi-lab-research/soromox/pull/364)).
-- `WarpEvaluator` accepts a `PlanarGVS` view of an XY rod for dynamics
-  and analytical inverse dynamics and acceleration JVPs with either base
-  ([#365](https://github.com/phi-lab-research/soromox/pull/365)).
+- `WarpEvaluator` accepts a `PlanarGVS` view of an XY rod for dynamics,
+  material point sampling and Jet derivatives. Both base types support
+  analytical inverse dynamics and acceleration JVPs
+  ([#365](https://github.com/phi-lab-research/soromox/pull/365),
+  [#366](https://github.com/phi-lab-research/soromox/pull/366)).
 
 ### Changed
 
@@ -48,6 +50,22 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Breaking changes
 
+- In direct Warp kernels, use `SpatialCellSamplesData` from
+  `soromox.execution.warp.rod.samples.spatial_cells` in place of
+  `RodSamplesData`. Import `material_sample_at` and `segment_start_at`
+  from that same module. The PCS sampling kernels now live in
+  `rod.samples.planar_points` and `rod.samples.spatial_points`.
+  Their public imports from `soromox.execution.warp.pcs` are unchanged.
+
+- In the PCS and GVS `prepared_launches` modules, use
+  `kinematics(grid, batch_size, num_samples, operation)` and
+  `dynamics(grid, batch_size)`. Replace the model and device arguments with
+  `point_grid(model, device)` for PCS or `cell_grid(model, device)` for GVS.
+  Pass the same PCS grid to `PlanarPointRecording(model, grid)`.
+  In `PCSFloatingKinematicsOperands` and `GVSFloatingKinematicsOperands`,
+  replace `relative` with `base_relative_kinematics`
+  ([#365](https://github.com/phi-lab-research/soromox/pull/365),
+  [#366](https://github.com/phi-lab-research/soromox/pull/366)).
 - In custom spatial kernels, replace `RodCellTermsData` with
   `SpatialCellTermsData` from `soromox.execution.warp.rod.cells.spatial` ([#365](https://github.com/phi-lab-research/soromox/pull/365)).
 - Custom Warp kernels that import `Vec6d` from `soromox.execution.warp.common.se3`
@@ -69,14 +87,21 @@ Describe the delta from the last release, not intermediate development changes.
   `num_velocities` for [dynamics output shapes](../api/execution/warp/index.md#evaluate-a-rod)
   ([#339](https://github.com/phi-lab-research/soromox/pull/339),
   [#358](https://github.com/phi-lab-research/soromox/pull/358)).
+- For planar PCS Jets, use `PlanarPointJetData` from
+  `soromox.execution.warp.rod.jets.points.planar` in place of `PlanarRodJetData`.
+  Planar GVS uses `PlanarCellJetData` from `rod.jets.cells.planar`.
 - Custom Warp kernels should import `SpatialRodJetData` from
   `soromox.execution.warp.rod.jets` in place of `RodJetData`. For spatial
   sampling, replace `rod.samples._DirectionalSamples` with
-  `rod.jets.spatial_samples._SpatialSamplingData`
+  `rod.jets.samples.spatial._SpatialSamplingData`
   ([#336](https://github.com/phi-lab-research/soromox/pull/336),
   [#339](https://github.com/phi-lab-research/soromox/pull/339)).
 
 ### Fixed
+
+- Warp sampling JVPs retain physical Jet buffers across CUDA graph replays,
+  including batches that mix designed rods with model defaults
+  ([#366](https://github.com/phi-lab-research/soromox/pull/366)).
 
 ### Documentation
 

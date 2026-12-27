@@ -146,30 +146,30 @@ _PUBLIC_MODULES = {
     "spatial_cooperative_segment_vjp_kernel": "spatial_directional_kinematics",
     "spatial_segment_pose_twist_kernel": "spatial_directional_kinematics",
     "spatial_segment_vjp_kernel": "spatial_directional_kinematics",
-    "launch_planar_kinematics": "planar_kinematics",
-    "launch_planar_forward_kinematics": "planar_kinematics",
-    "launch_planar_inertial_jacobians": "planar_kinematics",
-    "planar_jacobian_samples_kernel": "planar_kinematics",
-    "planar_pose_samples_kernel": "planar_kinematics",
-    "planar_pose_segment_states_kernel": "planar_kinematics",
-    "planar_pose_step": "planar_kinematics",
-    "planar_samples_kernel": "planar_kinematics",
-    "planar_segment_states_kernel": "planar_kinematics",
-    "launch_spatial_kinematics": "spatial_kinematics",
-    "launch_spatial_cooperative_inertial_jacobians": "spatial_kinematics",
-    "launch_spatial_cooperative_kinematics": "spatial_kinematics",
-    "launch_spatial_forward_kinematics": "spatial_kinematics",
-    "launch_spatial_inertial_jacobians": "spatial_kinematics",
-    "spatial_jacobian_samples_kernel": "spatial_kinematics",
-    "spatial_cooperative_segment_states_kernel": "spatial_kinematics",
-    "spatial_pose_samples_kernel": "spatial_kinematics",
-    "spatial_pose_segment_states_kernel": "spatial_kinematics",
-    "spatial_operator_entry": "spatial_kinematics",
-    "spatial_pose_step_entry": "spatial_kinematics",
-    "spatial_samples_kernel": "spatial_kinematics",
-    "spatial_segment_states_kernel": "spatial_kinematics",
-    "propagate_spatial_jacobian_column": "spatial_kinematics",
-    "write_spatial_sample_jacobian": "spatial_kinematics",
+    "launch_planar_kinematics": ".rod.samples.planar_points",
+    "launch_planar_forward_kinematics": ".rod.samples.planar_points",
+    "launch_planar_inertial_jacobians": ".rod.samples.planar_points",
+    "planar_jacobian_samples_kernel": ".rod.samples.planar_points",
+    "planar_pose_samples_kernel": ".rod.samples.planar_points",
+    "planar_pose_segment_states_kernel": ".rod.samples.planar_points",
+    "planar_pose_step": ".rod.samples.planar_points",
+    "planar_samples_kernel": ".rod.samples.planar_points",
+    "planar_segment_states_kernel": ".rod.samples.planar_points",
+    "launch_spatial_kinematics": ".rod.samples.spatial_points",
+    "launch_spatial_cooperative_inertial_jacobians": ".rod.samples.spatial_points",
+    "launch_spatial_cooperative_kinematics": ".rod.samples.spatial_points",
+    "launch_spatial_forward_kinematics": ".rod.samples.spatial_points",
+    "launch_spatial_inertial_jacobians": ".rod.samples.spatial_points",
+    "spatial_jacobian_samples_kernel": ".rod.samples.spatial_points",
+    "spatial_cooperative_segment_states_kernel": ".rod.samples.spatial_points",
+    "spatial_pose_samples_kernel": ".rod.samples.spatial_points",
+    "spatial_pose_segment_states_kernel": ".rod.samples.spatial_points",
+    "spatial_operator_entry": ".rod.samples.spatial_points",
+    "spatial_pose_step_entry": ".rod.samples.spatial_points",
+    "spatial_samples_kernel": ".rod.samples.spatial_points",
+    "spatial_segment_states_kernel": ".rod.samples.spatial_points",
+    "propagate_spatial_jacobian_column": ".rod.samples.spatial_points",
+    "write_spatial_sample_jacobian": ".rod.samples.spatial_points",
 }
 
 
@@ -191,7 +191,7 @@ def __getattr__(name: str) -> Any:
         module_name = _PUBLIC_MODULES[name]
     except KeyError as error:
         raise AttributeError(name) from error
-    module = import_module(f"{__name__}.{module_name}")
+    module = import_module(f".{module_name}", __name__)
     value = getattr(module, name)
     globals()[name] = value
     return value

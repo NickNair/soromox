@@ -19,7 +19,7 @@ from soromox.execution.warp.common.magnus import (
 from soromox.execution.warp.common.motion_subspace import se2, se3
 from soromox.execution.warp.common.se3 import _ad_action
 from soromox.execution.warp.common.spatial import _load_spatial_vector3d
-from soromox.execution.warp.rod.jets import planar, spatial
+from soromox.execution.warp.rod.jets.motion import planar, spatial
 from soromox.systems._inertia_derivatives import local_operators
 from soromox.utils.lie_algebra import se3 as lie_se3
 from soromox.utils.motion_subspace import motion_subspace_with_derivatives

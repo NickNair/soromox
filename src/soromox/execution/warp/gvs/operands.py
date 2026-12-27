@@ -23,9 +23,50 @@ from .planar import PlanarGVS
 class GVSOperandSource(Protocol):
     """Structural source of precomputed GVS Warp operands.
 
-    The protocol lists only data used by the executor. It deliberately avoids
-    importing the concrete :class:`GVS` model and therefore keeps the execution
-    package acyclic.
+    The protocol lists only data used by the executor. It deliberately avoids importing
+    the concrete :class:`GVS` model and therefore keeps the execution package acyclic.
+
+    Attributes:
+        _uses_fixed_strain_basis: Whether the strain basis is independent of the
+            configuration.
+        num_segments: Number of joint and link pairs.
+        floating_base: Whether the state includes a moving base.
+        num_internal_dofs: Number of coordinates excluding the base.
+        num_velocities: Total generalized velocity count.
+        max_dof: Padded width of a local basis.
+        max_num_integration_points: Maximum number of integration points per segment.
+        B_Xs: Link basis sampled at integration points.
+        xi_ref_Xs: Reference strain at integration points.
+        inner_integration_weights: Weights for integration within each link.
+        B_joint: Joint basis in local coordinates.
+        xi_ref_joint: Reference joint strains.
+        joint_local_to_global: Joint columns mapped to internal coordinates.
+        joint_global_to_local: Internal coordinates mapped to joint columns.
+        link_local_to_global: Link columns mapped to internal coordinates.
+        link_global_to_local: Internal coordinates mapped to link columns.
+        active_dofs_per_segment: Number of active coordinates per segment.
+        scaled_B_Z1_values: Scaled link basis values at the first Magnus node.
+        scaled_B_Z2_values: Scaled link basis values at the second Magnus node.
+        link_basis_rows: Twist component associated with each local link column.
+        xi_ref_Z1: Reference strain at the first Magnus node.
+        xi_ref_Z2: Reference strain at the second Magnus node.
+        segment_lengths: Physical lengths of the links.
+        cell_widths: Normalized widths of the integration cells.
+        weighted_inertias: Quadrature weighted inertias and any tip inertia.
+        gravity_base: Gravity in mount axes.
+        g: Gravity in world axes.
+        g0: Mount transform in world coordinates.
+        integration_points: Normalized integration locations per link.
+        segment_end_positions: Cumulative distances to the ends of the links.
+        basis_type_index: Basis family for each segment.
+        basis_active_params: Active components of each basis.
+        basis_order_params: Orders for the active basis components.
+        scale_rotational_basis_by_length: Whether angular basis values are normalized by
+            link length.
+        Z1: First normalized Magnus node.
+        Z2: Second normalized Magnus node.
+        global_eps: Small angle threshold for the exponential map.
+        tangent_eps: Small angle threshold for the tangent map.
     """
 
     def _warp_strain_operands(self) -> GVSStrainOperands:
@@ -270,14 +311,9 @@ class GVSPipelineShapes:
             Mapping from public cell output argument names to array shapes.
         """
 
-        rows = self.batch_size * self.num_segments * self.num_cells * 6
-        return {
-            "adjoint": (rows, 6),
-            "tangent_local": (rows, self.max_dof),
-            "link_velocity": (rows, 1),
-            "step_velocity": (rows, 1),
-            "tangent_velocity_dot": (rows, 1),
-        }
+        return cell_output_shapes(
+            self.batch_size, self.num_segments, self.num_cells, self.max_dof
+        )
 
     def chain_outputs(self) -> dict[str, tuple[int, ...]]:
         """Return scratch and final output shapes for a persistent-chain launch.
@@ -298,6 +334,30 @@ class GVSPipelineShapes:
             "coriolis_v": (self.batch_size, self.num_velocities),
             "gravity_force": (self.batch_size, self.num_velocities),
         }
+
+
+def cell_output_shapes(
+    batch_size: int, num_segments: int, num_cells: int, max_dof: int
+) -> dict[str, tuple[int, ...]]:
+    """Size the local cell maps shared by kinematics and dynamics.
+
+    Args:
+        batch_size: Number of independent rods.
+        num_segments: Segments per rod.
+        num_cells: Integration cells per segment.
+        max_dof: Padded local coordinate width.
+
+    Returns:
+        Output shapes for the five spatial cell quantities.
+    """
+    rows = batch_size * num_segments * num_cells * 6
+    return {
+        "adjoint": (rows, 6),
+        "tangent_local": (rows, max_dof),
+        "link_velocity": (rows, 1),
+        "step_velocity": (rows, 1),
+        "tangent_velocity_dot": (rows, 1),
+    }
 
 
 class GVSKinematicsOperands(eqx.Module):
@@ -337,6 +397,7 @@ class GVSKinematicsOperands(eqx.Module):
         magnus_points: Normalized two-point Magnus quadrature coordinates.
         global_eps: Exponential-map threshold.
         tangent_eps: Tangent-map threshold.
+        strain_parameterization: Strain descriptors, or None for a fixed basis.
     """
 
     num_segments: int = eqx.field(static=True)
@@ -421,18 +482,28 @@ class GVSKinematicsOperands(eqx.Module):
 
 
 class GVSFloatingKinematicsOperands(eqx.Module):
-    """Floating GVS kinematics specialization over relative operands."""
+    """Evaluate GVS kinematics in the base frame before composing the world pose.
+
+    The internal recurrence uses an identity mount. A separate kernel applies the
+    floating base pose and adds the base velocity columns to the Jacobian.
+
+    Attributes:
+        num_base_coordinates: Number of configuration entries for the base.
+        num_base_velocities: Number of base twist components.
+        num_velocities: Total Jacobian width, including base velocities.
+        base_relative_kinematics: Operands for the internal coordinates in the base frame.
+    """
 
     num_base_coordinates: int = eqx.field(static=True)
     num_base_velocities: int = eqx.field(static=True)
     num_velocities: int = eqx.field(static=True)
-    relative: GVSKinematicsOperands
+    base_relative_kinematics: GVSKinematicsOperands
 
     @classmethod
     def from_model(
         cls, model: GVSOperandSource, *, block_dim: int
     ) -> GVSFloatingKinematicsOperands:
-        """Build identity-mounted relative operands for a floating GVS model.
+        """Prepare base frame kinematics for a floating GVS model.
 
         Args:
             model: Floating GVS model.
@@ -448,13 +519,13 @@ class GVSFloatingKinematicsOperands(eqx.Module):
             raise ValueError(
                 "Floating GVS kinematics operands require a floating model."
             )
-        relative_model = model._fixed_base_robot_at_pose()
+        fixed_base_model = model._fixed_base_robot_at_pose()
         return cls(
             num_base_coordinates=7,
             num_base_velocities=6,
             num_velocities=model.num_velocities,
-            relative=GVSKinematicsOperands.from_model(
-                relative_model, block_dim=block_dim
+            base_relative_kinematics=GVSKinematicsOperands.from_model(
+                fixed_base_model, block_dim=block_dim
             ),
         )
 
@@ -600,8 +671,15 @@ class GVSKinematicsShapes:
         return self.batch_size, self.num_dofs
 
 
-def _planar_operands(source: GVSOperands) -> PlanarCellOperands:
-    """Project a validated XY model onto the (wz, vx, vy) twist components."""
+def planar_operands(source: GVSOperands) -> PlanarCellOperands:
+    """Project a validated XY model onto the (wz, vx, vy) twist components.
+
+    Args:
+        source: Spatial GVS operands validated for motion in the XY plane.
+
+    Returns:
+        Planar cell operands with in-plane gravity, inertias and basis rows.
+    """
     inertia = source.weighted_inertias
     if inertia.shape[-1] == 36:
         matrix = inertia.reshape(*inertia.shape[:-1], 6, 6)
@@ -647,12 +725,8 @@ def dynamics_operands(model, device) -> GVSOperands | PlanarCellOperands:
     Returns:
         Runtime model operands with a device-specific lane count.
     """
-    block_dim = gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
-    if isinstance(model, PlanarGVS):
-        return _planar_operands(
-            GVSOperands.from_model(model.spatial, block_dim=block_dim)
-        )
-    return GVSOperands.from_model(model, block_dim=block_dim)
+    source = recorded_dynamics_operands(model, device)
+    return planar_operands(source) if isinstance(model, PlanarGVS) else source
 
 
 def recorded_dynamics_operands(model, device) -> GVSOperands:
@@ -665,7 +739,9 @@ def recorded_dynamics_operands(model, device) -> GVSOperands:
     Returns:
         Spatial dynamics operands with the model's strain parameterization.
     """
-    return dynamics_operands(model, device)
+    block_dim = gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
+    source = model.spatial if isinstance(model, PlanarGVS) else model
+    return GVSOperands.from_model(source, block_dim=block_dim)
 
 
 def recorded_kinematics_operands(model) -> RodKinematicsOperands:
@@ -678,7 +754,9 @@ def recorded_kinematics_operands(model) -> RodKinematicsOperands:
         Spatial sampling constants for the recorded segment grid.
     """
     operands = (
-        GVSFloatingKinematicsOperands.from_model(model, block_dim=1).relative
+        GVSFloatingKinematicsOperands.from_model(
+            model, block_dim=1
+        ).base_relative_kinematics
         if model.floating_base
         else GVSKinematicsOperands.from_model(model, block_dim=1)
     )

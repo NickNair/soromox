@@ -4,8 +4,13 @@ import warp as wp
 
 from ..common.buffers import _require_forward_mode
 from ..outputs import MaterialOperators
-from ..rod.jets import J, planar, spatial
+from ..rod.jets import J
 from ..rod.jets.common import model_at
+from ..rod.jets.motion import planar, spatial
+from ..rod.jets.points import planar as planar_points
+from ..rod.jets.projection.planar import project_segment, segment_forces
+from ..rod.jets.projection.spatial import apply_sectional_inertia
+from ..rod.jets.spatial import SpatialRodJetData
 from ._parameter_kernels import _DesignJVPData
 from .parameters import RodDesignParametersBatch, _DesignJVPWorkspace
 
@@ -49,7 +54,7 @@ def _store_density(
 
 @wp.kernel
 def _spatial_density(
-    models: wp.array[spatial.SpatialRodJetData],
+    models: wp.array[SpatialRodJetData],
     history: wp.array3d[spatial.SpatialVectorJet],
     inertia: wp.array4d[wp.float64],
     bias: wp.array3d[wp.float64],
@@ -78,14 +83,14 @@ def _spatial_density(
             y = history[world, k, i]
             f = history[world, k, j]
             if j < bias.shape[2]:
-                f = spatial._apply_sectional_inertia(model, k, f)
+                f = apply_sectional_inertia(model, k, f)
             total += (wp.dot(y.w, f.w) + wp.dot(y.u, f.u)).grad[0]
         _store_density(world, s, i, j, total, inertia, bias, gravity)
 
 
 @wp.kernel
 def _planar_density(
-    models: wp.array[planar.PlanarRodJetData],
+    models: wp.array[planar_points.PlanarPointJetData],
     q: wp.array2d[J.scalar],
     operators: wp.array3d[planar.PlanarMotionJet],
     parent: wp.array3d[J.vec3],
@@ -114,14 +119,12 @@ def _planar_density(
     samples = parent.shape[1] // model.indices.shape[0]
     last = model.points.shape[1] - 1
     # Only the segment whose density varies contributes local forces.
-    parent_force, local_force = planar.segment_forces(
-        parent, local, samples, world, column, j
-    )
+    parent_force, local_force = segment_forces(parent, local, samples, world, column, j)
     child = J.vec3()
     for r in range(column + 1):
         s = column - r
         tip = operators[world, s, last]
-        wrench, child = planar.project_segment(tip, child, parent_force, local_force)
+        wrench, child = project_segment(tip, child, parent_force, local_force)
         parent_force, local_force = J.vec3(), J.vec3()
         for k in range(3):
             i = model.indices[s, k]

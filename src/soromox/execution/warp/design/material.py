@@ -11,7 +11,8 @@ from ..common.buffers import _check_array, _require_forward_mode, array
 from ..common.recorded import recorded_descriptors
 from ..gvs.material import GVSMaterialData, constant_material_force, material_point
 from ..rod.jets import J, component, seeded, strain_pair
-from ..rod.jets.common import direction_rows, model_at, seed_states
+from ..rod.jets.bindings import direction_rows
+from ..rod.jets.common import model_at, seed_states
 from ..rod.strain import RodStrainData, sample_strain_data
 from .directions import ConfigurationJVP, direction_count
 from .parameters import PreparedRodParameters

@@ -11,7 +11,7 @@ from soromox.execution.warp.common.se2 import (
     planar_pose_step,
 )
 from soromox.execution.warp.common.so2 import _rotate_vector_transpose
-from soromox.execution.warp.pcs.planar_kinematics import (
+from soromox.execution.warp.rod.samples.planar_points import (
     planar_pose_segment_states_kernel,
 )
 

@@ -86,7 +86,7 @@ def execute_kinematics(
             "pose" if operation == "pose" else "both"
         )
         relative = execute_kinematics(
-            operands.relative, q_internal, s, relative_operation
+            operands.base_relative_kinematics, q_internal, s, relative_operation
         )
         pose_shape = (q.shape[0], s.shape[1], 4, 4)
         if operation == "pose":
@@ -107,14 +107,14 @@ def execute_kinematics(
                 base_pose,
                 relative_pose,
                 jacobians_internal,
-                operands.relative.block_dim,
+                operands.base_relative_kinematics.block_dim,
                 output_dims={"jacobians": jacobian_shape},
             )[-1]
         outputs = spatial_floating_kinematics_composition(
             base_pose,
             relative_pose,
             jacobians_internal,
-            operands.relative.block_dim,
+            operands.base_relative_kinematics.block_dim,
             output_dims={"poses": pose_shape, "jacobians": jacobian_shape},
         )
         return outputs[-2], outputs[-1]

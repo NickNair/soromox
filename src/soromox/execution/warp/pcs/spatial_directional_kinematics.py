@@ -21,7 +21,7 @@ from soromox.execution.warp.common.spatial import (
     _rotate_spatial_from_inertial,
     _rotate_spatial_to_inertial,
 )
-from soromox.execution.warp.pcs.spatial_kinematics import (
+from soromox.execution.warp.rod.samples.spatial_points import (
     spatial_pose_segment_states_kernel,
     spatial_pose_step_entry,
 )

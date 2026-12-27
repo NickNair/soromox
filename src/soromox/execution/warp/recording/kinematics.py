@@ -5,9 +5,6 @@ import math
 import numpy as np
 import warp as wp
 
-from soromox.execution.warp.common.buffers import (
-    material_points as validate_material_points,
-)
 from soromox.execution.warp.common.floating_kinematics import (
     _compose_spatial_jacobians_at,
     _compose_spatial_poses_at,
@@ -21,15 +18,20 @@ from soromox.execution.warp.common.recorded import (
     recorded_view,
 )
 from soromox.execution.warp.rod.operands import RodKinematicsOperands
-from soromox.execution.warp.rod.samples import (
+from soromox.execution.warp.rod.samples.spatial_cells import (
     SPATIAL_DIM,
-    RodSamplesData,
+    SpatialCellSamplesData,
     _load_node_pose,
     _relative_pose_from_inverse_adjoint,
     _store_node_pose,
     sample_cell_at,
 )
 from soromox.execution.warp.rod.strain import sample_strain_data
+
+from ..rod.samples.locations import (
+    prepare_cell_sample_locations,
+    prepare_point_sample_locations,
+)
 
 
 class RecordedKinematics:
@@ -46,28 +48,26 @@ class RecordedKinematics:
         Returns:
             None. Stores the constant device arrays and sample locations.
         """
+        self.direct_points = dynamics.direct_points
         self.dynamics = dynamics
         self.device = dynamics.device
         self.floating_base = dynamics.floating
         lengths = np.asarray(dynamics.operands.segment_lengths)
-        starts = np.concatenate(([0.0], np.cumsum(lengths)))
-        samples = validate_material_points(material_points, starts[-1])
-        segments = np.clip(
-            np.searchsorted(starts, samples, side="left") - 1, 0, len(lengths) - 1
+        if dynamics.direct_points:
+            segments, fractions = prepare_point_sample_locations(
+                lengths, material_points, self.device
+            )
+            cells = wp.zeros_like(segments)
+        else:
+            segments, cells, fractions = prepare_cell_sample_locations(
+                lengths, operands.integration_points, material_points, self.device
+            )
+        self.sample_segments, self.sample_cells, self.sample_fractions = (
+            segments,
+            cells,
+            fractions,
         )
-        # Segment boundaries belong to the preceding segment. At cell
-        # boundaries use the node to the right, as in the runtime sampler.
-        fractions = np.clip((samples - starts[segments]) / lengths[segments], 0.0, 1.0)
-        grid = np.asarray(operands.integration_points)
-        cells = np.clip(
-            (grid[segments] <= fractions[:, None]).sum(axis=1) - 1, 0, grid.shape[1] - 2
-        )
-        self.sample_segments = wp.array(segments, dtype=wp.int32, device=self.device)
-        self.sample_cells = wp.array(cells, dtype=wp.int32, device=self.device)
-        self.sample_fractions = wp.array(
-            fractions, dtype=wp.float64, device=self.device
-        )
-        self.num_samples = len(samples)
+        self.num_samples = len(material_points)
         self.constants = dict(dynamics.arrays)
         self.sample_strain = sample_strain_data(
             dynamics.strain, self.constants["link_local_to_global"]
@@ -122,6 +122,7 @@ class RecordedKinematics:
 def _advance_node_pose(
     node_pose: wp.array2d[wp.float64],
     node_item: int,
+    parent_item: int,
     adjoint: wp.array2d[wp.float64],
     base_row: int,
 ):
@@ -129,14 +130,15 @@ def _advance_node_pose(
 
     Args:
         node_pose: Stacked homogeneous transforms, including the root pose.
-        node_item: Destination node immediately after its parent.
+        node_item: Destination node.
+        parent_item: Retained pose at the start of this step.
         adjoint: Stacked inverse motion adjoints for joints or cells.
         base_row: First row of the relative transform in the adjoint array.
 
     Returns:
         None. Stores the child transform in its own four rows.
     """
-    parent = _load_node_pose(node_pose, node_item - 1)
+    parent = _load_node_pose(node_pose, parent_item)
     relative = _relative_pose_from_inverse_adjoint(adjoint, base_row)
     _store_node_pose(node_pose, node_item, parent * relative)
 
@@ -148,6 +150,7 @@ class _KinematicsData:
     Attributes:
         q: Full generalized configuration (1, Nq).
         floating_base: Whether q includes a floating base.
+        direct_points: Whether the parent of each point is the segment entrance.
         lanes_per_sample: Number of threads sharing one sample Jacobian.
         base_transform: Fixed base transform (4, 4).
         joint_adjoint: Inverse adjoints at joints from the dynamics evaluation.
@@ -163,6 +166,7 @@ class _KinematicsData:
 
     q: wp.array2d[wp.float64]
     floating_base: bool
+    direct_points: bool
     lanes_per_sample: int
     base_transform: wp.array2d[wp.float64]
     joint_adjoint: wp.array2d[wp.float64]
@@ -171,7 +175,7 @@ class _KinematicsData:
     sample_segments: wp.array[wp.int32]
     sample_fractions: wp.array[wp.float64]
     node_pose: wp.array2d[wp.float64]
-    samples: RodSamplesData
+    samples: SpatialCellSamplesData
     world_poses: wp.array4d[wp.float64]
     world_jacobians: wp.array4d[wp.float64]
 
@@ -200,12 +204,20 @@ def _prepare_kinematics(frame: _KinematicsData, index: int):
         local = (node_item - 1) % (num_cells + 1)
         if local == 0:
             _advance_node_pose(
-                frame.node_pose, node_item, frame.joint_adjoint, segment * SPATIAL_DIM
+                frame.node_pose,
+                node_item,
+                node_item - 1,
+                frame.joint_adjoint,
+                segment * SPATIAL_DIM,
             )
         else:
             cell = segment * num_cells + local - 1
             _advance_node_pose(
-                frame.node_pose, node_item, frame.cell_adjoint, cell * SPATIAL_DIM
+                frame.node_pose,
+                node_item,
+                node_item - local if frame.direct_points else node_item - 1,
+                frame.cell_adjoint,
+                cell * SPATIAL_DIM,
             )
 
 
@@ -376,9 +388,9 @@ class RecordedKinematicsBatch:
                 frame.cell_adjoint,
                 lengths,
             ) = placeholders[5 * i : 5 * i + 5]
-            data = RodSamplesData()
+            data = SpatialCellSamplesData()
             data.strain = evaluator.sample_strain
-            for name in RodSamplesData.vars:
+            for name in SpatialCellSamplesData.vars:
                 if name in evaluator.constants:
                     setattr(data, name, evaluator.constants[name])
             data.q_internal = buffers["q_internal"]
@@ -402,6 +414,7 @@ class RecordedKinematicsBatch:
                     if evaluator.floating_base
                     else data.jacobians
                 )
+            frame.direct_points = evaluator.dynamics.direct_points
             frame.lanes_per_sample = self.lanes_per_sample[i]
             frame.sample_cells = evaluator.sample_cells
             frame.samples = data

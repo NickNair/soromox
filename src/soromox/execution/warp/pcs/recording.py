@@ -4,10 +4,14 @@ import warp as wp
 
 from ..recording.dynamics import RecordedDynamics
 from ..recording.kinematics import RecordedKinematics
-from .operands import recorded_dynamics_operands, recorded_kinematics_operands
-from .planar_recording import PlanarRecording
+from .operands import (
+    point_fractions,
+    recorded_dynamics_operands,
+    recorded_kinematics_operands,
+)
+from .planar_recording import PlanarPointRecording
 
-__all__ = ["PlanarRecording", "dynamics", "kinematics"]
+__all__ = ["PlanarPointRecording", "dynamics", "kinematics"]
 
 
 def dynamics(model, device, *, point_operands=None) -> RecordedDynamics:
@@ -27,6 +31,7 @@ def dynamics(model, device, *, point_operands=None) -> RecordedDynamics:
         operands,
         device=device,
         point_operands=point_operands,
+        point_fractions=point_fractions(model),
     )
 
 

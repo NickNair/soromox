@@ -55,7 +55,7 @@ from soromox.execution.warp.rod.cells.spatial import (
     evaluate_cell_kinematics,
 )
 
-from ...cells.grid import GVSCellGrid
+from ...cells.grid import RodCellGrid
 from ..common import direction_rows, prepare_launch
 from ..spatial_motion import (
     local_motion,
@@ -294,7 +294,17 @@ def _dense_samples(
 
 
 class _BasisKernels(NamedTuple):
-    """The two local actions and four kernels specialized for one basis layout."""
+    """The two local actions and four kernels specialized for one basis layout.
+
+    Attributes:
+        state_at: Evaluate motion terms at one node.
+        direction_at: Differentiate motion terms at one node.
+        state: Compute local terms across all states and nodes.
+        direction: Compute local derivatives across direction rows.
+        single: Evaluate values and a single direction together.
+        coordinates: Reduce projected wrenches into generalized forces and their
+            derivatives.
+    """
 
     state_at: wp.Function
     direction_at: wp.Function
@@ -788,7 +798,7 @@ def _single_chain_kernel(data: SpatialInertialForceAndJVPData):
 
 
 def prepare_inertial_force_and_jvp(
-    grid: GVSCellGrid,
+    grid: RodCellGrid,
     batch_size: int,
     *,
     directions: int = 1,
@@ -825,8 +835,8 @@ def prepare_inertial_force_and_jvp(
     data.joint_reference = geometry.joint_reference
     if not dense:
         data.link_basis_rows = geometry.link_basis_rows
-    data.link_basis_z1 = geometry.link_basis_z1
-    data.link_basis_z2 = geometry.link_basis_z2
+    data.link_basis_z1 = geometry.link_basis_z1_values
+    data.link_basis_z2 = geometry.link_basis_z2_values
     data.link_reference_z1 = geometry.link_reference_z1
     data.link_reference_z2 = geometry.link_reference_z2
     data.segment_lengths = geometry.segment_lengths

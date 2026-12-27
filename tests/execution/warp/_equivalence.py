@@ -35,12 +35,30 @@ else:
 
 
 def _planar_columns(model):
+    """Select twist columns in planar velocity order.
+
+    Args:
+        model: Planar GVS view of the source rod.
+
+    Returns:
+        Base yaw and XY columns for a floating rod, followed by all internal columns.
+    """
     if model.floating_base:
         return np.r_[2:5, 6 : model.spatial.num_velocities]
     return np.arange(model.num_velocities)
 
 
 def _lift_planar_configuration(model, q):
+    """Embed the floating pose in the JAX reference configuration.
+
+    Args:
+        model: Planar GVS view of the source rod.
+        q: Configuration of one rod.
+
+    Returns:
+        A scalar-last yaw quaternion and XYZ position followed by internal coordinates,
+        or the input for a fixed mount.
+    """
     if not model.floating_base:
         return q
     half = q[0] * 0.5
@@ -50,7 +68,16 @@ def _lift_planar_configuration(model, q):
 
 
 def jax_dynamics_terms(model, q, v):
-    """Use the JAX rod directly or project the spatial dynamics onto XY."""
+    """Use the JAX rod directly or project the spatial dynamics onto XY.
+
+    Args:
+        model: Reference rod or planar GVS view.
+        q: Configuration of one rod.
+        v: Generalized velocity.
+
+    Returns:
+        Mass matrix, velocity bias and gravity in the input velocity coordinates.
+    """
     if not isinstance(model, PlanarGVS):
         return model.dynamics_terms(q, v, backend="jax")
     cols = _planar_columns(model)
@@ -61,8 +88,45 @@ def jax_dynamics_terms(model, q, v):
     return matrix[cols][:, cols], bias[cols], gravity[cols]
 
 
+def jax_material_samples(model, q, points):
+    """Evaluate poses and inertial Jacobians in the rod's state coordinates.
+
+    Args:
+        model: Reference rod or planar GVS view.
+        q: Configuration of one rod.
+        points: Material distances from the base.
+
+    Returns:
+        Poses and inertial Jacobians in sample order. Planar GVS uses yaw, x and y.
+    """
+    if not isinstance(model, PlanarGVS):
+        return model.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
+            q, jnp.asarray(points), backend="jax"
+        )
+    h, jac = (
+        model.spatial.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
+            _lift_planar_configuration(model, q), jnp.asarray(points)
+        )
+    )
+    pose = jnp.stack(
+        (jnp.arctan2(h[:, 1, 0], h[:, 0, 0]), h[:, 0, 3], h[:, 1, 3]), axis=1
+    )
+    return pose, jac[:, 2:5, :][:, :, _planar_columns(model)]
+
+
 def planar_gvs_inputs(model, device, worlds=2, directions=2):
-    """Generate states and consecutive direction rows in planar coordinates."""
+    """Generate states and consecutive direction rows in planar coordinates.
+
+    Args:
+        model: Planar GVS view of the source rod.
+        device: Warp device that owns the arrays.
+        worlds: Number of independent configurations.
+        directions: Number of seeds per configuration.
+
+    Returns:
+        Three arrays for q, v and a followed by their seeds. The first three have one
+        row per world and the last three have one row per direction per world.
+    """
     rng = np.random.default_rng(427)
     return [
         wp.array(
@@ -261,6 +325,16 @@ def assert_inverse_dynamics_jvp(model, device, *, check_curvature=False):
     """Compare both Warp methods with JAX and check the mass matrix columns."""
 
     def effort(q, v, a):
+        """Assemble the JAX inverse dynamics reference.
+
+        Args:
+            q: Configuration of one rod.
+            v: Generalized velocity.
+            a: Generalized acceleration.
+
+        Returns:
+            Generalized effort including bias and gravity.
+        """
         m, c, g = model._assemble_dynamics_terms(q, v)
         return m @ a + c + g
 
@@ -331,6 +405,16 @@ def assert_acceleration_jvp(model, device, *, check_curvature=False):
     """
 
     def acceleration(q, v, force):
+        """Solve the JAX equation of motion.
+
+        Args:
+            q: Configuration of one rod.
+            v: Generalized velocity.
+            force: Applied generalized force.
+
+        Returns:
+            Acceleration after subtracting bias and gravity.
+        """
         m, c, g = model._assemble_dynamics_terms(q, v)
         return jnp.linalg.solve(m, force - c - g)
 

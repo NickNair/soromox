@@ -15,8 +15,10 @@ from soromox.execution.warp.gvs.floating_chain import (
     scalable_floating_persistent_chain,
 )
 from soromox.execution.warp.gvs.operands import (
+    GVSKinematicsOperands,
     GVSOperands,
     GVSPipelineShapes,
+    cell_output_shapes,
 )
 
 SPATIAL_DIM = 6
@@ -41,7 +43,7 @@ def _gather_local(values: Array, local_to_global: Array) -> Array:
 
 
 def _cell_terms(
-    operands: GVSOperands,
+    operands: GVSOperands | GVSKinematicsOperands,
     q_link: Array,
     v_link: Array,
 ) -> tuple[Array, Array, Array, Array, Array]:
@@ -62,9 +64,7 @@ def _cell_terms(
     num_segments = operands.num_segments
     num_cells = operands.num_cells
     max_dof = operands.max_dof
-    output_dims = GVSPipelineShapes.from_operands(
-        operands, batch_size=batch_size
-    ).cell_outputs()
+    output_dims = cell_output_shapes(batch_size, num_segments, num_cells, max_dof)
     field = operands.strain_parameterization
     if field is not None:
 

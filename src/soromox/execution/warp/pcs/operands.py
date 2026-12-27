@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 import equinox as eqx
 import numpy as np
@@ -19,9 +19,40 @@ from soromox.execution.warp.rod.operands import (
 class PCSOperandSource(Protocol):
     """Structural source of precomputed PCS Warp operands.
 
-    Both PlanarPCS and PCS satisfy this contract. Keeping the contract in the
-    execution package avoids importing either concrete class and lets their
-    constant-strain pipelines share orchestration without circular imports.
+    Both PlanarPCS and PCS satisfy this contract. Keeping the contract in the execution
+    package avoids importing either concrete class and lets their constant-strain
+    pipelines share orchestration without circular imports.
+
+    Attributes:
+        is_planar: Whether the rod moves in the XY plane.
+        floating_base: Whether the state includes a moving base.
+        num_segments: Number of constant strain segments.
+        num_internal_dofs: Number of internal strain coordinates.
+        num_velocities: Total generalized velocity count.
+        num_dofs: Number of degrees of freedom.
+        num_gauss_points: Quadrature points per segment.
+        backend_params: Warp launch settings.
+        active_strain_indices: Internal coordinate for each strain component, or a
+            negative index if inactive.
+        active_strain_scales: Multiplier for each active strain component.
+        xi_ref: Reference strain of each segment.
+        dynamics_local_points: Local quadrature distances followed by each segment
+            length.
+        integration_weights: Quadrature weights for link dynamics.
+        active_dof_ends: Cumulative active coordinate counts at segment ends.
+        inertia_upper_rows: Rows of the packed upper inertia triangle.
+        inertia_upper_columns: Columns of the packed upper inertia triangle.
+        weighted_inertias: Quadrature weighted inertias and any tip inertia.
+        gravity_base: Gravity in mount axes.
+        g: Gravity in world axes.
+        global_eps: Small angle threshold for the exponential map.
+        tangent_eps: Small angle threshold for the tangent map.
+        L: Segment lengths.
+        scale_rotational_basis_by_length: Whether angular basis values are normalized by
+            link length.
+        L_cum: Cumulative length along the rod.
+        fixed_base_pose: Planar mount pose, if supplied.
+        g0: Base transform in world coordinates.
     """
 
     is_planar: bool
@@ -66,6 +97,7 @@ class PCSOperands(eqx.Module):
     device transfer.
 
     Attributes:
+        floating: False for a rod with a fixed mount.
         is_planar: Whether the operands describe PlanarPCS (SE(2)) rather than
             spatial PCS (SE(3)).
         num_segments: Number of serial constant-strain segments.
@@ -103,6 +135,26 @@ class PCSOperands(eqx.Module):
     gravity_base: Array
     global_eps: float
     tangent_eps: float
+
+    floating: ClassVar[bool] = False
+
+    @property
+    def num_velocities(self) -> int:
+        """Count the velocity columns for point evaluation.
+
+        Returns:
+            One column per active strain coordinate.
+        """
+        return self.num_dofs
+
+    @property
+    def gravity(self) -> Array:
+        """Express gravity in the fixed mount frame.
+
+        Returns:
+            Gravity in mount axes.
+        """
+        return self.gravity_base
 
     @classmethod
     def from_model(cls, model: PCSOperandSource) -> PCSOperands:
@@ -148,6 +200,7 @@ class PCSFloatingOperands(eqx.Module):
     branches to the fixed kernel signature.
 
     Attributes:
+        floating: True when the state includes the moving base.
         is_planar: Whether to use the SE(2) rather than SE(3) kernels.
         num_segments: Number of serial constant-strain segments.
         num_internal_dofs: Number of material generalized coordinates.
@@ -184,6 +237,17 @@ class PCSFloatingOperands(eqx.Module):
     gravity_world: Array
     global_eps: float
     tangent_eps: float
+
+    floating: ClassVar[bool] = True
+
+    @property
+    def gravity(self) -> Array:
+        """Supply gravity before the runtime base rotation.
+
+        Returns:
+            Gravity in world axes.
+        """
+        return self.gravity_world
 
     @classmethod
     def from_model(cls, model: PCSOperandSource) -> PCSFloatingOperands:
@@ -427,18 +491,24 @@ class PCSKinematicsOperands(eqx.Module):
 
 
 class PCSFloatingKinematicsOperands(eqx.Module):
-    """Floating PCS kinematics specialization over fixed relative operands.
+    """Evaluate PCS kinematics in the base frame before composing the world pose.
 
-    The relative recurrence retains its internal coordinate width and identity
-    mounting. Runtime base coordinates and total Jacobian widths are handled by
-    a separate composition kernel.
+    The internal recurrence uses an identity mount. A separate kernel applies the
+    floating base pose and adds the base velocity columns to the Jacobian.
+
+    Attributes:
+        is_planar: Whether the rod moves in the XY plane.
+        num_base_coordinates: Number of configuration entries for the base.
+        num_base_velocities: Number of base twist components.
+        num_velocities: Total Jacobian width, including base velocities.
+        base_relative_kinematics: Operands for the internal coordinates in the base frame.
     """
 
     is_planar: bool = eqx.field(static=True)
     num_base_coordinates: int = eqx.field(static=True)
     num_base_velocities: int = eqx.field(static=True)
     num_velocities: int = eqx.field(static=True)
-    relative: PCSKinematicsOperands
+    base_relative_kinematics: PCSKinematicsOperands
 
     @classmethod
     def from_model(cls, model: PCSOperandSource) -> PCSFloatingKinematicsOperands:
@@ -448,8 +518,7 @@ class PCSFloatingKinematicsOperands(eqx.Module):
             model: Floating PlanarPCS or PCS model.
 
         Returns:
-            Floating specialization containing identity-mounted relative
-            operands.
+            Floating specialization with kinematics in the base frame.
 
         Raises:
             ValueError: If the supplied model is fixed-base.
@@ -458,13 +527,13 @@ class PCSFloatingKinematicsOperands(eqx.Module):
             raise ValueError(
                 "Floating PCS kinematics operands require a floating model."
             )
-        relative_model = model._fixed_base_robot_at_pose()
+        fixed_base_model = model._fixed_base_robot_at_pose()
         return cls(
             is_planar=model.is_planar,
             num_base_coordinates=3 if model.is_planar else 7,
             num_base_velocities=3 if model.is_planar else 6,
             num_velocities=model.num_velocities,
-            relative=PCSKinematicsOperands.from_model(relative_model),
+            base_relative_kinematics=PCSKinematicsOperands.from_model(fixed_base_model),
         )
 
 
@@ -681,7 +750,7 @@ def _spatial(values):
     return np.pad(values, [(0, 0)] * (values.ndim - 1) + [(2, 1)])
 
 
-def _cell_endpoints(model):
+def point_fractions(model):
     """Normalize quadrature and tip distances in each segment.
 
     Args:
@@ -705,7 +774,7 @@ def recorded_dynamics_operands(model, device) -> SpatialCellOperands:
     """
     count, dofs = model.num_segments, model.num_internal_dofs
     lengths = np.asarray(model.L)
-    points = _cell_endpoints(model)
+    points = point_fractions(model)
     cells = points.shape[1]
     indices = np.asarray(model.active_strain_indices)
     scales = np.asarray(model.active_strain_scales)
@@ -792,7 +861,7 @@ def recorded_kinematics_operands(model) -> RodKinematicsOperands:
     active = np.asarray(model.active_strain_indices) >= 0
     if model.is_planar:
         active = _spatial(active)
-    grid = _cell_endpoints(model)
+    grid = point_fractions(model)
     return RodKinematicsOperands(
         base_transform=base,
         integration_points=np.pad(grid, ((0, 0), (1, 0))),

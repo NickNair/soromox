@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -19,6 +20,7 @@ class PlanarCellData:
 
     Attributes:
         floating: Whether the first three coordinates describe base motion.
+        sources: Original chain node and inertia index for each packed node.
         columns: State column for each local basis vector at each node.
         ranges: First node, node count and local column per internal coordinate.
         lengths: Physical cell lengths or unit scale for integrated joint twists.
@@ -29,6 +31,7 @@ class PlanarCellData:
     """
 
     floating: bool
+    sources: wp.array[wp.vec2i]
     columns: wp.array2d[wp.int32]
     ranges: wp.array[wp.vec3i]
     lengths: wp.array[wp.float64]
@@ -46,7 +49,7 @@ def planar_cell_data(op, device):
         device: Target Warp device.
 
     Returns:
-        Device constants shared by independent prepared operations.
+        Complete node arrays and coordinate ranges through the tip.
     """
     data = PlanarCellData()
     data.floating = op.floating
@@ -131,18 +134,19 @@ def planar_cell_data(op, device):
 
     # Pack the active chain once so the device walks consecutive nodes.
     # A zero inertia transports motion through a joint or a massless cell.
-    active, items = np.asarray(active_nodes(op, points)).T
+    active, items = np.asarray(active_nodes(op, points, include_tail=True)).T
+    data.sources = wp.array(
+        np.column_stack((active, items)), dtype=wp.vec2i, device=device
+    )
     inertias = np.zeros((len(active), masses.shape[-1]))
     inertias[items >= 0] = masses.reshape(-1, masses.shape[-1])[items[items >= 0]]
-    # A coordinate reduces just its own joint or link. The final link may
-    # omit terminal cells beyond the last inertia in the active sweep.
+    # Sampling needs the full link even when dynamics skips its massless tail.
     ranges = np.empty((internal, 3), dtype=np.int32)
     indices = np.stack((joints, links), axis=1)
     segment, link, local = np.nonzero(indices >= 0)
-    counts = np.where(segment == segments - 1, points, cells)
     starts = np.searchsorted(active, segment * stride + link)
     ranges[indices[segment, link, local]] = np.column_stack(
-        (starts, np.where(link, counts, 1), local)
+        (starts, np.where(link, cells, 1), local)
     )
     nodes = segments * stride
     data.ranges = wp.array(ranges, dtype=wp.vec3i, device=device)
@@ -167,6 +171,12 @@ class SpatialCellGeometry:
     """
 
     def __init__(self, op, device):
+        """Bind the joint maps, reference strains and basis samples.
+
+        Args:
+            op: Spatial segment and cell operands in chain order.
+            device: Warp device that owns the arrays.
+        """
         self.operands = op
         self.device = device
         segments, cells, width = op.num_segments, op.num_cells, op.max_dof
@@ -209,10 +219,10 @@ class SpatialCellGeometry:
             packed = (items * width, 6)
         else:
             packed = (items, width)
-        self.link_basis_z1 = array(
+        self.link_basis_z1_values = array(
             np.asarray(op.link_basis_z1_values).reshape(packed), device
         )
-        self.link_basis_z2 = array(
+        self.link_basis_z2_values = array(
             np.asarray(op.link_basis_z2_values).reshape(packed), device
         )
 
@@ -221,6 +231,12 @@ class SpatialCellData(SpatialCellGeometry):
     """Shared spatial dynamics arrays with lazily prepared derivative maps."""
 
     def __init__(self, op, device):
+        """Add the physical arrays used by dynamics to the cell geometry.
+
+        Args:
+            op: Spatial cell operands including sectional inertias and gravity.
+            device: Warp device that owns the arrays.
+        """
         super().__init__(op, device)
         masses = np.asarray(op.weighted_inertias)
         self.weighted_inertias = array(masses.reshape(-1, masses.shape[-1]), device)
@@ -230,7 +246,13 @@ class SpatialCellData(SpatialCellGeometry):
 
     @cached_property
     def derivative_maps(self):
-        """Reuse fixed maps and add the quaternion and velocity offsets once."""
+        """Build derivative indices once for this grid.
+
+        Returns:
+            Joint configuration indices, joint and link velocity indices, and the active
+            node chain. Floating configurations add seven base entries and velocities
+            add six.
+        """
         op = self.operands
         joints, links = coordinate_maps(op, planar=False)
         points = self.weighted_inertias.shape[0] // op.num_segments
@@ -244,30 +266,126 @@ class SpatialCellData(SpatialCellGeometry):
             )
 
         def shifted(indices, offset):
+            """Offset active columns while preserving inactive entries.
+
+            Args:
+                indices: Internal column indices, with negative sentinels.
+                offset: Number of base coordinates or velocities.
+
+            Returns:
+                Device indices for the full state.
+            """
             return array(np.where(indices < 0, -1, indices + offset), self.device)
 
         return shifted(joints, 7), shifted(joints, 6), shifted(links, 6), chain
 
 
 @dataclass(frozen=True, eq=False)
-class GVSCellGrid:
-    """One rod's topology and immutable device arrays for all batch sizes.
+class RodCellGrid:
+    """Share one rod's topology and immutable arrays across batch sizes.
 
-    The grid owns both the original operands and their device representation.
-    Each forward or derivative operation allocates its own mutable workspace.
+    Each operation owns its workspace. A planar view projects the original operands once
+    and binds spatial arrays only when needed.
+
+    Attributes:
+        source: Original planar or spatial operands in chain order.
+        device: Warp device that owns the arrays.
+        project: Optional conversion from spatial to planar operands.
+        sampling_factory: Bind sampling geometry lazily for model-backed grids.
+        operands: Operands used by the native forward and analytical kernels.
     """
 
-    operands: PlanarCellOperands | SpatialCellOperands
+    source: PlanarCellOperands | SpatialCellOperands
     device: wp.Device | str
-    data: PlanarCellData | SpatialCellData = field(init=False)
+    project: Callable[[SpatialCellOperands], PlanarCellOperands] | None = field(
+        default=None, kw_only=True
+    )
+    sampling_factory: Callable | None = field(default=None, kw_only=True, repr=False)
+    operands: PlanarCellOperands | SpatialCellOperands = field(init=False)
 
     def __post_init__(self):
-        device = wp.get_device(self.device)
-        prepare = planar_cell_data if self.is_planar else SpatialCellData
-        object.__setattr__(self, "device", device)
-        object.__setattr__(self, "data", prepare(self.operands, device))
+        """Resolve the target device and apply the optional planar projection once."""
+        object.__setattr__(self, "device", wp.get_device(self.device))
+        operands = self.source if self.project is None else self.project(self.source)
+        object.__setattr__(self, "operands", operands)
+
+    @cached_property
+    def data(self):
+        """Bind the native geometry on first use.
+
+        Returns:
+            Planar node arrays or the shared spatial cell arrays.
+        """
+        if not self.is_planar:
+            return self.spatial_data
+        full = self.sampling_data
+        tail = self.operands.num_cells - self.operands.weighted_inertias.shape[1]
+        if not tail:
+            return full
+        # Dynamics stops at the final inertia. Slice the same device storage
+        # so sampling can continue to the tip without another grid upload.
+        data = PlanarCellData()
+        data.floating, data.gravity, data.ranges = (
+            full.floating,
+            full.gravity,
+            full.ranges,
+        )
+        end = full.sources.shape[0] - tail
+        for name in (
+            "sources",
+            "columns",
+            "lengths",
+            "reference",
+            "basis",
+            "weighted_inertias",
+        ):
+            setattr(data, name, getattr(full, name)[:end])
+        return data
+
+    @cached_property
+    def sampling(self):
+        """Bind model-specific kinematics data once across sample plans.
+
+        Returns:
+            The sampling geometry prepared by the model adapter.
+
+        Raises:
+            ValueError: If the grid contains only dynamics operands.
+        """
+        if self.sampling_factory is None:
+            raise ValueError("Sampling requires a grid prepared from a rod model")
+        return self.sampling_factory(self)
+
+    @cached_property
+    def sampling_data(self):
+        """Bind every node needed to reach the tip.
+
+        Returns:
+            Complete device arrays shared with the dynamics traversal.
+        """
+        if self.is_planar:
+            return planar_cell_data(self.operands, self.device)
+        return self.spatial_data
+
+    @cached_property
+    def spatial_data(self):
+        """Bind the original spatial arrays for sampling, Jets and recording.
+
+        Returns:
+            Spatial data shared across plans.
+
+        Raises:
+            ValueError: If the grid was constructed from standalone planar operands.
+        """
+        if isinstance(self.source, PlanarCellOperands):
+            raise ValueError("Standalone planar cells have no spatial source")
+        return SpatialCellData(self.source, self.device)
 
     @property
     def is_planar(self):
-        """Select the local motion kernels for these operands."""
+        """Select the local motion geometry.
+
+        Returns:
+            True when the active operands use SE(2) coordinates.
+        """
         return isinstance(self.operands, PlanarCellOperands)

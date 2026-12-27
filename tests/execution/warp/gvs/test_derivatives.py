@@ -26,7 +26,7 @@ from soromox.execution.warp.gvs.operands import (
     GVSOperands,
     dynamics_operands,
 )
-from soromox.execution.warp.pcs.prepared_launches import PCSPointGrid
+from soromox.execution.warp.pcs import prepared_launches as pcs_launches
 from soromox.execution.warp.rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from soromox.execution.warp.rod.operands import PlanarCellOperands, SpatialCellOperands
 from soromox.systems import GVS, FixedBasisStrainParameterization, GVSSegment, JointSpec
@@ -37,6 +37,7 @@ from .._equivalence import (
     inertial_directions,
     inertial_force_jvp,
     jax_dynamics_terms,
+    jax_material_samples,
     one_direction_per_world,
     planar_gvs_inputs,
 )
@@ -44,6 +45,16 @@ from ..conftest import ModelFactory, _spatial_link
 
 
 def _warp_array(wp: Any, value: Any, *, device: Any) -> Any:
+    """Copy a reference array to Warp.
+
+    Args:
+        wp: Warp module.
+        value: Array or array-like input.
+        device: Warp device that owns the arrays.
+
+    Returns:
+        An int32 array for integer input and a float64 array otherwise.
+    """
     array = np.asarray(value)
     dtype = wp.int32 if np.issubdtype(array.dtype, np.integer) else wp.float64
     return wp.array(array, dtype=dtype, device=device)
@@ -785,7 +796,7 @@ def test_planar_cells_match_pcs(make_planar_pcs_model, native_warp_device, float
     if floating:
         model = type(model)(model.params, floating_base=True)
     device = native_warp_device
-    points = PCSPointGrid(model, device).derivative_operands
+    points = pcs_launches.point_grid(model, device).derivative_operands
     locations = points.points.numpy()
     segments, count = locations.shape
     lengths = locations[:, -1]
@@ -1104,7 +1115,15 @@ def test_cell_samples_validate_dimensions(cls, k):
 
 
 def test_planar_gvs_dynamics_jvp(planar_gvs_dynamics_case, native_warp_device):
-    """Compare force directions with JAX and recover the prescribed acceleration."""
+    """Compare force directions with JAX and recover the prescribed acceleration.
+
+    Args:
+        planar_gvs_dynamics_case: Rod and number of seeds per state.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks the inverse and forward dynamics directions.
+    """
     model, directions = planar_gvs_dynamics_case
     device = native_warp_device
     dyn = WarpEvaluator(model, device=device, batch_size=2).dynamics()
@@ -1121,6 +1140,16 @@ def test_planar_gvs_dynamics_jvp(planar_gvs_dynamics_case, native_warp_device):
     assert_allclose(dx.numpy(), da.numpy(), atol=1e-8)
 
     def effort(q, v, a):
+        """Assemble the JAX inverse dynamics reference.
+
+        Args:
+            q: Configuration of one rod.
+            v: Generalized velocity.
+            a: Generalized acceleration.
+
+        Returns:
+            Generalized effort including bias and gravity.
+        """
         matrix, bias, gravity = jax_dynamics_terms(model, q, v)
         return matrix @ a + bias + gravity
 
@@ -1131,3 +1160,92 @@ def test_planar_gvs_dynamics_jvp(planar_gvs_dynamics_case, native_warp_device):
     )
     assert_allclose(f.numpy(), values[::directions], rtol=2e-9, atol=2e-11)
     assert_allclose(df.numpy(), tangents, rtol=2e-9, atol=2e-11)
+
+
+def test_planar_gvs_cell_jets(planar_gvs_model, native_warp_device):
+    """Check state and action seeds and composition with analytical motion.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Compares dynamics, inertia action and kinetic energy with JAX.
+    """
+    device = native_warp_device
+    d = WarpEvaluator(planar_gvs_model, device=device).dynamics()
+    q, v, a, dq, dv, da = planar_gvs_inputs(planar_gvs_model, device, worlds=1)
+
+    def values(q, v, a):
+        """Collect the JAX quantities differentiated by the cell sweep.
+
+        Args:
+            q: Configuration of one rod.
+            v: Generalized velocity.
+            a: Generalized acceleration.
+
+        Returns:
+            Mass matrix, bias, gravity, inertia action, kinetic energy and effort.
+        """
+        M, b, g = jax_dynamics_terms(planar_gvs_model, q, v)
+        return M, b, g, M @ a, 0.5 * v @ M @ v, M @ a + b + g
+
+    inputs = tuple(jnp.asarray(z.numpy()[0]) for z in (q, v, a))
+    primal, dot = jax.vmap(lambda *dx: jax.jvp(values, inputs, dx))(
+        *(x.numpy() for x in (dq, dv, da))
+    )
+    for method in ("autodiff", "analytical"):
+        result = d.prepare_jvp(directions=2, derivative_method=method)(
+            q, v, dq=dq, dv=dv
+        )
+        for r, expected in zip(result, (primal, dot), strict=True):
+            for got, ref in zip(
+                (r.inertia, r.bias, r.gravity), expected[:3], strict=True
+            ):
+                assert_allclose(got.numpy(), ref, rtol=2e-9, atol=2e-11)
+    mx = d.prepare_inertia_action_jvp(directions=2)(q, a, dq=dq, dx=da)
+    energy = d.prepare_kinetic_energy_jvp(directions=2)(q, v, dq=dq, dv=dv)
+    force = d.prepare_inverse_dynamics_jvp(directions=2)(q, v, a, dq=dq, dv=dv, da=da)
+    for i, (value, delta) in enumerate((mx, energy, force), 3):
+        assert_allclose(value.numpy(), primal[i][:1], rtol=2e-9, atol=2e-11)
+        assert_allclose(delta.numpy(), dot[i], rtol=2e-9, atol=2e-11)
+    acc, dacc = d.prepare_acceleration_jvp(directions=2)(
+        q, v, dq=dq, dv=dv, applied_force=force[0], dapplied_force=force[1]
+    )
+    assert_allclose(acc.numpy(), a.numpy(), atol=1e-8)
+    assert_allclose(dacc.numpy(), da.numpy(), atol=1e-8)
+
+
+def test_planar_gvs_material_samples(planar_gvs_model, native_warp_device):
+    """Cover both endpoints, a partial cell and the joint boundary.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks sampled values and their directional derivatives.
+    """
+    device = native_warp_device
+    rod = WarpEvaluator(planar_gvs_model, device=device)
+    q, _, _, dq, _, _ = planar_gvs_inputs(planar_gvs_model, device, worlds=1)
+    points = np.array([0.0, 0.05, 0.25, 0.39, float(planar_gvs_model.length)])
+    sample = rod.kinematics(material_points=points)
+    values = sample.evaluate(q)
+    x = jnp.asarray(q.numpy()[0])
+    ref, dref = jax.vmap(
+        lambda seed: jax.jvp(
+            lambda z: jax_material_samples(planar_gvs_model, z, points), (x,), (seed,)
+        )
+    )(dq.numpy())
+    result = sample.prepare_jvp(directions=2)(q, dq=dq)
+    for pair, expected in zip(result, (ref, dref), strict=True):
+        for got, r in zip(pair, expected, strict=True):
+            assert_allclose(got.numpy(), r, rtol=2e-8, atol=1e-9)
+    distances = wp.array(points[None, :], device=device)
+    for i, operation in enumerate(("pose", "jacobian")):
+        actual = rod.kinematics(num_samples=len(points), outputs=operation).evaluate(
+            q, s=distances
+        )
+        for got in (values[i], actual[i]):
+            assert_allclose(got.numpy(), ref[i][:1], rtol=2e-8, atol=1e-9)

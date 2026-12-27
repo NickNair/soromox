@@ -21,19 +21,13 @@ from soromox.execution.warp.common.se3 import (
     _translation,
 )
 
-from .basis import _unscaled_column
-
-# Re-export the operators used by packed Warp integrations.
-from .jets.spatial_samples import (  # noqa: F401
-    directional_samples,
-    launch_kinematics_jvp,
-    sample_column_jvp,
-)
-from .strain import (
+from ..basis import _unscaled_column
+from ..strain import (
     RodStrainData,
     strain_column,
     strain_value,
 )
+from .locations import _sample_cell, _sample_interval
 
 SPATIAL_DIM = 6
 
@@ -355,49 +349,8 @@ def material_sample_at(
     return segment_starts[segment] + fraction * segment_lengths[segment]
 
 
-@wp.func
-def _sample_interval(s: wp.float64, starts: wp.array[wp.float64], count: int):
-    """Find the clamped segment index for a material sample.
-
-    Args:
-        s: Physical sample abscissa [m].
-        starts: Cumulative segment starts, including the terminal boundary.
-        count: Number of segments.
-
-    Returns:
-        Segment index. Derivatives apply within a segment.
-    """
-    segment = int(0)
-    for i in range(count + 1):
-        if s > starts[i]:
-            segment = i
-    return wp.max(0, wp.min(segment, count - 1))
-
-
-@wp.func
-def _sample_cell(
-    s_normalized: wp.float64, points: wp.array2d[wp.float64], segment: int, count: int
-):
-    """Find the clamped integration cell of a normalized material coordinate.
-
-    Args:
-        s_normalized: Normalized coordinate in the segment.
-        points: Per-segment normalized integration boundaries.
-        segment: Selected segment index.
-        count: Number of integration cells.
-
-    Returns:
-        Cell index. Derivatives apply within a cell.
-    """
-    cell = int(0)
-    for i in range(count + 1):
-        if s_normalized >= points[segment, i]:
-            cell = i
-    return wp.max(0, wp.min(cell, count - 1))
-
-
 @wp.struct
-class RodSamplesData:
+class SpatialCellSamplesData:
     """Material points, rod state and buffers for spatial poses and Jacobians.
 
     Keep the arrays alive for every launch and captured graph. Homogeneous kernels receive this struct
@@ -461,7 +414,10 @@ class RodSamplesData:
 
 @wp.func
 def _sample_strain_at(
-    data: RodSamplesData, environment: int, segment: int, s_normalized: wp.float64
+    data: SpatialCellSamplesData,
+    environment: int,
+    segment: int,
+    s_normalized: wp.float64,
 ) -> wp.spatial_vectord:
     """Evaluate the strain increment at a Magnus point.
 
@@ -505,7 +461,7 @@ def _sample_strain_at(
 
 @wp.func
 def sample_cell_at(
-    data: RodSamplesData,
+    data: SpatialCellSamplesData,
     environment: int,
     sample: int,
     segment: int,
@@ -604,7 +560,7 @@ def sample_cell_at(
 
 
 @wp.func
-def rod_samples_at(data: RodSamplesData, environment: int, sample: int):
+def rod_samples_at(data: SpatialCellSamplesData, environment: int, sample: int):
     """Write the pose and inertial Jacobian at one material sample.
 
     Args:

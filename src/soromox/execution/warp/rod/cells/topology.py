@@ -39,16 +39,17 @@ def coordinate_maps(operands, *, planar):
     return joints, links
 
 
-def active_nodes(operands, mass_points):
+def active_nodes(operands, mass_points, *, include_tail=False):
     """Map each active joint or cell to its workspace and inertia rows.
 
     Args:
         operands: Planar or spatial cell data with internal joint indices.
         mass_points: Number of cell exits carrying inertia per segment.
+        include_tail: Include massless terminal cells for material sampling.
 
     Returns:
         Ordered pairs of node and inertia indices. A negative inertia index
-        denotes pure transport. Skip identity joints and the massless tail.
+        denotes pure transport. Identity joints are omitted.
     """
     segments, cells = operands.num_segments, operands.num_cells
     if not 0 <= mass_points <= cells:
@@ -61,7 +62,8 @@ def active_nodes(operands, mass_points):
         joint = segment * (cells + 1)
         if active:
             nodes.append((joint, -1))
-        for cell in range(mass_points if segment == segments - 1 else cells):
+        terminal = segment == segments - 1 and not include_tail
+        for cell in range(mass_points if terminal else cells):
             item = segment * mass_points + cell if cell < mass_points else -1
             nodes.append((joint + cell + 1, item))
     return nodes

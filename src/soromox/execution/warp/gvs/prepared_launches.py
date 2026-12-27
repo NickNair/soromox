@@ -13,8 +13,8 @@ from soromox.execution.warp.common.floating_kinematics import (
 )
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
 
-from ..config import gvs_block_dim
-from ..rod.cells.grid import GVSCellGrid, SpatialCellGeometry
+from ..recording.planar_cells import PlanarCellRecording
+from ..rod.cells.grid import RodCellGrid, SpatialCellGeometry
 from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from . import (
     launch_homogeneous_cell_terms,
@@ -34,9 +34,12 @@ from .operands import (
     GVSKinematicsOperands,
     GVSKinematicsShapes,
     GVSPipelineShapes,
-    dynamics_operands,
+    planar_operands,
+    recorded_dynamics_operands,
 )
+from .planar import PlanarGVS
 from .planar.dynamics import prepare_planar_dynamics
+from .planar.kinematics import prepare_planar_kinematics
 
 
 @wp.kernel(enable_backward=False)
@@ -131,8 +134,8 @@ class _LocalTerms:
         if op.strain_parameterization is None:
             self.cell = launch_homogeneous_cell_terms
             self.cell_inputs = {
-                "basis_z1": geometry.link_basis_z1,
-                "basis_z2": geometry.link_basis_z2,
+                "basis_z1": geometry.link_basis_z1_values,
+                "basis_z2": geometry.link_basis_z2_values,
                 "basis_rows": geometry.link_basis_rows,
                 "reference_z1": geometry.link_reference_z1,
                 "reference_z2": geometry.link_reference_z2,
@@ -205,13 +208,34 @@ class _LocalTerms:
         self.cell(self.q_link, self.v_link, *self.cell_args)
 
 
-def cell_grid(model, device) -> GVSCellGrid:
-    """Prepare planar or spatial GVS constants once on the selected device."""
+def cell_grid(model, device) -> RodCellGrid:
+    """Prepare planar or spatial GVS constants once on the selected device.
+
+    Args:
+        model: Planar GVS view or spatial GVS model.
+        device: Warp device that owns the arrays.
+
+    Returns:
+        A reusable cell grid retaining the spatial source for sampling and recording.
+    """
     device = wp.get_device(device)
-    return GVSCellGrid(dynamics_operands(model, device), device)
+    source = recorded_dynamics_operands(model, device)
+    project = planar_operands if isinstance(model, PlanarGVS) else None
+
+    def sampling(grid):
+        """Bind just the geometry used by this rod's native sampler."""
+        if grid.is_planar:
+            return PlanarCellRecording(model, grid)
+        if grid.operands.floating:
+            return GVSFloatingKinematicsOperands.from_model(
+                model, block_dim=source.block_dim
+            ).base_relative_kinematics
+        return GVSKinematicsOperands.from_model(model, block_dim=source.block_dim)
+
+    return RodCellGrid(source, device, project=project, sampling_factory=sampling)
 
 
-def dynamics(grid: GVSCellGrid, batch_size: int):
+def dynamics(grid: RodCellGrid, batch_size: int):
     """Prepare forward assembly with shared geometry and private scratch arrays.
 
     Args:
@@ -282,30 +306,27 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
     )
 
 
-def kinematics(model, batch_size, device, count, operation):
-    """Prepare the selected world sample outputs.
+def kinematics(grid: RodCellGrid, batch_size, num_samples, operation):
+    """Prepare sampling in the native geometry of the cell grid.
 
     Args:
-        model: GVS model.
+        grid: Shared cell grid from cell_grid().
         batch_size: Number of configurations.
-        device: Target Warp device.
-        count: Samples per rod.
+        num_samples: Samples per configuration.
         operation: Requested pose, Jacobian or combined output.
 
     Returns:
-        Callable sampling directly from configurations.
+        Callable writing the requested world quantities.
     """
-    floating = model.floating_base
-    block = gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
-    op = (
-        GVSFloatingKinematicsOperands if floating else GVSKinematicsOperands
-    ).from_model(model, block_dim=block)
-    if floating:
-        op = op.relative
-    local = _LocalTerms(SpatialCellGeometry(op, device), batch_size, op.num_dofs)
+    if grid.is_planar:
+        return prepare_planar_kinematics(grid.sampling, batch_size, operation)
+    cells, op = grid.spatial_data, grid.sampling
+    device, floating = grid.device, grid.operands.floating
+    block = grid.operands.block_dim
+    local = _LocalTerms(cells, batch_size, op.num_dofs)
     zero = wp.zeros((batch_size, op.num_dofs), dtype=wp.float64, device=device)
     shapes = GVSKinematicsShapes.from_operands(
-        op, batch_size=batch_size, num_samples=count
+        op, batch_size=batch_size, num_samples=num_samples
     )
     args = (
         local.cells.link_basis_rows,
