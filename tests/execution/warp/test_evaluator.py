@@ -14,7 +14,7 @@ except ImportError:
     pytest.skip("Warp is required for native evaluator tests", allow_module_level=True)
 
 from soromox.autodiff import custom_jvp_mode
-from soromox.execution.warp import RodDesignParameters, WarpEvaluator
+from soromox.execution.warp import PlanarGVS, RodDesignParameters, WarpEvaluator
 from soromox.execution.warp.common.recorded import RecordedGraph
 from soromox.execution.warp.derivative_method import (
     DerivativeMethod,
@@ -28,6 +28,7 @@ from soromox.execution.warp.recording.dynamics import (
     RecordedDynamicsBatch,
 )
 from soromox.execution.warp.recording.kinematics import RecordedKinematicsBatch
+from soromox.execution.warp.rod.cells.grid import GVSCellGrid
 from soromox.execution.warp.rod.forward_dynamics import (
     AnalyticalAccelerationJVP,
     JetAccelerationJVP,
@@ -756,11 +757,11 @@ def test_inertial_force_jvp_coordinate_map(
             prepare(indices)
 
 
-def test_inertial_force_jvp_launch_contract(fixed_basis_rod, native_warp_device):
+def test_inertial_force_jvp_launch_contract(analytical_rod, native_warp_device):
     """Reject invalid dimensions, overlapping buffers and tape recording."""
-    model = fixed_basis_rod
+    model = analytical_rod
     prepare = (
-        gvs_launches if isinstance(model, GVS) else pcs_launches
+        gvs_launches if isinstance(model, (GVS, PlanarGVS)) else pcs_launches
     ).inertial_force_and_jvp
     device = native_warp_device
     with pytest.raises(ValueError, match="batch_size"):
@@ -834,12 +835,12 @@ def test_inverse_dynamics_jvp_optional_inputs(
 
 @pytest.mark.parametrize("single_direction", [False, True])
 def test_prepared_inertial_force_and_jvp_tracks_new_inputs(
-    fixed_basis_rod, native_warp_device, single_direction
+    analytical_rod, native_warp_device, single_direction
 ):
     """Replay single and shared state sweeps with updated and replaced arrays."""
-    model = fixed_basis_rod
+    model = analytical_rod
     device = native_warp_device
-    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    family = gvs_launches if isinstance(model, (GVS, PlanarGVS)) else pcs_launches
     n = model.num_velocities
     samples = [
         inertial_directions(n, seed, model.num_coordinates) for seed in (8, 9, 10)
@@ -1150,6 +1151,45 @@ def test_unsupported_analytical_requests(operation, make_pcs_model, native_warp_
     with pytest.raises(NotImplementedError, match=operation):
         prepare(derivative_method=DerivativeMethod.ANALYTICAL)
     prepare(derivative_method=DerivativeMethod.AUTODIFF)
+
+
+@pytest.mark.parametrize("planar", [False, True], ids=["spatial", "planar"])
+def test_shared_gvs_grid(planar_gvs_model, planar, native_warp_device, monkeypatch):
+    """Each evaluator uploads the model only once across operations."""
+    grids = []
+    prepare = GVSCellGrid.__post_init__
+
+    def track(grid):
+        prepare(grid)
+        grids.append(grid)
+
+    monkeypatch.setattr(GVSCellGrid, "__post_init__", track)
+    model = planar_gvs_model if planar else planar_gvs_model.spatial
+    rod = WarpEvaluator(model, device=native_warp_device)
+    first, second = rod.dynamics(), rod.dynamics()
+    first.prepare_inverse_dynamics_jvp(derivative_method="analytical")
+    second.prepare_acceleration_jvp(directions=2, derivative_method="analytical")
+    assert grids == [rod._cell_grid]
+    assert rod._cell_grid.is_planar == planar
+    assert first._launch is not second._launch
+    if rod.device.is_cuda:
+        with pytest.raises(ValueError, match="different device"):
+            prepare_inertial_force_and_jvp(rod._cell_grid, 1, "cpu")
+
+
+def test_unsupported_planar_gvs_derivatives(planar_gvs_model):
+    """Reject unsupported derivatives when preparing the operation."""
+    dyn = WarpEvaluator(planar_gvs_model, device="cpu").dynamics()
+    for operation in (
+        dyn.prepare_jvp,
+        dyn.prepare_inverse_dynamics_jvp,
+        dyn.prepare_acceleration_jvp,
+        dyn.prepare_inertia_action_jvp,
+        dyn.prepare_kinetic_energy_jvp,
+        dyn.prepare_vjp,
+    ):
+        with pytest.raises(NotImplementedError, match="Planar GVS"):
+            operation()
 
 
 def test_spatial_cell_columns(make_gvs_model, native_warp_device):

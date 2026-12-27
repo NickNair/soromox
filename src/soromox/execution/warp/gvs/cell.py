@@ -18,7 +18,7 @@ from soromox.execution.warp.gvs.strain_parameterization import (
     strain_columns_from_derivatives,
     strain_sample_with_derivatives,
 )
-from soromox.execution.warp.rod.cell import (
+from soromox.execution.warp.rod.cells.spatial import (
     _ALPHA,
     _ANGLE_SQ,
     _COMMUTATOR,
@@ -28,7 +28,7 @@ from soromox.execution.warp.rod.cell import (
     _TRANSLATION,
     SPATIAL_DIM,
     CellKinematics,
-    RodCellTermsData,
+    SpatialCellTermsData,
     _complete_parameterized_cell,
     _parameterized_cell_geometry,
     _prepare_parameterized_cell,
@@ -46,7 +46,7 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.kernel(enable_backward=False, module="unique")
-def homogeneous_cell_terms_kernel(data: RodCellTermsData):
+def homogeneous_cell_terms_kernel(data: SpatialCellTermsData):
     """Compute Lie operators for a homogeneous batch of cells.
 
     All worlds use the same structural dimensions and coordinate layout. Dimensions:
@@ -63,7 +63,7 @@ def homogeneous_cell_terms_kernel(data: RodCellTermsData):
     Launch with ``dim=E*S*C``: one thread per flattened world/segment/cell index.
 
     Args:
-        data: Shared RodCellTermsData layout referencing the complete homogeneous
+        data: Shared SpatialCellTermsData layout referencing the complete homogeneous
             batch (E worlds). See the struct for field shapes and ownership.
 
     Returns:
@@ -74,7 +74,7 @@ def homogeneous_cell_terms_kernel(data: RodCellTermsData):
 
 
 @wp.kernel(enable_backward=False, module="unique")
-def homogeneous_cooperative_cell_terms_kernel(data: RodCellTermsData):
+def homogeneous_cooperative_cell_terms_kernel(data: SpatialCellTermsData):
     """Compute homogeneous cell operators with two CUDA threads per cell.
 
     All worlds use the same structural dimensions and coordinate layout. Dimensions:
@@ -95,7 +95,7 @@ def homogeneous_cooperative_cell_terms_kernel(data: RodCellTermsData):
     share independent adjoint and tangent columns; no block barrier is required.
 
     Args:
-        data: Shared RodCellTermsData layout referencing the complete homogeneous
+        data: Shared SpatialCellTermsData layout referencing the complete homogeneous
             batch (E worlds). See the struct for field shapes and ownership.
 
     Returns:
@@ -107,7 +107,7 @@ def homogeneous_cooperative_cell_terms_kernel(data: RodCellTermsData):
 
 @wp.kernel(enable_backward=False)
 def packed_cell_terms_kernel(
-    world_data: wp.array[RodCellTermsData], work_items: wp.array[wp.vec3i]
+    world_data: wp.array[SpatialCellTermsData], work_items: wp.array[wp.vec3i]
 ):
     """Compute general cell-local Lie data for one batched cell work item using packed world data.
 
@@ -138,7 +138,7 @@ def packed_cell_terms_kernel(
 
 @wp.kernel(enable_backward=False)
 def packed_cooperative_cell_terms_kernel(
-    world_data: wp.array[RodCellTermsData], work_items: wp.array[wp.vec3i]
+    world_data: wp.array[SpatialCellTermsData], work_items: wp.array[wp.vec3i]
 ):
     """Compute general cell-local Lie data for one batched cell work item using packed world data.
 
@@ -230,7 +230,7 @@ def launch_homogeneous_cell_terms(
     if link_constant_strain.shape != segment_lengths.shape:
         raise ValueError("link_constant_strain requires one flag per segment")
     cooperative = q_link.device.is_cuda
-    data = RodCellTermsData()
+    data = SpatialCellTermsData()
     data.q_link = q_link
     data.v_link = v_link
     data.basis_z1 = basis_z1
@@ -269,7 +269,7 @@ __all__ += [
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_parameterized_cell_terms_kernel(data: RodCellTermsData):
+def homogeneous_parameterized_cell_terms_kernel(data: SpatialCellTermsData):
     """Evaluate homogeneous parameterized cell terms kernel into caller-owned buffers.
 
     Args:
@@ -284,7 +284,7 @@ def homogeneous_parameterized_cell_terms_kernel(data: RodCellTermsData):
 
 
 @wp.kernel(enable_backward=False)
-def serial_parameterized_cell_terms_kernel(data: RodCellTermsData):
+def serial_parameterized_cell_terms_kernel(data: SpatialCellTermsData):
     """Evaluate serial parameterized cell terms kernel into caller-owned buffers.
 
     Args:
@@ -312,7 +312,9 @@ class _PreparedParameterizedCell:
 
 
 @wp.func
-def _prepare_parameterized_cell_tile(index: int, data: RodCellTermsData, offset: int):
+def _prepare_parameterized_cell_tile(
+    index: int, data: SpatialCellTermsData, offset: int
+):
     """Prepared cell operands packed for cooperative tile sharing.
 
     Args:
@@ -342,7 +344,7 @@ def _prepare_parameterized_cell_tile(index: int, data: RodCellTermsData, offset:
 
 
 @wp.kernel(enable_backward=False, module="unique")
-def cooperative_parameterized_cell_terms_kernel(data: RodCellTermsData):
+def cooperative_parameterized_cell_terms_kernel(data: SpatialCellTermsData):
     """Prepare four cells once, then project each cell with eight CUDA lanes.
 
     The register tile evaluates preparation on four lanes. Its collective copy to
@@ -390,7 +392,7 @@ CellProjection = wp.types.matrix(shape=(7, 6), dtype=wp.float64)
 
 @wp.func
 def _prepare_parameterized_cell_with_derivatives(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     derivative_cache: wp.array3d[wp.float64],
     item: int,
 ):
@@ -443,7 +445,7 @@ def _prepare_parameterized_cell_with_derivatives(
 @wp.func
 def evaluate_parameterized_cell(
     item: int,
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     derivative_cache: wp.array3d[wp.float64],
 ):
     """Reuse strain term derivatives across all columns in one CPU cell launch.
@@ -490,7 +492,7 @@ def evaluate_parameterized_cell(
 
 @wp.kernel(enable_backward=False, module="unique")
 def cached_serial_parameterized_cell_terms_kernel(
-    data: RodCellTermsData, derivative_cache: wp.array3d[wp.float64]
+    data: SpatialCellTermsData, derivative_cache: wp.array3d[wp.float64]
 ):
     """Evaluate one complete cell per CPU thread for a dense batch.
 
@@ -508,7 +510,7 @@ def cached_serial_parameterized_cell_terms_kernel(
 @wp.func
 def prepare_parameterized_cell(
     item: int,
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     projection_cache: wp.array[CellProjection],
     derivative_cache: wp.array3d[wp.float64],
 ):
@@ -550,7 +552,7 @@ def prepare_parameterized_cell(
 
 @wp.kernel(enable_backward=False, module="unique")
 def prepare_parameterized_cells_kernel(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     projection_cache: wp.array[CellProjection],
     derivative_cache: wp.array3d[wp.float64],
 ):
@@ -572,7 +574,7 @@ def prepare_parameterized_cells_kernel(
 def project_parameterized_column(
     item: int,
     column: int,
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     projection_cache: wp.array[CellProjection],
     derivative_cache: wp.array3d[wp.float64],
 ):
@@ -626,7 +628,7 @@ def project_parameterized_column(
 
 @wp.kernel(enable_backward=False, module="unique")
 def project_parameterized_cell_columns_kernel(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     projection_cache: wp.array[CellProjection],
     derivative_cache: wp.array3d[wp.float64],
 ):
@@ -707,7 +709,7 @@ def launch_parameterized_cell_terms(
     Returns:
         None. Writes the results into the caller-owned native output arrays.
     """
-    data = RodCellTermsData()
+    data = SpatialCellTermsData()
     data.q_link, data.v_link = q_link, v_link
     data.strain.kinds, data.strain.coordinates, data.strain.basis = (
         kinds,

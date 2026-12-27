@@ -7,7 +7,7 @@ from typing import Any
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import _ad_action
+from soromox.execution.warp.common.se3 import SpatialMotion, compose_spatial_motion
 from soromox.execution.warp.common.spatial_inertia import _mass_vector_action
 from soromox.execution.warp.common.storage import _vector_value
 
@@ -489,13 +489,13 @@ def transport_cell_motion(
     Returns:
         Child spatial velocity and convective acceleration.
     """
-    transported = _motion_action(adjoint, base, velocity)
-    # The cell evaluator already applied the inverse adjoint to the link velocity.
-    child_velocity = transported + step_velocity
-    child_bias = _motion_action(adjoint, base, bias + tangent_dot) - _ad_action(
-        step_velocity, transported
+    # The cell evaluator already transported the step velocity to the child.
+    step = SpatialMotion(step_velocity, _motion_action(adjoint, base, tangent_dot))
+    return compose_spatial_motion(
+        step,
+        _motion_action(adjoint, base, velocity),
+        _motion_action(adjoint, base, bias),
     )
-    return child_velocity, child_bias
 
 
 @wp.func

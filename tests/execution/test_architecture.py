@@ -70,6 +70,8 @@ def test_importing_soromox_does_not_load_warp() -> None:
                 "import sys; import soromox; "
                 "import soromox.actuation.threadlike; "
                 "import soromox.execution.warp.actuation.threadlike; "
+                "from soromox.execution.warp import PlanarGVS; "
+                "assert 'soromox.execution.warp.evaluator' not in sys.modules; "
                 "assert 'warp' not in sys.modules; "
                 "assert not any(name.endswith('.executor') and "
                 "'.execution.warp.' in name for name in sys.modules)"

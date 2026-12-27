@@ -10,6 +10,7 @@ import numpy as np
 from numpy.testing import assert_allclose
 
 from soromox.autodiff import custom_jvp_mode
+from soromox.execution.warp import PlanarGVS
 from soromox.systems import GVS, PCS, PlanarPCS
 from soromox.systems._inertia_derivatives import inertial_force_with_directions
 
@@ -31,6 +32,44 @@ else:
         AnalyticalInverseDynamicsJVP,
         JetInverseDynamicsJVP,
     )
+
+
+def _planar_columns(model):
+    if model.floating_base:
+        return np.r_[2:5, 6 : model.spatial.num_velocities]
+    return np.arange(model.num_velocities)
+
+
+def _lift_planar_configuration(model, q):
+    if not model.floating_base:
+        return q
+    half = q[0] * 0.5
+    return jnp.concatenate(
+        (jnp.array([0.0, 0.0, jnp.sin(half), jnp.cos(half), q[1], q[2], 0.0]), q[3:])
+    )
+
+
+def jax_dynamics_terms(model, q, v):
+    """Use the JAX rod directly or project the spatial dynamics onto XY."""
+    if not isinstance(model, PlanarGVS):
+        return model.dynamics_terms(q, v, backend="jax")
+    cols = _planar_columns(model)
+    speed = jnp.zeros(model.spatial.num_velocities).at[cols].set(v)
+    matrix, bias, gravity = model.spatial.dynamics_terms(
+        _lift_planar_configuration(model, q), speed
+    )
+    return matrix[cols][:, cols], bias[cols], gravity[cols]
+
+
+def planar_gvs_inputs(model, device, worlds=2, directions=2):
+    """Generate states and consecutive direction rows in planar coordinates."""
+    rng = np.random.default_rng(427)
+    return [
+        wp.array(
+            rng.normal(scale=0.2, size=(rows, model.num_velocities)), device=device
+        )
+        for rows in [worlds] * 3 + [worlds * directions] * 3
+    ]
 
 
 def assert_backend_equivalence(
@@ -108,7 +147,7 @@ def assert_backend_equivalence(
 
 
 def inertial_force_jvp(
-    model: PCS | GVS | PlanarPCS,
+    model: PCS | GVS | PlanarPCS | PlanarGVS,
     device: wp.context.Device,
     q: np.ndarray,
     v: np.ndarray,
@@ -120,7 +159,7 @@ def inertial_force_jvp(
     """Evaluate the inertial force and its directions with Warp.
 
     Args:
-        model: Fixed or floating PlanarPCS, spatial PCS or GVS model.
+        model: Fixed or floating planar or spatial PCS or GVS model.
         device: Warp device.
         q: Configurations, shape ``(E, Nq)``.
         v: Velocities, shape ``(E, N)``.
@@ -133,7 +172,7 @@ def inertial_force_jvp(
         Inertial force of shape ``(E, N)`` and its variations of shape
         ``(E * D, N)``.
     """
-    family = gvs_launches if isinstance(model, GVS) else pcs_launches
+    family = gvs_launches if isinstance(model, (GVS, PlanarGVS)) else pcs_launches
     states = q.shape[0]
     launch = family.inertial_force_and_jvp(
         model, states, device, directions=dq.shape[0] // states

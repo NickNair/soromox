@@ -29,10 +29,8 @@ from collections.abc import Callable
 from functools import cache
 from typing import NamedTuple
 
-import numpy as np
 import warp as wp
 
-from soromox.execution.warp.common.buffers import array
 from soromox.execution.warp.common.joints import (
     _joint_basis_column,
     _joint_strain,
@@ -43,7 +41,7 @@ from soromox.execution.warp.common.motion_subspace.se3 import (
     local_motion_directional_derivatives,
 )
 from soromox.execution.warp.common.spatial import _load_spatial_vector
-from soromox.execution.warp.rod.cell import (
+from soromox.execution.warp.rod.cells.spatial import (
     _ALPHA,
     _COMMUTATOR,
     _MAGNUS,
@@ -56,8 +54,8 @@ from soromox.execution.warp.rod.cell import (
     cell_kinematics_from_samples,
     evaluate_cell_kinematics,
 )
-from soromox.execution.warp.rod.operands import SpatialCellOperands
 
+from ...cells.grid import GVSCellGrid
 from ..common import direction_rows, prepare_launch
 from ..spatial_motion import (
     local_motion,
@@ -790,99 +788,53 @@ def _single_chain_kernel(data: SpatialInertialForceAndJVPData):
 
 
 def prepare_inertial_force_and_jvp(
-    operands: SpatialCellOperands,
+    grid: GVSCellGrid,
     batch_size: int,
-    device,
     *,
     directions: int = 1,
 ) -> Callable[..., None]:
     """Bind spatial rod operands and allocate the inertial JVP workspace.
 
     Args:
-        operands: Spatial rod cells with a fixed strain basis.
+        grid: Prepared spatial cells with a fixed strain basis.
         batch_size: Number of states.
-        device: Target Warp device.
         directions: Directions per state.
 
     Returns:
         Launch taking q, v, a, dq, dv, da and a pair of disjoint outputs.
         A floating base adds seven configuration and six velocity columns.
     """
-    if getattr(operands, "strain_parameterization", None) is not None:
-        raise NotImplementedError(
-            "The analytical inertial force JVP requires a fixed strain basis"
-        )
     rows = direction_rows(batch_size, directions)
-    device = wp.get_device(device)
-    joints, links = chain.coordinate_maps(operands, planar=False)
+    operands, device, geometry = grid.operands, grid.device, grid.data
     floating = operands.floating
     nv = int(operands.num_velocities)
     nq = nv + int(floating)
     segments = int(operands.num_segments)
-    cells = int(operands.num_cells)
     width = int(operands.max_dof)
-    items = segments * cells
-    nodes = segments * (cells + 1)
+    nodes = segments * (int(operands.num_cells) + 1)
+    dense = operands.link_basis_rows is None
     data = SpatialInertialForceAndJVPData()
     data.floating = floating
-
-    # Keep padding at -1. Coordinate and velocity offsets differ by one
-    # because the base quaternion has four stored components.
-    def indices(mapping, offset):
-        """Offset active coordinates while preserving the padding sentinel.
-
-        Args:
-            mapping: Local to global coordinate map with negative padding entries.
-            offset: Number of base configuration or velocity columns.
-
-        Returns:
-            An integer array on the launch device with inactive entries set to -1.
-        """
-        values = np.asarray(mapping)
-        return array(np.where(values < 0, -1, values + offset), device)
-
-    data.joint_local_to_global = indices(joints, 6 if floating else 0)
-    data.joint_q_indices = (
-        indices(joints, 7) if floating else data.joint_local_to_global
-    )
-    data.link_local_to_global = indices(links, 6 if floating else 0)
-    data.joint_basis = array(
-        np.reshape(operands.joint_basis, (segments * 6, width)), device
-    )
-    data.joint_reference = array(
-        np.reshape(operands.joint_reference, (segments, 6)), device
-    )
-    dense = operands.link_basis_rows is None
-    if dense:
-        shape = (segments, cells, width, 6)
-        if any(
-            np.shape(b) != shape
-            for b in (operands.link_basis_z1_values, operands.link_basis_z2_values)
-        ):
-            raise ValueError(f"Expected dense spatial basis samples with shape {shape}")
-        basis_shape = (items * width, 6)
-    else:
-        data.link_basis_rows = array(operands.link_basis_rows, device)
-        basis_shape = (items, width)
-    data.link_basis_z1 = array(
-        np.reshape(operands.link_basis_z1_values, basis_shape), device
-    )
-    data.link_basis_z2 = array(
-        np.reshape(operands.link_basis_z2_values, basis_shape), device
-    )
-    data.link_reference_z1 = array(
-        np.reshape(operands.link_reference_z1, (items, 6)), device
-    )
-    data.link_reference_z2 = array(
-        np.reshape(operands.link_reference_z2, (items, 6)), device
-    )
-    data.segment_lengths = array(operands.segment_lengths, device)
-    data.cell_widths = array(np.reshape(operands.cell_widths, (items,)), device)
-    masses = np.asarray(operands.weighted_inertias)
-    data.weighted_inertias = array(masses.reshape(-1, masses.shape[-1]), device)
-    data.gravity = array(operands.gravity, device)
-    data.num_cells = array([cells], device)
-    data.link_constant_strain = array(operands.link_constant_strain, device)
+    (
+        data.joint_q_indices,
+        data.joint_local_to_global,
+        data.link_local_to_global,
+        data.chain,
+    ) = geometry.derivative_maps
+    data.joint_basis = geometry.joint_basis
+    data.joint_reference = geometry.joint_reference
+    if not dense:
+        data.link_basis_rows = geometry.link_basis_rows
+    data.link_basis_z1 = geometry.link_basis_z1
+    data.link_basis_z2 = geometry.link_basis_z2
+    data.link_reference_z1 = geometry.link_reference_z1
+    data.link_reference_z2 = geometry.link_reference_z2
+    data.segment_lengths = geometry.segment_lengths
+    data.cell_widths = geometry.cell_widths
+    data.weighted_inertias = geometry.weighted_inertias
+    data.gravity = geometry.gravity
+    data.num_cells = geometry.num_cells
+    data.link_constant_strain = geometry.link_constant_strain
 
     for name in ("q", "v", "a"):
         setattr(
@@ -897,22 +849,19 @@ def prepare_inertial_force_and_jvp(
         )
 
     chain.allocate_workspace(data, batch_size, rows, nodes, device, planar=False)
-    active_nodes = chain.active_nodes(
-        operands, data.weighted_inertias.shape[0] // segments
-    )
-    data.chain = wp.array(active_nodes, dtype=wp.vec2i, device=device)
+    active_count = data.chain.shape[0]
     # With multiple directions a kernel boundary must publish state values
     # before the direction threads read them.
     kernels = _basis_kernels(dense=dense)
     if directions == 1 and device.is_cuda:
         sweeps = (
-            (kernels.single, (batch_size, len(active_nodes))),
+            (kernels.single, (batch_size, active_count)),
             (_single_chain_kernel, (batch_size, 1)),
         )
     else:
         sweeps = (
-            (kernels.state, (batch_size, len(active_nodes))),
-            (kernels.direction, (rows, len(active_nodes))),
+            (kernels.state, (batch_size, active_count)),
+            (kernels.direction, (rows, active_count)),
             (homogeneous_inertial_state_chain_kernel, (batch_size, 1)),
             (homogeneous_inertial_direction_chain_kernel, (rows, 1)),
         )
@@ -923,7 +872,7 @@ def prepare_inertial_force_and_jvp(
         stages = (
             (homogeneous_inertial_gather_kernel, columns),
             *sweeps,
-            (homogeneous_inertial_projection_kernel, (rows, len(active_nodes))),
+            (homogeneous_inertial_projection_kernel, (rows, active_count)),
             (kernels.coordinates, columns),
         )
     return prepare_launch(data, stages, device, batch_size, rows, nq, nv)

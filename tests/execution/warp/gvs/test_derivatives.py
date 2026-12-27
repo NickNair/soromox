@@ -36,7 +36,9 @@ from .._equivalence import (
     assert_inverse_dynamics_jvp,
     inertial_directions,
     inertial_force_jvp,
+    jax_dynamics_terms,
     one_direction_per_world,
+    planar_gvs_inputs,
 )
 from ..conftest import ModelFactory, _spatial_link
 
@@ -1099,3 +1101,33 @@ def test_cell_samples_validate_dimensions(cls, k):
     for field in ("reference", "basis", "weighted_inertias", "gravity"):
         with pytest.raises(ValueError, match=field):
             cls.from_samples(**{**args, field: args[field][..., :-1]})
+
+
+def test_planar_gvs_dynamics_jvp(planar_gvs_dynamics_case, native_warp_device):
+    """Compare force directions with JAX and recover the prescribed acceleration."""
+    model, directions = planar_gvs_dynamics_case
+    device = native_warp_device
+    dyn = WarpEvaluator(model, device=device, batch_size=2).dynamics()
+    q, v, a, dq, dv, da = planar_gvs_inputs(model, device, directions=directions)
+    inverse = dyn.prepare_inverse_dynamics_jvp(
+        directions=directions, derivative_method="analytical"
+    )
+    solve = dyn.prepare_acceleration_jvp(
+        directions=directions, derivative_method="analytical"
+    )
+    f, df = inverse(q, v, a, dq=dq, dv=dv, da=da)
+    x, dx = solve(q, v, dq=dq, dv=dv, applied_force=f, dapplied_force=df)
+    assert_allclose(x.numpy(), a.numpy(), atol=1e-8)
+    assert_allclose(dx.numpy(), da.numpy(), atol=1e-8)
+
+    def effort(q, v, a):
+        matrix, bias, gravity = jax_dynamics_terms(model, q, v)
+        return matrix @ a + bias + gravity
+
+    state = [jnp.asarray(z.numpy()) for z in (q, v, a)]
+    values, tangents = jax.vmap(lambda *z: jax.jvp(effort, z[:3], z[3:]))(
+        *(jnp.repeat(z, directions, axis=0) for z in state),
+        *(z.numpy() for z in (dq, dv, da)),
+    )
+    assert_allclose(f.numpy(), values[::directions], rtol=2e-9, atol=2e-11)
+    assert_allclose(df.numpy(), tangents, rtol=2e-9, atol=2e-11)

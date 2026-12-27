@@ -448,8 +448,8 @@ def cell_velocity_terms(state: CellKinematics):
 
 
 @wp.struct
-class RodCellTermsData:
-    """Rod geometry, segment state and cell operator buffers for a batch.
+class SpatialCellTermsData:
+    """Spatial rod geometry, segment state and cell operator buffers for a batch.
 
     Array fields are non-owning views; the caller must retain their allocations
     for every launch and captured graph. Homogeneous kernels receive this struct
@@ -501,7 +501,7 @@ class RodCellTermsData:
 
 @wp.func
 def _write_cell_adjoint_column(
-    data: RodCellTermsData, item: int, column: int, state: CellKinematics
+    data: SpatialCellTermsData, item: int, column: int, state: CellKinematics
 ):
     """Write one column of the inverse motion adjoint for a cell.
 
@@ -524,7 +524,7 @@ def _write_cell_adjoint_column(
 
 @wp.func
 def _write_cell_motion(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     item: int,
     link: wp.spatial_vectord,
     step: wp.spatial_vectord,
@@ -549,7 +549,7 @@ def _write_cell_motion(
 
 
 @wp.func
-def _prepare_affine_cell(data: RodCellTermsData, item: int):
+def _prepare_affine_cell(data: SpatialCellTermsData, item: int):
     """Evaluate the fixed basis at a cell using the selected world's coordinates.
 
     Args:
@@ -582,7 +582,7 @@ def _prepare_affine_cell(data: RodCellTermsData, item: int):
 
 @wp.func
 def _write_affine_cell_column(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     item: int,
     column: int,
     cell: int,
@@ -616,7 +616,7 @@ def _write_affine_cell_column(
 
 
 @wp.func
-def cell_terms_at(data: RodCellTermsData, item: int, lane: int, lanes: int):
+def cell_terms_at(data: SpatialCellTermsData, item: int, lane: int, lanes: int):
     """Compute fixed basis operators once per thread and distribute the columns.
 
     Args:
@@ -634,7 +634,7 @@ def cell_terms_at(data: RodCellTermsData, item: int, lane: int, lanes: int):
 
 
 @wp.func
-def _parameterized_cell_geometry(data: RodCellTermsData, item: int):
+def _parameterized_cell_geometry(data: SpatialCellTermsData, item: int):
     """Resolve one cell and its two normalized Magnus sampling coordinates.
 
     Args:
@@ -660,7 +660,7 @@ def _parameterized_cell_geometry(data: RodCellTermsData, item: int):
 
 @wp.func
 def _complete_parameterized_cell(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     local_item: int,
     first: StrainSample,
     second: StrainSample,
@@ -691,7 +691,7 @@ def _complete_parameterized_cell(
 
 
 @wp.func
-def _prepare_parameterized_cell(data: RodCellTermsData, item: int):
+def _prepare_parameterized_cell(data: SpatialCellTermsData, item: int):
     """Sample strain motion and prepare the shared SE(3) cell operators.
 
     Args:
@@ -750,7 +750,7 @@ def _project_parameterized_cell_tangent(
 
 @wp.func
 def _parameterized_cell_tangent(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     segment: int,
     coordinate: int,
     column: int,
@@ -798,7 +798,7 @@ def _parameterized_cell_tangent(
 
 @wp.func
 def _write_parameterized_cell_motion(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     item: int,
     first: StrainSample,
     second: StrainSample,
@@ -828,7 +828,7 @@ def _write_parameterized_cell_motion(
 
 @wp.func
 def _write_parameterized_cell_column(
-    data: RodCellTermsData,
+    data: SpatialCellTermsData,
     item: int,
     column: int,
     segment: int,
@@ -889,7 +889,7 @@ def _write_parameterized_cell_column(
 
 
 @wp.func
-def parameterized_cell_column(data: RodCellTermsData, item: int, column: int):
+def parameterized_cell_column(data: SpatialCellTermsData, item: int, column: int):
     """Column-parallel cell evaluation for CUDA and recorded differentiation.
 
     Args:
@@ -913,7 +913,7 @@ def parameterized_cell_column(data: RodCellTermsData, item: int, column: int):
 # samplers changes CPU optimizer decisions and slows batched linear evaluation.
 # Both kernels still call the shared cell functions above.
 @wp.func
-def parameterized_cell_terms_at(data: RodCellTermsData, item: int):
+def parameterized_cell_terms_at(data: SpatialCellTermsData, item: int):
     """Reuse the two strain samples and cell operators across all CPU columns.
 
     Args:

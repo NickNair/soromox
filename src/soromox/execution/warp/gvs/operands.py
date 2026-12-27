@@ -12,9 +12,12 @@ from jax import Array
 from soromox.execution.types import GVSStrainOperands
 from soromox.execution.warp.config import gvs_block_dim
 from soromox.execution.warp.rod.operands import (
+    PlanarCellOperands,
     RodKinematicsOperands,
     SpatialCellOperands,
 )
+
+from .planar import PlanarGVS
 
 
 class GVSOperandSource(Protocol):
@@ -597,7 +600,44 @@ class GVSKinematicsShapes:
         return self.batch_size, self.num_dofs
 
 
-def dynamics_operands(model, device) -> GVSOperands:
+def _planar_operands(source: GVSOperands) -> PlanarCellOperands:
+    """Project a validated XY model onto the (wz, vx, vy) twist components."""
+    inertia = source.weighted_inertias
+    if inertia.shape[-1] == 36:
+        matrix = inertia.reshape(*inertia.shape[:-1], 6, 6)
+        inertia = matrix[..., 2:5, 2:5].reshape(*inertia.shape[:-1], 9)
+    else:
+        inertia = inertia[..., 2:5]
+    rows = jnp.where(source.link_local_to_global >= 0, source.link_basis_rows - 2, -1)
+    return PlanarCellOperands(
+        floating=source.floating,
+        num_segments=source.num_segments,
+        num_cells=source.num_cells,
+        num_internal_dofs=source.num_internal_dofs,
+        num_velocities=source.num_internal_dofs + 3 * int(source.floating),
+        max_dof=source.max_dof,
+        block_dim=source.block_dim,
+        segment_lengths=source.segment_lengths,
+        cell_widths=source.cell_widths,
+        joint_local_to_global=source.joint_local_to_global,
+        joint_global_to_local=source.joint_global_to_local,
+        link_local_to_global=source.link_local_to_global,
+        link_global_to_local=source.link_global_to_local,
+        active_dofs_per_segment=source.active_dofs_per_segment,
+        joint_basis=source.joint_basis[:, 2:5, :],
+        joint_reference=source.joint_reference[..., 2:5],
+        link_basis_rows=rows,
+        link_basis_z1_values=source.link_basis_z1_values,
+        link_basis_z2_values=source.link_basis_z2_values,
+        link_constant_strain=source.link_constant_strain,
+        link_reference_z1=source.link_reference_z1[..., 2:5],
+        link_reference_z2=source.link_reference_z2[..., 2:5],
+        weighted_inertias=inertia,
+        gravity=source.gravity[2:5],
+    )
+
+
+def dynamics_operands(model, device) -> GVSOperands | PlanarCellOperands:
     """Prepare GVS dynamics operands for either base type.
 
     Args:
@@ -607,9 +647,12 @@ def dynamics_operands(model, device) -> GVSOperands:
     Returns:
         Runtime model operands with a device-specific lane count.
     """
-    return GVSOperands.from_model(
-        model, block_dim=gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
-    )
+    block_dim = gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
+    if isinstance(model, PlanarGVS):
+        return _planar_operands(
+            GVSOperands.from_model(model.spatial, block_dim=block_dim)
+        )
+    return GVSOperands.from_model(model, block_dim=block_dim)
 
 
 def recorded_dynamics_operands(model, device) -> GVSOperands:

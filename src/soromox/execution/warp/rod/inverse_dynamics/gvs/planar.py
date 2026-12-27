@@ -9,21 +9,18 @@ preceding cell. Direction row e * D + d belongs to state e.
 
 from collections.abc import Callable
 
-import numpy as np
 import warp as wp
 
-from ....common.buffers import array
-from ....common.magnus import (
-    magnus_acceleration,
-    magnus_kinematics,
-)
 from ....common.motion_subspace.se2 import (
     local_motion_directional_derivatives,
     wrench_projection_directional_derivative,
 )
-from ...operands import PlanarCellOperands
+from ...cells.grid import GVSCellGrid
+from ...cells.planar import (
+    cell_kinematics_from_samples,
+    make_planar_samples,
+)
 from ..common import direction_rows, prepare_launch
-from ..planar_motion import local_motion
 from . import chain
 
 wp.set_module_options({"enable_backward": False})
@@ -67,42 +64,9 @@ class PlanarInertialForceAndJVPData:
     force_jvp: wp.array2d[wp.float64]
 
 
-@wp.func
-def _samples(
-    data: PlanarInertialForceAndJVPData,
-    q: wp.array2d[wp.float64],
-    v: wp.array2d[wp.float64],
-    a: wp.array2d[wp.float64],
-    row: int,
-    node: int,
-):
-    """Apply each basis column once to all three inputs at both Gauss nodes.
-
-    Args:
-        data: Ordered nodes with a fixed strain basis.
-        q: Configurations or their directions.
-        v: Velocities or their directions.
-        a: Accelerations or their directions.
-        row: State or direction row.
-        node: Joint or cell index.
-
-    Returns:
-        Both samples of strain, rate and acceleration excluding the reference.
-    """
-    q1, q2 = wp.vec3d(), wp.vec3d()
-    v1, v2 = wp.vec3d(), wp.vec3d()
-    a1, a2 = wp.vec3d(), wp.vec3d()
-    for i in range(data.basis.shape[2]):
-        index = data.columns[node, i]
-        first = data.basis[node, 0, i]
-        second = data.basis[node, 1, i]
-        q1 += first * q[row, index]
-        q2 += second * q[row, index]
-        v1 += first * v[row, index]
-        v2 += second * v[row, index]
-        a1 += first * a[row, index]
-        a2 += second * a[row, index]
-    return q1, q2, v1, v2, a1, a2
+planar_samples = make_planar_samples(
+    PlanarInertialForceAndJVPData, with_acceleration=True
+)
 
 
 @wp.func
@@ -117,14 +81,12 @@ def _state_terms(data: PlanarInertialForceAndJVPData, state: int, node: int):
     Returns:
         None. Caches the transform, Jacobian, motion and samples.
     """
-    xi1, xi2, v1, v2, a1, a2 = _samples(data, data.q, data.v, data.a, state, node)
+    xi1, xi2, v1, v2, a1, a2 = planar_samples(data, data.q, data.v, data.a, state, node)
     xi1 += data.reference[node, 0]
     xi2 += data.reference[node, 1]
-    omega, rate, alpha, weight = magnus_kinematics(
-        xi1, xi2, v1, v2, data.lengths[node], 0
+    transform, jacobian, velocity, acceleration, omega, rate, acc, alpha, weight = (
+        cell_kinematics_from_samples(xi1, xi2, v1, v2, a1, a2, data.lengths[node])
     )
-    acc = magnus_acceleration(xi1, xi2, v1, v2, a1, a2, alpha, weight)
-    transform, jacobian, velocity, acceleration = local_motion(omega, rate, acc)
     data.node_transform[state, node] = transform
     data.node_jacobian[state, node] = jacobian
     data.node_state[state, node, chain.SCALARS] = wp.vec3d(
@@ -161,7 +123,7 @@ def _direction_terms(data: PlanarInertialForceAndJVPData, row: int, node: int):
         None. Writes twist, pose, motion and strain variations for the sweep.
     """
     state = row // chain.directions_per_state(data)
-    q1, q2, v1, v2, a1, a2 = _samples(data, data.dq, data.dv, data.da, row, node)
+    q1, q2, v1, v2, a1, a2 = planar_samples(data, data.dq, data.dv, data.da, row, node)
     domega, drate, dacc = chain.cell_directions(
         data, state, node, q1, q2, v1, v2, a1, a2
     )
@@ -325,130 +287,17 @@ def _coordinates_kernel(data: PlanarInertialForceAndJVPData):
     data.force_jvp[row, index] = dtotal
 
 
-def _bind_cells(data, op, device):
-    """Pack the shared joint and link layout into planar node arrays.
-
-    Args:
-        data: Descriptor receiving the device arrays.
-        op: Planar cell operands in segment order.
-        device: Target Warp device.
-
-    Returns:
-        Number of active nodes, including moving joints.
-    """
-    segments, cells, width = op.num_segments, op.num_cells, op.max_dof
-    internal = op.num_internal_dofs
-    joints, links = chain.coordinate_maps(op, planar=True)
-
-    def field(name, shape, *, index=False):
-        """Check the shape before broadcasting into a padded node array."""
-        values = np.asarray(getattr(op, name))
-        if values.shape != shape or (index and values.dtype.kind not in "iu"):
-            raise ValueError(f"Expected {name} with shape {shape}")
-        return values
-
-    lengths = field("segment_lengths", (segments,))
-    widths = field("cell_widths", (segments, cells))
-    if not (np.isfinite(lengths) & (lengths > 0)).all():
-        raise ValueError("Segment lengths must be finite and positive")
-    if np.any(widths < 0) or not np.allclose(widths.sum(axis=1), 1.0):
-        raise ValueError(
-            "Normalized cell_widths must be nonnegative and sum to one per segment"
-        )
-    masses = np.asarray(op.weighted_inertias, dtype=np.float64)
-    if (
-        masses.ndim != 3
-        or masses.shape[0] != segments
-        or not 1 <= masses.shape[1] <= cells
-        or masses.shape[2] not in (3, 9)
-    ):
-        raise ValueError(
-            "Expected weighted_inertias with shape (segments, points, 3 or 9)"
-        )
-    points = masses.shape[1]
-
-    # The joint exponential is exactly the constant sample rule with unit
-    # scale. Its twist is already integrated and carries no inertia.
-    stride = cells + 1
-    distances = np.ones((segments, stride))
-    distances[:, 1:] = lengths[:, None] * widths
-    reference = np.empty((segments, stride, 2, 3))
-    reference[:, 0] = field("joint_reference", (segments, 3))[:, None]
-    reference[:, 1:, 0] = field("link_reference_z1", (segments, cells, 3))
-    reference[:, 1:, 1] = field("link_reference_z2", (segments, cells, 3))
-    basis = np.empty((segments, stride, 2, width, 3))
-    basis[:, 0] = field("joint_basis", (segments, 3, width)).transpose(0, 2, 1)[:, None]
-    components = None
-    if op.link_basis_rows is not None:
-        rows = field("link_basis_rows", (segments, width), index=True)
-        if ((rows < 0) | (rows >= 3))[links >= 0].any():
-            raise ValueError(
-                "Active link_basis_rows must index a planar strain component"
-            )
-        components = rows[:, None, :, None] == np.arange(3)
-    for sample, name in enumerate(("link_basis_z1_values", "link_basis_z2_values")):
-        if components is None:
-            basis[:, 1:, sample] = field(name, (segments, cells, width, 3))
-        else:
-            values = field(name, (segments, cells, width))
-            basis[:, 1:, sample] = values[..., None] * components
-    constant = field("link_constant_strain", (segments,)).astype(bool)
-    reference[constant, 1:, 1] = reference[constant, 1:, 0]
-    basis[constant, 1:, 1] = basis[constant, 1:, 0]
-
-    columns = np.empty((segments, stride, width), dtype=np.int32)
-    columns[:, 0] = joints
-    columns[:, 1:] = links[:, None]
-    # Bind padded columns to a valid index with a zero basis. This keeps
-    # the inner sampling loop independent of padding and base type.
-    padding = columns < 0
-    basis.transpose(0, 1, 3, 2, 4)[padding] = 0.0
-    columns += 3 if op.floating else 0
-    columns[padding] = 0
-
-    # Pack the active chain once so the device walks consecutive nodes.
-    # A zero inertia transports motion through a joint or a massless cell.
-    active, items = np.asarray(chain.active_nodes(op, points)).T
-    inertias = np.zeros((len(active), masses.shape[-1]))
-    inertias[items >= 0] = masses.reshape(-1, masses.shape[-1])[items[items >= 0]]
-    # A coordinate reduces just its own joint or link. The final link may
-    # omit terminal cells beyond the last inertia in the active sweep.
-    ranges = np.empty((internal, 3), dtype=np.int32)
-    indices = np.stack((joints, links), axis=1)
-    segment, link, local = np.nonzero(indices >= 0)
-    counts = np.where(segment == segments - 1, points, cells)
-    starts = np.searchsorted(active, segment * stride + link)
-    ranges[indices[segment, link, local]] = np.column_stack(
-        (starts, np.where(link, counts, 1), local)
-    )
-    nodes = segments * stride
-    data.ranges = wp.array(ranges, dtype=wp.vec3i, device=device)
-    data.columns = array(columns.reshape(nodes, width)[active], device)
-    data.lengths = array(distances.ravel()[active], device)
-    data.reference = wp.array(
-        reference.reshape(nodes, 2, 3)[active], dtype=wp.vec3d, device=device
-    )
-    data.basis = wp.array(
-        basis.reshape(nodes, 2, width, 3)[active], dtype=wp.vec3d, device=device
-    )
-    data.gravity = wp.array(field("gravity", (3,))[None], dtype=wp.vec3d, device=device)
-    data.weighted_inertias = array(inertias, device)
-    return len(active)
-
-
 def prepare_inertial_force_and_jvp(
-    operands: PlanarCellOperands,
+    grid: GVSCellGrid,
     batch_size: int,
-    device,
     *,
     directions: int = 1,
 ) -> Callable[..., None]:
     """Prepare a planar GVS inertial force and its analytical JVP.
 
     Args:
-        operands: Ordered joints and cells with affine strain samples.
+        grid: Prepared planar joints and cells with affine strain samples.
         batch_size: Number of independent states.
-        device: Target device for the prepared arrays.
         directions: Consecutive seed rows per state.
 
     Returns:
@@ -459,12 +308,19 @@ def prepare_inertial_force_and_jvp(
         ValueError: Invalid dimensions, lengths, device or operand layouts.
     """
     rows = direction_rows(batch_size, directions)
-    device = wp.get_device(device)
-    nv = operands.num_velocities
-    internal = operands.num_internal_dofs
+    device = grid.device
+    nv = grid.operands.num_velocities
+    internal = grid.operands.num_internal_dofs
     data = PlanarInertialForceAndJVPData()
-    data.floating = operands.floating
-    nodes = _bind_cells(data, operands, device)
+    data.floating = grid.data.floating
+    data.columns = grid.data.columns
+    data.ranges = grid.data.ranges
+    data.lengths = grid.data.lengths
+    data.reference = grid.data.reference
+    data.basis = grid.data.basis
+    data.weighted_inertias = grid.data.weighted_inertias
+    data.gravity = grid.data.gravity
+    nodes = grid.data.lengths.shape[0]
     chain.allocate_workspace(data, batch_size, rows, nodes, device, planar=True)
     if directions == 1 and device.is_cuda:
         stages = [

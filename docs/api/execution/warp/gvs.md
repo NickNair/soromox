@@ -19,8 +19,8 @@ The evaluator takes full `q` and `v` arrays. Kernels that operate on the
 internal state use `q_internal` and `v_internal`. These arrays contain both
 joint coordinates and link strain coefficients, or their rates.
 `JointTermsData` takes the internal arrays and selects individual joint values
-(`q_joint`, `v_joint`) through the joint index map. `RodCellTermsData` from
-`soromox.execution.warp.rod.cell` takes the padded arrays `q_link` and
+(`q_joint`, `v_joint`) through the joint index map. `SpatialCellTermsData` from
+`soromox.execution.warp.rod.cells.spatial` takes the padded arrays `q_link` and
 `v_link` gathered for each link.
 
 Cell integration and dense sampling share `link_constant_strain`, one INT32
@@ -53,7 +53,7 @@ Use JAX for straight-span relative kinematics with configuration-dependent strai
 
 For direct launches, convert the `strain_parameterization` field of
 `GVSOperands` or `GVSKinematicsOperands` with `native_strain_data`.
-Bind the result to `RodCellTermsData.strain` or pass it as
+Bind the result to `SpatialCellTermsData.strain` or pass it as
 `strain_parameterization=` to a directional launcher.
 
 ## Linear threadlike actuation

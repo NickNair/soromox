@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from soromox.execution import ExecutionBackend
+from soromox.execution.warp import PlanarGVS
 from soromox.systems import (
     GVS,
     PCS,
@@ -217,6 +218,74 @@ def make_gvs_model() -> ModelFactory:
     return make
 
 
+@pytest.fixture(scope="module")
+def make_planar_gvs_model() -> ModelFactory:
+    """Build an XY view with an optional coupled tip inertia and unequal quadrature."""
+
+    def make(
+        backend: ExecutionBackend,
+        *,
+        floating_base=False,
+        coupled=False,
+        components=("kappa_z", "sigma_x"),
+    ) -> PlanarGVS:
+        """Combine a variable link, a moving joint and a constant link."""
+        segments = [
+            GVSSegment(
+                link=_spatial_link(length),
+                joint=JointSpec.fixed()
+                if i == 0
+                else JointSpec.revolute(axis="z", stiffness=[[0.2]], damping=[[0.01]]),
+                strain_parameterization=FixedBasisStrainParameterization(
+                    family="legendre", strain_components=components, order=1 - i
+                ),
+                num_gauss_points=(7, 5)[i] if coupled else 5,
+            )
+            for i, length in enumerate((0.25, 0.19))
+        ]
+        model = GVS.from_segments(
+            segments,
+            base_pose=jnp.array(
+                [0.0, 0.0, jnp.sin(0.63), jnp.cos(0.63), 0.2, 0.4, 0.0]
+            ),
+            gravity=jnp.array([-0.4, -9.81, 1.5]),
+            floating_base=floating_base,
+            scale_rotational_basis_by_length=coupled,
+            backend=backend,
+        )
+        if coupled:
+            tip = jnp.eye(6).at[2, 4].set(0.2).at[4, 2].set(0.2)
+            tip = tip.at[1, 5].set(-0.2).at[5, 1].set(-0.2)
+            model = model.update_link_params(
+                tip_inertia=jnp.stack((0.01 * tip, 0.02 * tip))
+            )
+        return PlanarGVS(model)
+
+    return make
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["fixed", "floating"])
+def planar_gvs_model(request, make_planar_gvs_model):
+    """Use the same rotated mount for fixed and floating planar GVS tests."""
+    return make_planar_gvs_model("jax", floating_base=request.param)
+
+
+@pytest.fixture(
+    scope="module", params=[1, 2], ids=["coupled-single", "standard-multiple"]
+)
+def planar_gvs_dynamics_case(request, planar_gvs_model, make_planar_gvs_model):
+    """Exercise the single CUDA direction with coupled inertia and padded cells."""
+    model = planar_gvs_model
+    if request.param == 1:
+        model = make_planar_gvs_model(
+            "jax",
+            floating_base=planar_gvs_model.floating_base,
+            coupled=True,
+            components=("kappa_z", "sigma_x", "sigma_y"),
+        )
+    return model, request.param
+
+
 @pytest.fixture
 def make_pcs_model() -> ModelFactory:
     """Return a factory for spatial PCS models.
@@ -352,6 +421,24 @@ def _jvp_model(family, make_planar_pcs_model, make_pcs_model, make_gvs_model):
             fixed_mount=floating,
         )
     return model
+
+
+@pytest.fixture(params=[*_FIXED_BASIS_RODS, "planar_gvs", "planar_gvs_floating"])
+def analytical_rod(
+    request,
+    make_planar_pcs_model,
+    make_pcs_model,
+    make_gvs_model,
+    make_planar_gvs_model,
+):
+    """Fixed and floating rods with a direct analytical inverse dynamics launch."""
+    if request.param.startswith("planar_gvs"):
+        return make_planar_gvs_model(
+            "jax", floating_base=request.param.endswith("_floating")
+        )
+    return _jvp_model(
+        request.param, make_planar_pcs_model, make_pcs_model, make_gvs_model
+    )
 
 
 @pytest.fixture(params=_FIXED_BASIS_RODS)

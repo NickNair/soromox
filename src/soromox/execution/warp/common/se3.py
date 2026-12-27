@@ -50,6 +50,42 @@ def _ad_action(
     )
 
 
+@wp.struct
+class SpatialMotion:
+    """Relative body motion from a rod section's entrance to a sample.
+
+    The caller handles transport using a PCS pose or a GVS inverse adjoint.
+
+    Attributes:
+        velocity: Relative twist in the sample frame.
+        bias: Relative acceleration at zero generalized acceleration in the
+            sample frame, before adding the entrance velocity product.
+    """
+
+    velocity: wp.spatial_vectord
+    bias: wp.spatial_vectord
+
+
+@wp.func
+def compose_spatial_motion(
+    step: SpatialMotion, velocity: wp.spatial_vectord, bias: wp.spatial_vectord
+) -> tuple[wp.spatial_vectord, wp.spatial_vectord]:
+    """Combine transported entrance motion with a PCS point or GVS cell step.
+
+    Args:
+        step: Local motion from the entrance to the sample.
+        velocity: Entrance twist transported to the sample frame.
+        bias: Entrance bias acceleration transported to the sample frame.
+
+    Returns:
+        Body twist and bias acceleration in the sample frame, including
+        the Lie bracket of the transported and relative twists.
+    """
+    return velocity + step.velocity, bias + step.bias + _ad_action(
+        velocity, step.velocity
+    )
+
+
 @wp.func
 def _angular_dot(a: wp.spatial_vectord, b: wp.spatial_vectord) -> wp.float64:
     """Dot product of the angular components of two twists.

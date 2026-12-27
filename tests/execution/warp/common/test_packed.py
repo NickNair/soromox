@@ -16,7 +16,7 @@ from soromox.execution.warp.gvs.cell import (
     packed_cell_terms_kernel,
     packed_cooperative_cell_terms_kernel,
 )
-from soromox.execution.warp.rod.cell import RodCellTermsData
+from soromox.execution.warp.rod.cells.spatial import SpatialCellTermsData
 
 
 def device() -> Any:
@@ -86,14 +86,14 @@ def test_packed_cells() -> None:
             )
             for a in arrays
         ]
-        d = RodCellTermsData()
+        d = SpatialCellTermsData()
         for name, a in zip(fields, arrays, strict=True):
             setattr(d, name, a)
         wp.launch(homogeneous_cell_terms_kernel, dim=nc, inputs=[d], device=device())
         references.append([a.numpy().copy() for a in arrays[11:]])
         descriptors.append(d)
         work.extend((w, c, 0) for c in range(nc))
-    ds = wp.array(descriptors, dtype=RodCellTermsData, device=device())
+    ds = wp.array(descriptors, dtype=SpatialCellTermsData, device=device())
     work = wp.array(work, dtype=wp.vec3i, device=device())
     for kernel, dim in [
         (packed_cell_terms_kernel, work.size),

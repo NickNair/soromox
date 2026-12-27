@@ -674,11 +674,11 @@ def test_rod_strain_bindings() -> None:
     """
     pytest.importorskip("warp")
     from soromox.execution.warp.gvs import native_strain_data
-    from soromox.execution.warp.rod.cell import RodCellTermsData
+    from soromox.execution.warp.rod.cells.spatial import SpatialCellTermsData
     from soromox.execution.warp.rod.samples import RodSamplesData
     from soromox.execution.warp.rod.strain import RodStrainData
 
-    for descriptor in (RodCellTermsData, RodSamplesData):
+    for descriptor in (SpatialCellTermsData, RodSamplesData):
         assert descriptor.vars["strain"].type is RodStrainData
         data = descriptor()
         data.strain = native_strain_data(None, device="cpu")
@@ -784,13 +784,16 @@ def test_rod_jet_derivative_method() -> None:
 
 
 def test_rod_derivative_docstrings() -> None:
-    """Check the argument and result descriptions on Warp rod derivatives.
+    """Check argument and result descriptions for rod motion and derivatives.
 
     Returns:
         None. Reports the function and any undocumented arguments.
     """
     pytest.importorskip("warp")
+    from soromox.execution.warp.gvs.planar import dynamics as planar_dynamics
     from soromox.execution.warp.recording import vjp
+    from soromox.execution.warp.rod.cells import planar as planar_cells
+    from soromox.execution.warp.rod.cells.grid import planar_cell_data
     from soromox.execution.warp.rod.forward_dynamics import jvp as forward_jvp
     from soromox.execution.warp.rod.forward_dynamics import solve
     from soromox.execution.warp.rod.inverse_dynamics import jvp
@@ -804,6 +807,7 @@ def test_rod_derivative_docstrings() -> None:
     )
 
     functions = [
+        planar_cell_data,
         forward_jvp.JetAccelerationJVP.__call__,
         forward_jvp.AnalyticalAccelerationJVP.__call__,
         inertia.InertiaActionJVP.__call__,
@@ -814,6 +818,8 @@ def test_rod_derivative_docstrings() -> None:
         vjp.DynamicsVJP.__call__,
     ]
     for module in (
+        planar_cells,
+        planar_dynamics,
         forward_jvp,
         solve,
         common,

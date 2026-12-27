@@ -14,12 +14,17 @@ from ..common.lie_algebra.jacobian_coefficients import (
 )
 from ..common.planar_inertia import planar_mass_action, planar_momentum_wrench
 from ..common.relative_kinematics import _transport
-from ..common.se2 import _constant_strain_operators, planar_bracket_linear
+from ..common.se2 import (
+    PlanarMotion,
+    _constant_strain_operators,
+    compose_planar_motion,
+)
 from ..common.se3 import (
-    _ad_action,
+    SpatialMotion,
     _exponential_transform,
     _left_action,
     _left_total_derivative_action,
+    compose_spatial_motion,
 )
 from ..common.so2 import _rotation_matrix
 from ..common.spatial import _column_vector, momentum_wrench
@@ -90,12 +95,11 @@ def _planar_point_motion(
     transform, tangent, local, local_bias = _constant_strain_operators(
         xi, xid, s, adjoint_eps, tangent_eps
     )
-    transported = transform * velocity
-    bias = transform * acceleration + local_bias
-    x, y = planar_bracket_linear(transported, local)
-    bias[1] += x
-    bias[2] += y
-    return transform, tangent, transported + local, bias
+    step = PlanarMotion(transform, local, local_bias)
+    twist, bias = compose_planar_motion(
+        step, transform * velocity, transform * acceleration
+    )
+    return transform, tangent, twist, bias
 
 
 @wp.func
@@ -131,11 +135,11 @@ def _spatial_point_motion(
         coefficients,
         spatial_left_jacobian_derivatives(angle_sq) * angle_sq_dot,
     )
-    transported = _transport(transform, velocity)
-    bias = _transport(transform, acceleration + derivative) - _ad_action(
-        local, transported
+    motion = SpatialMotion(local, _transport(transform, derivative))
+    twist, bias = compose_spatial_motion(
+        motion, _transport(transform, velocity), _transport(transform, acceleration)
     )
-    return transform, coefficients, transported + local, bias
+    return transform, coefficients, twist, bias
 
 
 def _make_serial_chain(planar: bool) -> wp.Kernel:

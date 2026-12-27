@@ -12,6 +12,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from soromox.execution import GVSBackendParams
+from soromox.execution.warp import PlanarGVS
 from soromox.execution.warp.gvs.operands import (
     GVSKinematicsOperands,
     GVSKinematicsShapes,
@@ -26,7 +27,11 @@ from soromox.systems import (
     LinkSpec,
 )
 
-from .._equivalence import assert_backend_equivalence
+from .._equivalence import (
+    assert_backend_equivalence,
+    jax_dynamics_terms,
+    planar_gvs_inputs,
+)
 from .._kinematics_equivalence import (
     assert_inertial_jacobian_finite_difference,
     assert_kinematics_backend_equivalence,
@@ -701,7 +706,7 @@ def test_cell_preparation_replays_current_state(
         project_parameterized_cell_columns_kernel,
         serial_parameterized_cell_terms_kernel,
     )
-    from soromox.execution.warp.rod.cell import RodCellTermsData
+    from soromox.execution.warp.rod.cells.spatial import SpatialCellTermsData
 
     operands = GVSOperands.from_model(
         make_gvs_model("jax", strain=strain), block_dim=32
@@ -737,7 +742,7 @@ def test_cell_preparation_replays_current_state(
         """
         return wp.array(np.asarray(value), dtype=dtype, device=device_alias)
 
-    data = RodCellTermsData()
+    data = SpatialCellTermsData()
     data.q_link, data.v_link = array(q), array(v)
     data.strain.kinds = array(kinds, wp.int32)
     data.strain.coordinates = array(coordinates, wp.int32)
@@ -856,3 +861,30 @@ def test_cell_preparation_replays_current_state(
         if velocity_scale == 0.0:
             for name in ("link_velocity", "step_velocity", "tangent_velocity_dot"):
                 assert_allclose(actual[name], 0.0, atol=0.0)
+
+
+def test_planar_gvs_requires_planar_basis(make_gvs_model, make_planar_gvs_model):
+    """A spatial rod cannot silently lose an active coordinate."""
+    with pytest.raises(ValueError, match="XY plane"):
+        PlanarGVS(make_gvs_model("jax"))
+    with pytest.raises(ValueError, match="link basis leaves the XY plane"):
+        make_planar_gvs_model("jax", components=("kappa_y", "sigma_x"))
+    with pytest.raises(NotImplementedError, match="fixed strain basis"):
+        PlanarGVS(make_gvs_model("jax", strain="sigmoid"))
+
+
+def test_planar_gvs_dynamics(planar_gvs_dynamics_case, native_warp_device):
+    """Compare all three assembled terms with spatial JAX mechanics restricted to XY."""
+    from soromox.execution.warp import WarpEvaluator
+
+    model, _ = planar_gvs_dynamics_case
+    q, v, *_ = planar_gvs_inputs(model, native_warp_device)
+    dyn = WarpEvaluator(model, device=native_warp_device, batch_size=2).dynamics()
+    terms = dyn.evaluate(q, v)
+    expected = jax.vmap(lambda x, y: jax_dynamics_terms(model, x, y))(
+        q.numpy(), v.numpy()
+    )
+    for actual, ref in zip(
+        (terms.inertia, terms.bias, terms.gravity), expected, strict=True
+    ):
+        assert_allclose(actual.numpy(), ref, rtol=2e-9, atol=2e-11)

@@ -42,8 +42,8 @@ from soromox.execution.warp.common.spatial import (
     transport_joint_motion,
 )
 from soromox.execution.warp.common.spatial_inertia import spatial_mass_action
-from soromox.execution.warp.rod.cell import (
-    RodCellTermsData,
+from soromox.execution.warp.rod.cells.spatial import (
+    SpatialCellTermsData,
     _prepare_affine_cell,
     _write_affine_cell_column,
     cell_terms_at,
@@ -192,7 +192,7 @@ class _RecordedDynamicsData:
         dof_to_segment: Segment of each internal joint or strain coordinate,
             excluding floating base velocities.
         joint: JointTermsData binding inputs and retained relative joint outputs.
-        cell: RodCellTermsData binding local states and retained relative cell
+        cell: SpatialCellTermsData binding local states and retained relative cell
             outputs.
         joint_nodes: Shared traversal view of joint operators and coordinate
             mappings.
@@ -224,7 +224,7 @@ class _RecordedDynamicsData:
     link_mapping: wp.array2d[wp.int32]
     dof_to_segment: wp.array[wp.int32]
     joint: JointTermsData
-    cell: RodCellTermsData
+    cell: SpatialCellTermsData
     joint_nodes: _NodeTerms
     cell_nodes: _NodeTerms
     jac: wp.array3d[wp.float64]
@@ -861,7 +861,7 @@ class RecordedDynamics:
             buffers["jt"],
         )
         joint.tangent_dot_v, joint.joint_velocity = buffers["jtd"], buffers["jv"]
-        cell = RodCellTermsData()
+        cell = SpatialCellTermsData()
         cell.strain = self.strain
         cell.q_link, cell.v_link = buffers["q_link"], buffers["v_link"]
         for field, name in [

@@ -9,12 +9,13 @@ from soromox.execution.warp.common.buffers import (
     named_workspace,
 )
 from soromox.execution.warp.common.packed_launches import PackedLaunches, descriptor
-from soromox.execution.warp.rod.cell import RodCellTermsData
+from soromox.execution.warp.rod.cells.spatial import SpatialCellTermsData
 from soromox.execution.warp.rod.samples import RodSamplesData
 from soromox.execution.warp.rod.strain import sample_strain_data
 
 from ..common import floating_kinematics as floating
 from ..common import joints, joints_cooperative
+from ..rod.cells.grid import SpatialCellData, SpatialCellGeometry
 from . import cell, kinematics, packed
 from .operands import (
     GVSFloatingKinematicsOperands,
@@ -30,7 +31,7 @@ from .prepared_launches import _LocalTerms
 class _ParameterizedCells:
     """Cell inputs and strain derivatives shared by a rod's tangent columns."""
 
-    data: RodCellTermsData
+    data: SpatialCellTermsData
     projection: wp.array[cell.CellProjection]
     derivatives: wp.array3d[wp.float64]
 
@@ -160,6 +161,7 @@ class PackedGVSLaunches(PackedLaunches):
         for model in models:
             if operation is None:
                 op = dynamics_operands(model, device)
+                geometry = SpatialCellData(op, device)
             else:
                 op = (
                     GVSFloatingKinematicsOperands.from_model(
@@ -168,13 +170,14 @@ class PackedGVSLaunches(PackedLaunches):
                     if model.floating_base
                     else GVSKinematicsOperands.from_model(model, block_dim=self.block)
                 )
+                geometry = SpatialCellGeometry(op, device)
                 self.zero.append(
                     wp.zeros(
                         (1, model.num_internal_dofs), dtype=wp.float64, device=device
                     )
                 )
             self.ops.append(op)
-            self.local.append(_LocalTerms(op, 1, model.num_internal_dofs, device))
+            self.local.append(_LocalTerms(geometry, 1, model.num_internal_dofs))
 
     def _bind_local(self, q_internal, v_internal):
         """Prepare the joint, tangent and cell stages for the whole group.
@@ -194,10 +197,10 @@ class PackedGVSLaunches(PackedLaunches):
                     _LocalData,
                     q_internal=q_internal[i],
                     v_internal=v_internal[i],
-                    mapping=local.mapping,
+                    mapping=local.cells.link_local_to_global,
                     q_link=local.q_link,
                     v_link=local.v_link,
-                    columns=local.columns,
+                    columns=local.cells.joint_global_to_local,
                     tangent=local.local_tangent,
                     active=local.active_tangent,
                 )
@@ -256,7 +259,7 @@ class PackedGVSLaunches(PackedLaunches):
         cells, links = [], []
         parameterized, cell_work, column_work = [], [], []
         for op, local in zip(self.ops, self.local, strict=True):
-            data = RodCellTermsData()
+            data = SpatialCellTermsData()
             data.q_link, data.v_link = local.q_link, local.v_link
             for name, value in local.cell_outputs.items():
                 setattr(data, name, value)
@@ -269,10 +272,10 @@ class PackedGVSLaunches(PackedLaunches):
                 cells.append(data)
             else:
                 data.strain = local.strain
-                data.reference_z1, data.reference_z2, data.segment_lengths = (
-                    local.geometry
-                )
-                data.cell_widths = local.widths
+                data.reference_z1 = local.cells.link_reference_z1
+                data.reference_z2 = local.cells.link_reference_z2
+                data.segment_lengths = local.cells.segment_lengths
+                data.cell_widths = local.cells.cell_widths
                 index = len(parameterized)
                 row = _ParameterizedCells()
                 row.data, row.derivatives = data, local.derivatives
@@ -294,7 +297,7 @@ class PackedGVSLaunches(PackedLaunches):
                 self._stage(_evaluate_cells, table, cell_work)
         if not cells:
             return
-        cell_table = self._table(cells, RodCellTermsData)
+        cell_table = self._table(cells, SpatialCellTermsData)
         if self.device.is_cuda:
             self._stage(
                 cell.packed_cooperative_cell_terms_kernel,
@@ -325,8 +328,7 @@ class PackedGVSLaunches(PackedLaunches):
         ):
             shapes = GVSPipelineShapes.from_operands(op, batch_size=1)
             mass, bias, gravity = chain_workspace(shapes, self.device)
-            g = array(op.gravity, self.device)
-            weights = op.weighted_inertias
+            g = local.cells.gravity
             worlds.append(
                 descriptor(
                     packed.GVSMixedChainData,
@@ -339,15 +341,13 @@ class PackedGVSLaunches(PackedLaunches):
                         "cell_" + key: value
                         for key, value in local.cell_outputs.items()
                     },
-                    global_to_local=local.inverse,
-                    active_dofs=array(op.active_dofs_per_segment, self.device),
+                    global_to_local=local.cells.link_global_to_local,
+                    active_dofs=local.cells.active_dofs,
                     v=v_row,
-                    weighted_masses=array(
-                        weights.reshape(-1, weights.shape[-1]), self.device
-                    ),
+                    weighted_masses=local.cells.weighted_inertias,
                     gravity_base=g,
                     gravity_world=g,
-                    num_cells_array=local.count,
+                    num_cells_array=local.cells.num_cells,
                     lanes_per_block=lanes,
                     mass_wrenches=mass,
                     velocity_wrenches=bias,
@@ -421,10 +421,10 @@ class PackedGVSLaunches(PackedLaunches):
                     cell_adjoint=local.cell_adjoint,
                     joint_tangent=local.active_tangent,
                     cell_tangent_local=local.cell_tangent,
-                    link_global_to_local=local.inverse,
+                    link_global_to_local=local.cells.link_global_to_local,
                     base_transform=array(op.base_transform, self.device),
-                    segment_lengths=local.geometry[2],
-                    num_cells_array=local.count,
+                    segment_lengths=local.cells.segment_lengths,
+                    num_cells_array=local.cells.num_cells,
                     **workspace,
                 )
             )
@@ -460,16 +460,18 @@ class PackedGVSLaunches(PackedLaunches):
             samples.append(
                 descriptor(
                     sample_type,
-                    strain=sample_strain_data(local.strain, local.mapping),
+                    strain=sample_strain_data(
+                        local.strain, local.cells.link_local_to_global
+                    ),
                     q_internal=q_internal[i],
                     s=points,
-                    link_local_to_global=local.mapping,
-                    link_global_to_local=local.inverse,
-                    link_basis_rows=local.rows,
-                    link_constant_strain=local.link_constant_strain,
-                    link_reference_z1=local.geometry[0],
-                    link_reference_z2=local.geometry[1],
-                    segment_lengths=local.geometry[2],
+                    link_local_to_global=local.cells.link_local_to_global,
+                    link_global_to_local=local.cells.link_global_to_local,
+                    link_basis_rows=local.cells.link_basis_rows,
+                    link_constant_strain=local.cells.link_constant_strain,
+                    link_reference_z1=local.cells.link_reference_z1,
+                    link_reference_z2=local.cells.link_reference_z2,
+                    segment_lengths=local.cells.segment_lengths,
                     segment_starts=array(op.segment_starts, self.device),
                     integration_points=array(op.integration_points, self.device),
                     basis_type_index=array(op.basis_type_index, self.device),
@@ -480,7 +482,7 @@ class PackedGVSLaunches(PackedLaunches):
                         [int(op.scale_rotational_basis_by_length)], self.device
                     ),
                     epsilons=array([op.global_eps, op.tangent_eps], self.device),
-                    num_cells_array=local.count,
+                    num_cells_array=local.cells.num_cells,
                     poses=p,
                     jacobians=j,
                     **workspace,

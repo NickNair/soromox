@@ -14,6 +14,7 @@ from soromox.execution.warp.common.floating_kinematics import (
 from soromox.execution.warp.gvs.strain_parameterization import native_strain_data
 
 from ..config import gvs_block_dim
+from ..rod.cells.grid import GVSCellGrid, SpatialCellGeometry
 from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from . import (
     launch_homogeneous_cell_terms,
@@ -35,6 +36,7 @@ from .operands import (
     GVSPipelineShapes,
     dynamics_operands,
 )
+from .planar.dynamics import prepare_planar_dynamics
 
 
 @wp.kernel(enable_backward=False)
@@ -88,26 +90,24 @@ def _expand(
 class _LocalTerms:
     """Shared joint and link geometry for one forward operation."""
 
-    def __init__(self, op, batch_size, dofs, device):
+    def __init__(self, geometry: SpatialCellGeometry, batch_size, dofs):
         """Prepare local gathers, tangent expansion and cell launches.
 
         Args:
-            op: Dynamics or relative kinematics operands.
+            geometry: Prepared dynamics or relative kinematics arrays.
             batch_size: Number of configurations.
             dofs: Number of internal coordinates.
-            device: Target Warp device.
 
         Returns:
             None. Allocates all scratch arrays.
         """
+        self.cells = geometry
+        op, device = geometry.operands, geometry.device
         shapes = GVSPipelineShapes(
             batch_size, op.num_segments, dofs, op.max_dof, op.num_cells
         )
         self.q_link = wp.empty(shapes.local_state, dtype=wp.float64, device=device)
         self.v_link = wp.empty_like(self.q_link)
-        self.mapping = array(op.link_local_to_global, device)
-        self.inverse = array(op.link_global_to_local, device)
-        self.columns = array(op.joint_global_to_local, device)
         self.joint = (
             launch_homogeneous_cooperative_joint_terms
             if device.is_cuda
@@ -115,9 +115,9 @@ class _LocalTerms:
         )
         joint = named_workspace(shapes.joint_outputs(), device)
         self.joint_inputs = {
-            "basis": array(op.joint_basis.reshape(-1, op.max_dof), device),
-            "reference": array(op.joint_reference, device),
-            "local_to_global": array(op.joint_local_to_global, device),
+            "basis": geometry.joint_basis,
+            "reference": geometry.joint_reference,
+            "local_to_global": geometry.joint_local_to_global,
         }
         self.joint_args = (*self.joint_inputs.values(), *joint.values())
         self.joint_outputs = joint.copy()
@@ -125,34 +125,21 @@ class _LocalTerms:
         self.active_tangent = wp.empty(
             (self.local_tangent.shape[0], dofs), dtype=wp.float64, device=device
         )
-        self.count = array([op.num_cells], device)
-        self.rows = array(op.link_basis_rows, device)
-        self.link_constant_strain = array(op.link_constant_strain, device)
-        self.geometry = (
-            array(op.link_reference_z1.reshape(-1, 6), device),
-            array(op.link_reference_z2.reshape(-1, 6), device),
-            array(op.segment_lengths, device),
-        )
         cell = named_workspace(shapes.cell_outputs(), device)
         self.cell_outputs = cell
-        self.widths = array(op.cell_widths.reshape(-1), device)
         self.strain = None
         if op.strain_parameterization is None:
             self.cell = launch_homogeneous_cell_terms
             self.cell_inputs = {
-                "basis_z1": array(
-                    op.link_basis_z1_values.reshape(-1, op.max_dof), device
-                ),
-                "basis_z2": array(
-                    op.link_basis_z2_values.reshape(-1, op.max_dof), device
-                ),
-                "basis_rows": self.rows,
-                "reference_z1": self.geometry[0],
-                "reference_z2": self.geometry[1],
-                "segment_lengths": self.geometry[2],
-                "cell_widths": self.widths,
-                "num_cells": self.count,
-                "link_constant_strain": self.link_constant_strain,
+                "basis_z1": geometry.link_basis_z1,
+                "basis_z2": geometry.link_basis_z2,
+                "basis_rows": geometry.link_basis_rows,
+                "reference_z1": geometry.link_reference_z1,
+                "reference_z2": geometry.link_reference_z2,
+                "segment_lengths": geometry.segment_lengths,
+                "cell_widths": geometry.cell_widths,
+                "num_cells": geometry.num_cells,
+                "link_constant_strain": geometry.link_constant_strain,
             }
             self.cell_args = (*self.cell_inputs.values(), *cell.values())
         else:
@@ -176,8 +163,10 @@ class _LocalTerms:
                 field.weights,
                 field.starts,
                 field.angular_scaling,
-                *self.geometry,
-                self.widths,
+                geometry.link_reference_z1,
+                geometry.link_reference_z2,
+                geometry.segment_lengths,
+                geometry.cell_widths,
                 *cell.values(),
                 self.projection,
                 self.derivatives,
@@ -204,42 +193,48 @@ class _LocalTerms:
         wp.launch(
             _expand,
             self.active_tangent.shape,
-            inputs=[self.local_tangent, self.columns],
+            inputs=[self.local_tangent, self.cells.joint_global_to_local],
             outputs=[self.active_tangent],
         )
         wp.launch(
             _gather,
             self.q_link.shape,
-            inputs=[q_internal, v_internal, self.mapping],
+            inputs=[q_internal, v_internal, self.cells.link_local_to_global],
             outputs=[self.q_link, self.v_link],
         )
         self.cell(self.q_link, self.v_link, *self.cell_args)
 
 
-def dynamics(model, batch_size, device):
-    """Prepare native fixed or floating chain dynamics.
+def cell_grid(model, device) -> GVSCellGrid:
+    """Prepare planar or spatial GVS constants once on the selected device."""
+    device = wp.get_device(device)
+    return GVSCellGrid(dynamics_operands(model, device), device)
+
+
+def dynamics(grid: GVSCellGrid, batch_size: int):
+    """Prepare forward assembly with shared geometry and private scratch arrays.
 
     Args:
-        model: GVS model.
+        grid: Device grid for a planar or spatial GVS model.
         batch_size: Number of configurations.
-        device: Target Warp device.
 
     Returns:
         Callable writing the three dynamics terms.
     """
-    op = dynamics_operands(model, device)
+    if grid.is_planar:
+        return prepare_planar_dynamics(grid, batch_size)
+    op, geometry, device = grid.operands, grid.data, grid.device
     floating = op.floating
-    local = _LocalTerms(op, batch_size, op.num_internal_dofs, device)
+    local = _LocalTerms(geometry, batch_size, op.num_internal_dofs)
     shapes = GVSPipelineShapes.from_operands(op, batch_size=batch_size)
-    masses = op.weighted_inertias
     args = (
-        local.inverse,
-        array(op.active_dofs_per_segment, device),
-        array(masses.reshape(-1, masses.shape[-1]), device),
-        array(op.gravity, device),
+        geometry.link_global_to_local,
+        geometry.active_dofs,
+        geometry.weighted_inertias,
+        geometry.gravity,
         *local.terms,
-        local.count,
-        array([op.block_dim], device),
+        geometry.num_cells,
+        geometry.block_dim,
         op.block_dim,
         *chain_workspace(shapes, device),
     )
@@ -283,7 +278,7 @@ def inertial_force_and_jvp(model, batch_size, device, directions=1):
     """
     device = wp.get_device(device)
     return prepare_inertial_force_and_jvp(
-        dynamics_operands(model, device), batch_size, device, directions=directions
+        cell_grid(model, device), batch_size, device, directions=directions
     )
 
 
@@ -307,14 +302,16 @@ def kinematics(model, batch_size, device, count, operation):
     ).from_model(model, block_dim=block)
     if floating:
         op = op.relative
-    local = _LocalTerms(op, batch_size, op.num_dofs, device)
+    local = _LocalTerms(SpatialCellGeometry(op, device), batch_size, op.num_dofs)
     zero = wp.zeros((batch_size, op.num_dofs), dtype=wp.float64, device=device)
     shapes = GVSKinematicsShapes.from_operands(
         op, batch_size=batch_size, num_samples=count
     )
     args = (
-        local.rows,
-        *local.geometry,
+        local.cells.link_basis_rows,
+        local.cells.link_reference_z1,
+        local.cells.link_reference_z2,
+        local.cells.segment_lengths,
         array(op.segment_starts, device),
         array(op.integration_points, device),
         array(op.basis_type_index, device),
@@ -323,8 +320,8 @@ def kinematics(model, batch_size, device, count, operation):
         array(op.magnus_points, device),
         array([int(op.scale_rotational_basis_by_length)], device),
         array([op.global_eps, op.tangent_eps], device),
-        local.count,
-        local.link_constant_strain,
+        local.cells.num_cells,
+        local.cells.link_constant_strain,
     )
     base = array(op.base_transform, device)
     before, after = (), ()
@@ -335,7 +332,7 @@ def kinematics(model, batch_size, device, count, operation):
             local.joint_adjoint,
             local.cell_adjoint,
             base,
-            local.mapping,
+            local.cells.link_local_to_global,
             *args,
             *workspace(shapes.pose_workspace(), device),
         )
@@ -346,8 +343,8 @@ def kinematics(model, batch_size, device, count, operation):
             local.cell_adjoint,
             local.cell_tangent,
             base,
-            local.mapping,
-            local.inverse,
+            local.cells.link_local_to_global,
+            local.cells.link_global_to_local,
             *args,
             block,
         )

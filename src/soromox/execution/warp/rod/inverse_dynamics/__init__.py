@@ -2,6 +2,9 @@
 
 from collections.abc import Callable
 
+import warp as wp
+
+from ..cells.grid import GVSCellGrid
 from ..operands import (
     PlanarCellOperands,
     PlanarPointOperands,
@@ -30,7 +33,8 @@ def prepare_inertial_force_and_jvp(
     operands: PlanarPointOperands
     | SpatialPointOperands
     | PlanarCellOperands
-    | SpatialCellOperands,
+    | SpatialCellOperands
+    | GVSCellGrid,
     batch_size: int,
     device,
     *,
@@ -39,7 +43,7 @@ def prepare_inertial_force_and_jvp(
     """Prepare a launch for the inertial force and its analytical JVP.
 
     Args:
-        operands: Planar or spatial point or cell data.
+        operands: Planar or spatial point data, cell operands or a prepared cell grid.
         batch_size: Number of states.
         device: Target Warp device.
         directions: Consecutive direction rows per state.
@@ -57,12 +61,17 @@ def prepare_inertial_force_and_jvp(
         return spatial_points.prepare_inertial_force_and_jvp(
             operands, batch_size, device, directions=directions
         )
-    if isinstance(operands, PlanarCellOperands):
-        return planar_cells.prepare_inertial_force_and_jvp(
-            operands, batch_size, device, directions=directions
+    if isinstance(operands, GVSCellGrid):
+        grid = operands
+        if grid.device != wp.get_device(device):
+            raise ValueError("Cell grid belongs to a different device")
+    elif isinstance(operands, (PlanarCellOperands, SpatialCellOperands)):
+        grid = GVSCellGrid(operands, device)
+    else:
+        raise TypeError("Expected planar or spatial rod operands")
+    if getattr(grid.operands, "strain_parameterization", None) is not None:
+        raise NotImplementedError(
+            "The analytical inertial force JVP requires a fixed strain basis"
         )
-    if isinstance(operands, SpatialCellOperands):
-        return spatial_cells.prepare_inertial_force_and_jvp(
-            operands, batch_size, device, directions=directions
-        )
-    raise TypeError("Expected planar or spatial rod operands")
+    cells = planar_cells if grid.is_planar else spatial_cells
+    return cells.prepare_inertial_force_and_jvp(grid, batch_size, directions=directions)

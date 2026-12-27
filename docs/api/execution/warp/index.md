@@ -1,38 +1,38 @@
 # Warp Integration
 
-Use `WarpEvaluator` to evaluate PlanarPCS, PCS and GVS directly on Warp
+Use `WarpEvaluator` to evaluate planar and spatial PCS and GVS on Warp
 arrays. For simulations with the usual SoRoMoX interface, see
 [execution devices and backends](../../../user-guide/execution-devices-and-backends.md).
 
 ## Evaluate a rod
 
+Choose the model geometry when creating the evaluator. For GVS, pass the
+spatial model directly or wrap it in `soromox.execution.warp.PlanarGVS`
+for an XY mount, planar joints and a fixed basis using `kappa_z`, `sigma_x`
+or `sigma_y`. Both use the same internal coordinate order.
+
+| Geometry | PCS input | GVS input | Base entries in `q` | Base entries in `v` |
+| --- | --- | --- | --- | --- |
+| Planar (SE(2)) | `PlanarPCS` | `PlanarGVS(model)` | 3 (angle, x, y) | 3 |
+| Spatial (SE(3)) | `PCS` | `GVS` | 7 (quaternion, position) | 6 |
+
 Create each operation once. Pass configuration `q` and velocity `v` as
 contiguous FP64 Warp arrays on the same device, with one row per world.
-For a floating base, prepend the base state to the internal coordinates
-and velocities. PCS and GVS use the same layout in each geometry.
-
-| Geometry | Base entries in `q` | Base entries in `v` |
-| --- | --- | --- |
-| Planar (SE(2)) | 3 (angle, x, y) | 3 |
-| Spatial (SE(3)) | 7 (quaternion, position) | 6 |
-
-For planar GVS, this layout applies to the cell kernels for inertial force
-and its JVP. `WarpEvaluator` currently supports GVS only in SE(3).
+For a floating base, prepend the base entries above to the internal
+coordinates and velocities.
 
 ```python
 from soromox.execution.warp import WarpEvaluator
 
 rod = WarpEvaluator(model, device=q.device)
 dynamics = rod.dynamics()
-kinematics = rod.kinematics(material_points=[0.0, float(model.length)])
-
 terms = dynamics.evaluate(q, v)
-samples = kinematics.evaluate(q)
 ```
 
-`terms` contains inertia, velocity bias and gravity. `samples` contains the
-base and tip poses and their inertial Jacobians. For repeated evaluations
-outside a tape, pass `outputs=terms` or `outputs=samples` to reuse storage.
+`terms` contains inertia, velocity bias and gravity. Pass `outputs=terms` to
+reuse storage outside a tape. All four model types support dynamics
+and analytical JVPs of inverse dynamics and acceleration. Sampling, design
+parameters, Jets and recording are available for both PCS models and spatial GVS.
 
 Use `model.num_internal_dofs` for joint and strain coordinates. Size the
 inertia matrix and generalized forces using `model.num_velocities`, which
@@ -55,12 +55,14 @@ design = RodDesignParameters(
 rod = WarpEvaluator(model, device=q.device, design_parameters=design)
 dynamics = rod.dynamics()
 kinematics = rod.kinematics(material_points=[0.0, float(model.length)])
+samples = kinematics.evaluate(q)
 material = rod.material_response()
 design.density.fill_(1050.0)
 terms = dynamics.evaluate(q, v)
 energy, force, damping = material.evaluate(q_internal)
 ```
 
+`samples` contains the base and tip poses and their inertial Jacobians.
 Pass only internal coordinates to the material response. Link properties
 can be scalars or per segment. Joint properties stay fixed.
 
@@ -164,8 +166,9 @@ and its derivative as `dpassive_force`. Each omitted term contributes zero.
 Products, energies, accelerations and forces have one value per state and
 one derivative per direction.
 
-The inverse dynamics and acceleration JVPs use Warp Jets by default. For a
-fixed strain basis and fixed physical parameters, pass
+The inverse dynamics and acceleration JVPs default to Warp Jets. For
+`PlanarGVS`, explicitly select analytical derivatives. For any model with
+a fixed strain basis and fixed physical parameters, pass
 `derivative_method="analytical"` to `prepare_inverse_dynamics_jvp` or
 `prepare_acceleration_jvp` on an evaluator without a bound design.
 This works with fixed and floating bases. For a floating spatial base,
@@ -183,9 +186,9 @@ and sparse or dense strain bases. For a single link with a dense basis,
 use `from_samples()` with the reference strain and basis at both Gauss
 nodes of each cell and the weighted inertia at its exit.
 
-Reuse a single `WarpEvaluator` for operations on the same PCS model. It
-prepares the point arrays once and shares compatible data across forward
-dynamics, analytical JVPs, Jets and reverse mode. Each prepared operation
+Reuse a single `WarpEvaluator` for operations on the same model. Forward
+dynamics and analytical JVPs share the PCS quadrature points or GVS cell
+grid. PCS also reuses point data for Jets and reverse mode. Each operation
 owns its output buffers and workspace. Prepare separate operations for
 concurrent calls.
 

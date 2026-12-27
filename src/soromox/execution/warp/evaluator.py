@@ -26,6 +26,7 @@ from .design.material import MaterialResponseEvaluator
 from .gvs import prepared_launches as gvs_launches
 from .gvs import recording as gvs_recording
 from .gvs.packed_launches import PackedGVSLaunches
+from .gvs.planar import PlanarGVS
 from .outputs import DynamicsTerms, Kinematics, MaterialOperators
 from .pcs import planar
 from .pcs import prepared_launches as pcs_launches
@@ -52,7 +53,7 @@ if TYPE_CHECKING:
     from .gvs.operands import GVSOperandSource
     from .pcs.operands import PCSOperandSource
 
-    _Model = GVSOperandSource | PCSOperandSource
+    _Model = GVSOperandSource | PCSOperandSource | PlanarGVS
     _Rows = wp.array | Sequence[wp.array]
     _DesignParameters = (
         PreparedRodParameters | Sequence[PreparedRodParameters | None] | None
@@ -157,6 +158,10 @@ class WarpEvaluator:
     rod. Configurations have `Nq` entries and velocities have `Nv` entries,
     including the floating base when present.
 
+    Pass ``PlanarGVS(model)`` to evaluate an XY view of a spatial GVS rod.
+    The view validates the plane and defines the coordinate layout before
+    the evaluator prepares device arrays.
+
     Reuse prepared operations across steps. Overlapping launches on different
     streams require separate workspaces. Warm up before CUDA graph capture and
     keep arrays and operations alive through replay.
@@ -173,7 +178,7 @@ class WarpEvaluator:
         """Bind a model to a dense batch on a Warp device.
 
         Args:
-            model: PlanarPCS, PCS or GVS model.
+            model: PlanarPCS, PCS, PlanarGVS or GVS model.
             device: Warp device or alias. Defaults to Warp's current device.
             design_parameters: Optional shared design or one physical design per world.
             batch_size: Positive number of rows sharing this model.
@@ -183,9 +188,10 @@ class WarpEvaluator:
         """
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
-        self._is_gvs = hasattr(model, "_supports_warp_strain")
+        self._planar_gvs = isinstance(model, PlanarGVS)
+        self._is_gvs = self._planar_gvs or hasattr(model, "_supports_warp_strain")
         if self._is_gvs:
-            if not model._supports_warp_strain:
+            if not self._planar_gvs and not model._supports_warp_strain:
                 raise NotImplementedError(
                     "GVS strain requires a native Warp implementation"
                 )
@@ -195,7 +201,7 @@ class WarpEvaluator:
             self._launches = pcs_launches
             self._recording = pcs_recording
         else:
-            raise TypeError("Expected PlanarPCS, PCS or GVS")
+            raise TypeError("Expected PlanarPCS, PCS, PlanarGVS or GVS")
         self.model = model
         self.device = wp.get_device(device)
         self.batch_size = batch_size
@@ -217,7 +223,7 @@ class WarpEvaluator:
         """Prepare a group with one input row and one result per rod.
 
         Args:
-            models: An ordered sequence of PlanarPCS, PCS or GVS models.
+            models: An ordered sequence of PlanarPCS, PCS, PlanarGVS or GVS models.
                 Use one row per model and supply arrays in model order.
             design_parameters: Optional physical designs in model order.
             device: Common Warp device or alias.
@@ -248,9 +254,18 @@ class WarpEvaluator:
         """Report whether the selected model family supports native dynamics AD.
 
         Returns:
-            True for PlanarPCS, PCS and GVS.
+            True for PCS in both geometries and for spatial GVS.
         """
-        return True
+        return (
+            all(child.supports_recording for child in self._rods)
+            if self._rods
+            else not self._planar_gvs
+        )
+
+    @cached_property
+    def _cell_grid(self):
+        """Share planar or spatial cells across forward and derivative operations."""
+        return gvs_launches.cell_grid(self.model, self.device)
 
     @cached_property
     def _point_grid(self):
@@ -453,7 +468,7 @@ class DynamicsEvaluator:
         self._planar_base = model.is_planar and model.floating_base
         if not packed:
             if owner._is_gvs:
-                self._launch = gvs_launches.dynamics(model, n, owner.device)
+                self._launch = gvs_launches.dynamics(owner._cell_grid, n)
             else:
                 self._launch = pcs_launches.dynamics(
                     model, n, owner.device, point_grid=owner._point_grid
@@ -470,12 +485,11 @@ class DynamicsEvaluator:
             workspace.
         """
         owner = self.owner
-        if owner._is_gvs:
-            return gvs_launches.inertial_force_and_jvp(
-                owner.model, owner.batch_size, owner.device, directions=directions
-            )
+        operands = (
+            owner._cell_grid if owner._is_gvs else owner._point_grid.derivative_operands
+        )
         return inverse_dynamics.prepare_inertial_force_and_jvp(
-            owner._point_grid.derivative_operands,
+            operands,
             owner.batch_size,
             owner.device,
             directions=directions,
@@ -507,7 +521,7 @@ class DynamicsEvaluator:
         """Report whether the prepared dynamics can run on a tape.
 
         Returns:
-            True for PlanarPCS, PCS and GVS.
+            True for PCS in both geometries and for spatial GVS.
         """
         return self.owner.supports_recording
 
@@ -549,7 +563,7 @@ class DynamicsEvaluator:
         include_inertia: bool = True,
         derivative_method: DerivativeMethod = DerivativeMethod.AUTODIFF,
     ) -> PreparedDynamicsJVP:
-        """Prepare reusable dynamics and tangent storage for PlanarPCS, PCS or GVS.
+        """Prepare reusable dynamics and tangent storage for models supporting Jets.
 
         Args:
             directions: Consecutive seed rows per state. Use smaller batches of
@@ -731,6 +745,8 @@ class DynamicsEvaluator:
         Returns:
             Prepared directional evaluation with private workspaces.
         """
+        if self.owner._planar_gvs:
+            raise NotImplementedError("Planar GVS Jets require a cell schedule")
         n = self._v[1]
         device = self.owner.device
         if action_only:
@@ -793,6 +809,8 @@ class DynamicsEvaluator:
                 inertia, bias or gravity. It returns fresh configuration and
                 velocity gradients ordered by state row and then direction.
         """
+        if not self.supports_recording:
+            raise NotImplementedError("Planar GVS recording is unavailable")
         if DerivativeMethod(derivative_method) is not DerivativeMethod.AUTODIFF:
             raise NotImplementedError(
                 "prepare_vjp differentiates through the recorded tape. The "
@@ -1104,6 +1122,8 @@ class DynamicsEvaluator:
             Recorded dynamics results and the row views used by the spatial sampler.
         """
         owner = self.owner
+        if owner._planar_gvs:
+            raise NotImplementedError("Planar GVS recording is unavailable")
         if owner._planar_recording is not None:
             _check_array(q, self._q, owner.device)
             _check_array(v, self._v, owner.device)
@@ -1185,6 +1205,8 @@ class KinematicsEvaluator:
             ]
             return
         model, n, device = owner.model, owner.batch_size, owner.device
+        if owner._planar_gvs:
+            raise NotImplementedError("Planar GVS sampling requires a cell sampler")
         self._s = None
         if points is not None:
             lengths = model.segment_lengths if owner._is_gvs else model.L
