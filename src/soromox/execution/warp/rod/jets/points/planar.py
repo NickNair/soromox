@@ -395,7 +395,8 @@ def _propagate_segment_entrances(
     """
     slot, environment = wp.tid()
     environment = _projection_row(environment, remaining)
-    model = model_at(models, environment)
+    # Primal projections run per state, while models may vary by seeded row.
+    model = model_at(models, environment * (q.shape[0] // parent.shape[0]))
     _outward_sweep(
         slot, environment, model, q, v, action, operators, entrances, parent, local
     )
@@ -425,8 +426,8 @@ def _quadrature_forces(
     """
     slot, environment, index = wp.tid()
     environment = _projection_row(environment, remaining)
-    model = model_at(models, environment)
     row = environment * (operators.shape[0] // parent.shape[0])
+    model = model_at(models, row)
     segment = index // model.masses.shape[1]
     p = index % model.masses.shape[1]
     motion = slot == parent.shape[2] - 2
@@ -482,7 +483,7 @@ def _project(
     """
     slot, environment = wp.tid()
     environment = _projection_row(environment, remaining)
-    model = model_at(models, environment)
+    model = model_at(models, environment * (q.shape[0] // parent.shape[0]))
     if not entrances:
         _outward_sweep(
             slot, environment, model, q, v, action, operators, entrances, parent, local

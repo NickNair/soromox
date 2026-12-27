@@ -688,6 +688,70 @@ def test_derivative_method_survives_design_binding(
         )
 
 
+@pytest.mark.parametrize("floating", [False, True], ids=["fixed", "floating"])
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
+def test_acceleration_jvp_rows_match_single_solves(
+    request, family, floating, native_warp_device
+):
+    """Solve each physical direction of a batch alone and compare its row.
+
+    Args:
+        request: Fixture provider.
+        family: Rod topology.
+        floating: Whether the rod has a free base.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. The first direction of every state reuses the primal sweep, so
+        each row must read its own physical Jets.
+    """
+    factory = request.getfixturevalue(f"make_{family}_model")
+    if family == "gvs":
+        model = factory("jax", floating_base=floating, fixed_mount=floating)
+    elif family == "planar_gvs":
+        model = factory("jax", floating_base=floating)
+    else:
+        model = factory("jax")
+        if floating:
+            model = type(model)(model.params, floating_base=True)
+    device = native_warp_device
+    batch_size, directions = 2, 3
+    rng = np.random.default_rng(47)
+    q = rng.normal(size=(batch_size, model.num_coordinates)) * 0.3
+    if floating and not model.is_planar:
+        q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
+    v, f = rng.normal(size=(2, batch_size, model.num_velocities)) * 0.3
+    design = _design(model, device)
+    seeds = [
+        {
+            k: wp.array(
+                getattr(design, k).numpy() * rng.normal(size=getattr(design, k).shape),
+                device=device,
+            )
+            for k in ("length", "density")
+        }
+        for _ in range(batch_size * directions)
+    ]
+
+    def solve(rows, seeds, directions):
+        """Return the acceleration directions for the selected states."""
+        dyn = WarpEvaluator(model, device=device, batch_size=len(rows)).dynamics()
+        jvp = dyn.prepare_acceleration_jvp(directions=directions)
+        _, da = jvp(
+            *(wp.array(x[rows], device=device) for x in (q, v)),
+            applied_force=wp.array(f[rows], device=device),
+            parameters=design.jvp(dparameters=seeds),
+        )
+        return da.numpy()
+
+    batched = solve([0, 1], seeds, directions)
+    for row, seed in enumerate(seeds):
+        single = solve([row // directions], [seed], 1)[0]
+        # Batching reorders CUDA sums, so compare at the scale of each row.
+        scale = np.abs(single).max()
+        assert_allclose(batched[row], single, rtol=1e-10, atol=1e-13 * scale)
+
+
 @pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 def test_bound_operations(request, family, native_warp_device):
     """Compare named directions, shared operands, recordings and reusable outputs.
