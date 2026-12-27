@@ -53,8 +53,8 @@ from soromox.execution.warp.common.se2 import (
     _small_adjoint,
 )
 
-from ..operands import PlanarRodOperands
-from .common import direction_rows, prepare_launch
+from ...operands import PlanarPointOperands
+from ..common import direction_rows, prepare_launch, validate_point_indices
 
 wp.set_module_options({"enable_backward": False})
 
@@ -160,7 +160,14 @@ class PlanarInertialForceAndJVPData:
 
 @wp.func
 def _directions(data: PlanarInertialForceAndJVPData) -> int:
-    """Directions per state, from the rows of the direction inputs."""
+    """Count the directions associated with each state.
+
+    Args:
+        data: Configuration rows and their consecutive direction rows.
+
+    Returns:
+        Number of seed rows per state.
+    """
     return data.dq.shape[0] // data.q.shape[0]
 
 
@@ -192,13 +199,30 @@ def _strain(
 
 @wp.func
 def _planar_block(a: wp.float64, b: wp.float64) -> wp.mat22d:
-    """Return a I + b J, where J rotates through a positive quarter turn."""
+    """Form the planar linear block ``a I + b J``.
+
+    Args:
+        a: Coefficient of the identity.
+        b: Coefficient of a positive quarter turn.
+
+    Returns:
+        A two by two matrix acting on planar linear components.
+    """
     return wp.mat22d(a, -b, b, a)
 
 
 @wp.func
 def _motion_map(angular: wp.float64, column: wp.vec2d, block: wp.mat22d) -> wp.mat33d:
-    """Assemble a planar tangent or its variation from the two linear rows."""
+    """Assemble a planar tangent or its variation from the two linear rows.
+
+    Args:
+        angular: Angular response to angular input.
+        column: Linear response to angular input.
+        block: Linear response to the two translation components.
+
+    Returns:
+        A three by three map in angular, x, y order.
+    """
     zero = wp.float64(0.0)
     return wp.mat33d(
         angular,
@@ -221,6 +245,16 @@ def _projection_map(
 
     Only the two force components contribute because the angular row of
     the planar tangent is constant. The lower right block vanishes.
+
+    Args:
+        data: Cached planar point terms.
+        state: Index of the primal state.
+        node: Flattened point index in segment order.
+        wrench: Point or downstream wrench in the entrance frame.
+
+    Returns:
+        Matrix mapping a strain variation to the change in projection with the wrench
+        held fixed.
     """
     h = data.point_state[state, node, _H]
     dz = data.point_state[state, node, _DZ]
@@ -440,7 +474,18 @@ def _project(
     segment: int,
     column: wp.vec3d,
 ):
-    """Write a segment projection ``(B e).T column`` to its coordinates."""
+    """Write a segment projection ``(B e).T column`` to its coordinates.
+
+    Args:
+        data: Strain scales and velocity indices for each segment.
+        output: Destination for generalized forces or their variations.
+        row: State or direction row in the destination.
+        segment: Segment whose active coordinates receive the projection.
+        column: Accumulated projection in angular, x, y order.
+
+    Returns:
+        None. Writes the scaled entries of the active columns in the selected row.
+    """
     for k in range(3):
         index = data.indices[segment, k]
         if index >= 0:
@@ -752,28 +797,66 @@ def planar_inertial_direction_wrench_sweep_at(
 
 @wp.kernel(enable_backward=False)
 def planar_inertial_state_terms_kernel(data: PlanarInertialForceAndJVPData):
-    """Launch over ``(E, S * P)``: stage 1, the point terms of each state."""
+    """Evaluate local terms for every state and retained point.
+
+    Launch over ``(E, S * P)``.
+
+    Args:
+        data: Strain basis, quadrature distances and state arrays.
+
+    Returns:
+        None. Caches point transforms, local motion and linear maps for the
+        directional sweeps.
+    """
     state, node = wp.tid()
     planar_inertial_state_terms_at(data, state, node)
 
 
 @wp.kernel(enable_backward=False)
 def planar_inertial_state_entrance_sweep_kernel(data: PlanarInertialForceAndJVPData):
-    """Launch over ``(E, 1)``: stage 2, the entrance motion of each state."""
+    """Propagate planar motion from the base through the segment tips.
+
+    Launch over ``(E, 1)``.
+
+    Args:
+        data: Base motion, gravity and cached point terms for each state.
+
+    Returns:
+        None. Writes the velocity and acceleration at each segment entrance.
+    """
     state, unused = wp.tid()
     planar_inertial_state_entrance_sweep_at(data, state, unused)
 
 
 @wp.kernel(enable_backward=False)
 def planar_inertial_state_point_forces_kernel(data: PlanarInertialForceAndJVPData):
-    """Launch over ``(E, S * M)``: stage 3, the point wrenches of each state."""
+    """Evaluate one planar wrench per state and point with inertia.
+
+    Launch over ``(E, S * M)``.
+
+    Args:
+        data: Entrance motion, point transforms and weighted inertias.
+
+    Returns:
+        None. Writes point wrenches, strain projections and their projection maps.
+    """
     state, index = wp.tid()
     planar_inertial_state_point_forces_at(data, state, index)
 
 
 @wp.kernel(enable_backward=False)
 def planar_inertial_state_wrench_sweep_kernel(data: PlanarInertialForceAndJVPData):
-    """Launch over ``(E, 1)``: stage 4, the wrenches of each state."""
+    """Sum planar loads from the tip to the base for each state.
+
+    Launch over ``(E, 1)``.
+
+    Args:
+        data: Point wrenches, their projections and the segment transforms.
+
+    Returns:
+        None. Writes generalized forces and caches downstream wrenches and projection
+        maps for the direction sweep.
+    """
     state, unused = wp.tid()
     planar_inertial_state_wrench_sweep_at(data, state, unused)
 
@@ -782,7 +865,16 @@ def planar_inertial_state_wrench_sweep_kernel(data: PlanarInertialForceAndJVPDat
 def planar_inertial_direction_entrance_sweep_kernel(
     data: PlanarInertialForceAndJVPData,
 ):
-    """Launch over ``(E * D, 1)``: stage 5, the entrance motion variations."""
+    """Propagate one motion variation per direction row.
+
+    Launch over ``(E * D, 1)``.
+
+    Args:
+        data: Seed rows, entrance motion and local motion maps.
+
+    Returns:
+        None. Writes velocity and acceleration variations at each segment entrance.
+    """
     row, unused = wp.tid()
     planar_inertial_direction_entrance_sweep_at(data, row, unused)
 
@@ -791,7 +883,16 @@ def planar_inertial_direction_entrance_sweep_kernel(
 def planar_inertial_direction_point_forces_kernel(
     data: PlanarInertialForceAndJVPData,
 ):
-    """Launch over ``(E * D, S * M)``: stage 6, the point wrench variations."""
+    """Differentiate the wrench at each point with inertia.
+
+    Launch over ``(E * D, S * M)``.
+
+    Args:
+        data: Weighted inertias, point motion maps and entrance variations.
+
+    Returns:
+        None. Stores the wrench and projection variations for every direction row.
+    """
     row, index = wp.tid()
     planar_inertial_direction_point_forces_at(data, row, index)
 
@@ -800,14 +901,30 @@ def planar_inertial_direction_point_forces_kernel(
 def planar_inertial_direction_wrench_sweep_kernel(
     data: PlanarInertialForceAndJVPData,
 ):
-    """Launch over ``(E * D, 1)``: stage 7, the wrench variations."""
+    """Propagate wrench variations from the tip to the base.
+
+    Launch over ``(E * D, 1)``.
+
+    Args:
+        data: Tip wrenches, projection maps and point load variations.
+
+    Returns:
+        None. Writes the generalized force JVP for every direction row.
+    """
     row, unused = wp.tid()
     planar_inertial_direction_wrench_sweep_at(data, row, unused)
 
 
 @wp.kernel(enable_backward=False)
 def _single_entrance_kernel(data: PlanarInertialForceAndJVPData):
-    """Compute the entrance motion and its variation in the same thread."""
+    """Propagate entrance motion and one variation together per state.
+
+    Args:
+        data: Point transforms, local motion and a single seed per state.
+
+    Returns:
+        None. Writes entrance velocities, accelerations and their variations.
+    """
     state, unused = wp.tid()
     planar_inertial_state_entrance_sweep_at(data, state, unused)
     planar_inertial_direction_entrance_sweep_at(data, state, unused)
@@ -815,7 +932,14 @@ def _single_entrance_kernel(data: PlanarInertialForceAndJVPData):
 
 @wp.kernel(enable_backward=False)
 def _single_points_kernel(data: PlanarInertialForceAndJVPData):
-    """Compute the point forces and its variation in the same thread."""
+    """Evaluate a point wrench and its sole variation in one thread.
+
+    Args:
+        data: Point terms, weighted inertias and entrance motion with its variation.
+
+    Returns:
+        None. Stores point loads, projections and both variations.
+    """
     state, point = wp.tid()
     planar_inertial_state_point_forces_at(data, state, point)
     planar_inertial_direction_point_forces_at(data, state, point)
@@ -823,14 +947,21 @@ def _single_points_kernel(data: PlanarInertialForceAndJVPData):
 
 @wp.kernel(enable_backward=False)
 def _single_wrench_kernel(data: PlanarInertialForceAndJVPData):
-    """Compute the wrench projections and its variation in the same thread."""
+    """Accumulate loads and their sole variation in one sweep per state.
+
+    Args:
+        data: Point loads, projections, transforms and their variations.
+
+    Returns:
+        None. Writes generalized forces and their JVP, including any base effort.
+    """
     state, unused = wp.tid()
     planar_inertial_state_wrench_sweep_at(data, state, unused)
     planar_inertial_direction_wrench_sweep_at(data, state, unused)
 
 
 def prepare_inertial_force_and_jvp(
-    operands: PlanarRodOperands, batch_size: int, device, *, directions: int = 1
+    operands: PlanarPointOperands, batch_size: int, device, *, directions: int = 1
 ) -> Callable[..., None]:
     """Bind planar rod operands and allocate the inertial JVP workspace.
 
@@ -851,6 +982,7 @@ def prepare_inertial_force_and_jvp(
     nodes = segments * count - int(massive < count)
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
+    validate_point_indices(operands)
     data = PlanarInertialForceAndJVPData()
     data.floating = operands.floating
     if data.floating:
@@ -870,6 +1002,15 @@ def prepare_inertial_force_and_jvp(
         setattr(data, name, values)
 
     def empty(shape, dtype=wp.vec3d):
+        """Allocate scratch storage for a planar recurrence field.
+
+        Args:
+            shape: Logical dimensions of the field.
+            dtype: Warp element type for each entry.
+
+        Returns:
+            An uninitialized array on the prepared device.
+        """
         return wp.empty(shape, dtype=dtype, device=device)
 
     data.point_transform = empty((batch_size, nodes), wp.mat33d)

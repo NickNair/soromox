@@ -10,19 +10,25 @@ from .planar_recording import PlanarRecording
 __all__ = ["PlanarRecording", "dynamics", "kinematics"]
 
 
-def dynamics(model, device) -> RecordedDynamics:
+def dynamics(model, device, *, point_operands=None) -> RecordedDynamics:
     """Prepare a spatial dynamics recorder for one rod.
 
     Args:
         model: Fixed or floating PlanarPCS or PCS model.
         device: Warp device or device alias for the recording.
+        point_operands: Shared spatial PCS masses and gravity when available.
 
     Returns:
         A recorder with the model's spatial operands and strain data.
     """
     device = wp.get_device(device)
     operands = recorded_dynamics_operands(model, device)
-    return RecordedDynamics(operands, device=device, floating=model.floating_base)
+    return RecordedDynamics(
+        operands,
+        device=device,
+        floating=model.floating_base,
+        point_operands=point_operands,
+    )
 
 
 def kinematics(model, material_points, dynamics) -> RecordedKinematics:

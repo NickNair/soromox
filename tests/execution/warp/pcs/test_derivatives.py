@@ -539,3 +539,73 @@ def test_acceleration_jvp_rigid_rod(rod, structure, link, floating, native_warp_
     for actual, expected in zip(*results, strict=True):
         assert np.isfinite(actual).all()
         assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("floating,points,directions", [(False, 1, 1), (True, 5, 33)])
+def test_spatial_tip_loads_and_acceleration_jvp(
+    make_pcs_model, native_warp_device, floating, points, directions
+):
+    """Test tip inertia and downstream loads together, including a partial CUDA block.
+
+    Args:
+        make_pcs_model: Fixture that builds a spatial PCS model.
+        native_warp_device: Device for the Warp launches.
+        floating: Whether to include a floating base.
+        points: Number of Gauss points per segment.
+        directions: Number of tangent directions per state.
+
+    Returns:
+        None. Checks agreement with Jets and the primal and differentiated force
+        balances.
+    """
+    model = make_pcs_model("jax", num_gauss_points=points)
+    # Offset center of mass. Both the first tip's inertia and the next
+    # segment contribute at the same point and must be projected once.
+    offset = np.array(
+        [[0.0, -0.003, 0.002], [0.003, 0.0, -0.005], [-0.002, 0.005, 0.0]]
+    )
+    tip = np.block(
+        [
+            [np.eye(3) * 2e-6 + 0.01 * offset.T @ offset, 0.01 * offset],
+            [-0.01 * offset, 0.01 * np.eye(3)],
+        ]
+    )
+    model = model.update_link_params(tip_inertia=jnp.array([tip, 0.5 * tip]))
+    if floating:
+        model = PCS(model.params, floating_base=True)
+    device = native_warp_device
+    states = 3
+    dyn = WarpEvaluator(model, device=device, batch_size=states).dynamics()
+    analytical = dyn.prepare_acceleration_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    jets = dyn.prepare_acceleration_jvp(directions=directions)
+    inverse = dyn.prepare_inverse_dynamics_jvp(
+        directions=directions, derivative_method=DerivativeMethod.ANALYTICAL
+    )
+    rng = np.random.default_rng(317)
+    nq, n = model.num_coordinates, model.num_velocities
+    for _ in range(2):
+        q, v, f = [rng.normal(size=(states, width)) * 0.1 for width in (nq, n, n)]
+        if floating:
+            q[:, :4] /= np.linalg.norm(q[:, :4], axis=1, keepdims=True)
+        dq, dv, df = [
+            rng.normal(size=(states * directions, width)) * 0.1 for width in (nq, n, n)
+        ]
+        x, y, force, dx, dy, dforce = [
+            _warp_array(wp, z, device=device) for z in (q, v, f, dq, dv, df)
+        ]
+        seeds = {"applied_force": force, "dq": dx, "dv": dy, "dapplied_force": dforce}
+        a, da = analytical(x, y, **seeds)
+        ref, dref = jets(x, y, **seeds)
+        assert_allclose(a.numpy(), ref.numpy(), rtol=1e-9, atol=1e-9)
+        assert_allclose(da.numpy(), dref.numpy(), rtol=1e-9, atol=1e-9)
+        terms = dyn.allocate_outputs()
+        dyn.evaluate(x, y, terms)
+        rhs = f - terms.bias.numpy() - terms.gravity.numpy()
+        assert_allclose(
+            terms.inertia.numpy() @ a.numpy()[..., None], rhs[..., None], atol=1e-10
+        )
+        effort, delta = inverse(x, y, a, dq=dx, dv=dy, da=da)
+        assert_allclose(effort.numpy(), f, atol=1e-10)
+        assert_allclose(delta.numpy(), df, atol=1e-10)

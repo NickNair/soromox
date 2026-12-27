@@ -10,6 +10,7 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_derivatives,
 )
 from soromox.execution.warp.common.magnus import (
+    magnus_increment,
     magnus_jacobian_action,
     magnus_node,
     magnus_weights,
@@ -182,7 +183,7 @@ def cell_kinematics_from_samples(
     magnus = length * width * xi1
     magnus_dot = length * width * xid1
     if constant_strain == 0:
-        magnus = alpha * (xi1 + xi2) + commutator_coefficient * _ad_action(xi1, xi2)
+        magnus = magnus_increment(xi1, xi2, alpha, commutator_coefficient)
         magnus_dot = magnus_jacobian_action(
             xi1, xi2, xid1, xid2, alpha, commutator_coefficient
         )

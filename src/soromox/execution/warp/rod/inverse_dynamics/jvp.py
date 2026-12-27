@@ -196,9 +196,7 @@ class AnalyticalInverseDynamicsJVP:
                 "The analytical inverse dynamics JVP does not support bound design parameters"
             )
         self.device = owner.device
-        self.launch = owner._launches.inertial_force_and_jvp(
-            owner.model, owner.batch_size, owner.device, directions=directions
-        )
+        self.launch = dynamics._prepare_inertial_force_and_jvp(directions=directions)
         nq, nv = owner.model.num_coordinates, owner.model.num_velocities
         self.outputs = (
             wp.empty((owner.batch_size, nv), dtype=wp.float64, device=self.device),

@@ -17,7 +17,7 @@ from ..common.recorded import (
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
 from ..rod.jets import J, seeded
-from .planar import planar_rod_operands
+from .prepared_launches import PCSPointGrid
 from .serial_chain import _planar_point_motion
 
 
@@ -587,17 +587,20 @@ def _physical_operands(jets):
 class PlanarRecording:
     """Shared SE(2) constants for planar state derivatives."""
 
-    def __init__(self, model, device):
-        """Build body inertia matrices and active coordinate maps.
+    def __init__(self, model, device, *, point_grid: PCSPointGrid | None = None):
+        """Bind planar point arrays and build the active coordinate map.
 
         Args:
             model: Fixed or floating PlanarPCS model.
             device: Warp device for constants and recordings.
+            point_grid: Optional PCS arrays shared with forward and analytical launches.
 
         Returns:
             None. Stores the constant arrays shared by all batch rows.
         """
-        op = planar_rod_operands(model, device)
+        if point_grid is None:
+            point_grid = PCSPointGrid(model, device)
+        op = point_grid.derivative_operands
         self.device = device
         self.floating = op.floating
         self.count = model.num_segments
@@ -626,8 +629,7 @@ class PlanarRecording:
                 device=device,
             )
         )
-        masses = np.asarray(model.weighted_inertias)
-        self.weighted = array(masses.reshape(-1, masses.shape[-1]), device)
+        self.weighted = point_grid.masses
 
     def jet_conversion(self, bindings):
         """Bind one reusable launch to the distinct designs in a batch.

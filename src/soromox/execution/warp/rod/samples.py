@@ -8,10 +8,13 @@ import warp as wp
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
 )
-from soromox.execution.warp.common.magnus import magnus_jacobian_action
+from soromox.execution.warp.common.magnus import (
+    magnus_increment,
+    magnus_jacobian_action,
+    magnus_weights,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
-    _ad_action,
     _adjoint_inverse_action,
     _exponential_transform,
     _forward_coefficients,
@@ -220,8 +223,7 @@ def write_sample_jacobian(
     coefficients = spatial_left_jacobian_coefficients(angle_sq)
     exponential_coefficients = _forward_coefficients(angle_sq)
     translation = _translation(omega, linear, exponential_coefficients)
-    alpha = ds * wp.float64(0.5)
-    commutator_coefficient = wp.sqrt(wp.float64(3.0)) * ds * ds / wp.float64(12.0)
+    alpha, commutator_coefficient = magnus_weights(ds)
     x1 = s_normalized_base + magnus_points[0] * width
     x2 = s_normalized_base + magnus_points[1] * width
     # Retained floating histories also contain the six base velocity columns.
@@ -563,10 +565,8 @@ def sample_cell_at(
         for row in range(SPATIAL_DIM):
             xi1[row] += data.link_reference_z1[reference_item, row]
             xi2[row] += data.link_reference_z2[reference_item, row]
-        commutator_coefficient = wp.sqrt(wp.float64(3.0)) * ds * ds / wp.float64(12.0)
-        magnus = ds * wp.float64(0.5) * (
-            xi1 + xi2
-        ) + commutator_coefficient * _ad_action(xi1, xi2)
+        alpha, commutator_coefficient = magnus_weights(ds)
+        magnus = magnus_increment(xi1, xi2, alpha, commutator_coefficient)
     relative = _exponential_transform(magnus)
     pose = base_pose * relative
     if column_start == 0 and data.poses.shape[3] > 0:

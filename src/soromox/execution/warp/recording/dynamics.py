@@ -53,6 +53,7 @@ from soromox.execution.warp.rod.cell import (
     parameterized_cell_column,
     parameterized_cell_terms_at,
 )
+from soromox.execution.warp.rod.operands import SpatialPointOperands
 from soromox.execution.warp.rod.strain import RodStrainData
 
 
@@ -646,7 +647,15 @@ class RecordedDynamics:
     Use RecordedDynamicsBatch for heterogeneous packed evaluation.
     """
 
-    def __init__(self, operands, *, device="cpu", floating=False, strain=None):
+    def __init__(
+        self,
+        operands,
+        *,
+        device="cpu",
+        floating=False,
+        strain=None,
+        point_operands: SpatialPointOperands | None = None,
+    ):
         """Prepare immutable model arrays and a single-rod launch schedule.
 
         Construct outside the Tape. Model conversion may read host/JAX arrays;
@@ -659,6 +668,7 @@ class RecordedDynamics:
                 evaluation.
             floating (bool): Whether operands and input states include a spatial floating base.
             strain: Native spatial strain terms or None for a fixed basis.
+            point_operands: Shared device constants for spatial PCS.
 
         Returns:
             result (None): Copies model constants to the device and caches workspace shapes.
@@ -706,21 +716,27 @@ class RecordedDynamics:
                 value = value.reshape(shape)
             dtype = wp.int32 if value.dtype.kind in "iu" else wp.float64
             self.arrays[name] = wp.array(value, dtype=dtype, device=self.device)
-        mass = np.asarray(operands.weighted_inertias)
-        self.points = mass.shape[1]
+        if point_operands is None:
+            mass = np.asarray(operands.weighted_inertias)
+            self.masses = wp.array(
+                mass.reshape((-1, mass.shape[-1])), dtype=wp.float64, device=self.device
+            )
+            self.gravity = wp.array(
+                np.asarray(
+                    operands.gravity_world if floating else operands.gravity_base
+                ),
+                dtype=wp.float64,
+                device=self.device,
+            )
+        else:
+            self.masses = point_operands.masses
+            self.gravity = point_operands.gravity
+        self.arrays["weighted_masses"] = self.masses
+        self.points = self.masses.shape[0] // self.segments
         # Full spatial inertia requires both triangles for parameter gradients.
         n = self.velocities
-        mass_entries = n * n if mass.shape[-1] == 36 else n * (n + 1) // 2
+        mass_entries = n * n if self.masses.shape[1] == 36 else n * (n + 1) // 2
         self.projection_count = mass_entries + 2 * n
-        self.masses = wp.array(
-            mass.reshape((-1, mass.shape[-1])), dtype=wp.float64, device=self.device
-        )
-        self.arrays["weighted_masses"] = self.masses
-        self.gravity = wp.array(
-            np.asarray(operands.gravity_world if floating else operands.gravity_base),
-            dtype=wp.float64,
-            device=self.device,
-        )
 
         self.strain = RodStrainData() if strain is None else strain
         self.cell_lanes = 1 if self.device.is_cpu else max(6, self.local)

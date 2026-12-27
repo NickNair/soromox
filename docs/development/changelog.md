@@ -18,11 +18,14 @@ Describe the delta from the last release, not intermediate development changes.
   with fixed or floating bases. Dynamics can combine the local derivatives
   with Jets. The inverse dynamics and acceleration JVPs can differentiate
   the full inertial force analytically for a fixed strain basis and fixed
-  physical parameters. They share state calculations across directions,
-  and the acceleration JVP reuses one mass matrix factorization per state
+  physical parameters. PlanarPCS and spatial PCS evaluate quadrature points
+  directly from each segment entrance and share point data across forward
+  and derivative operations. All three models share state calculations across
+  directions. The acceleration JVP reuses one mass matrix factorization per state
   ([#336](https://github.com/phi-lab-research/soromox/pull/336),
   [#339](https://github.com/phi-lab-research/soromox/pull/339),
-  [#346](https://github.com/phi-lab-research/soromox/pull/346)).
+  [#346](https://github.com/phi-lab-research/soromox/pull/346),
+  [#347](https://github.com/phi-lab-research/soromox/pull/347)).
 
 ### Changed
 

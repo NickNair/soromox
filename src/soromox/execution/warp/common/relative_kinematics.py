@@ -13,11 +13,14 @@ import warp as wp
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
 )
-from soromox.execution.warp.common.magnus import magnus_jacobian_action
+from soromox.execution.warp.common.magnus import (
+    magnus_increment,
+    magnus_jacobian_action,
+    magnus_weights,
+)
 from soromox.execution.warp.common.rotations import _quaternion_rotation_matrix
 from soromox.execution.warp.common.se3 import (
     Vec6d,
-    _ad_action,
     _exponential_transform,
     _left_action,
 )
@@ -219,9 +222,8 @@ def relative_kinematics_kernel(
                 b1[row] = basis1[segment, cell, row, lane - 1]
                 b2[row] = basis2[segment, cell, row, lane - 1]
         distance = distances[segment, cell]
-        alpha = distance * wp.float64(0.5)
-        beta = wp.sqrt(wp.float64(3.0)) * distance * distance / wp.float64(12.0)
-        increment = alpha * (xi1 + xi2) + beta * _ad_action(xi1, xi2)
+        alpha, beta = magnus_weights(distance)
+        increment = magnus_increment(xi1, xi2, alpha, beta)
         step = _exponential_transform(increment)
         if lane == 0:
             pose = pose @ step

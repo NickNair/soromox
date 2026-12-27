@@ -713,9 +713,12 @@ def recorded_dynamics_operands(
     indices = np.asarray(model.active_strain_indices)
     scales = np.asarray(model.active_strain_scales)
     reference = np.asarray(model.xi_ref).reshape(count, -1)
-    masses = np.asarray(model.weighted_inertias)
-    gravity = np.asarray(model.g if model.floating_base else model.gravity_base)
+    # Spatial recording can reuse the existing device arrays. Only the
+    # planar embedding needs a host copy to change the component layout.
+    masses = model.weighted_inertias
+    gravity = model.g if model.floating_base else model.gravity_base
     if model.is_planar:
+        masses = np.asarray(masses)
         reference, gravity = _spatial(reference), _spatial(gravity)
         if masses.shape[-1] == 3:
             masses = _spatial(masses)

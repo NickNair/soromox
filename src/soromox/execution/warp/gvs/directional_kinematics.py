@@ -8,10 +8,13 @@ import warp as wp
 from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
 )
-from soromox.execution.warp.common.magnus import magnus_jacobian_action
+from soromox.execution.warp.common.magnus import (
+    magnus_increment,
+    magnus_jacobian_action,
+    magnus_weights,
+)
 from soromox.execution.warp.common.se3 import (
     Vec6d,
-    _ad_action,
     _adjoint_inverse_action,
     _adjoint_inverse_transpose_action,
     _exponential_transform,
@@ -400,9 +403,8 @@ def gvs_pose_twist_samples_at(
         xi1[row] += link_reference_z1[reference_item, row]
         xi2[row] += link_reference_z2[reference_item, row]
         row += 1
-    alpha = ds * wp.float64(0.5)
-    coefficient = wp.sqrt(wp.float64(3.0)) * ds * ds / wp.float64(12.0)
-    magnus = alpha * (xi1 + xi2) + coefficient * _ad_action(xi1, xi2)
+    alpha, coefficient = magnus_weights(ds)
+    magnus = magnus_increment(xi1, xi2, alpha, coefficient)
     magnus_dot = magnus_jacobian_action(xi1, xi2, xid1, xid2, alpha, coefficient)
     pose = base_pose * _exponential_transform(magnus)
     omega = wp.vec3d(magnus[0], magnus[1], magnus[2])
@@ -736,9 +738,8 @@ def gvs_sample_vjp_at(
         xi1[row] += link_reference_z1[reference_item, row]
         xi2[row] += link_reference_z2[reference_item, row]
         row += 1
-    alpha = ds * wp.float64(0.5)
-    coefficient = wp.sqrt(wp.float64(3.0)) * ds * ds / wp.float64(12.0)
-    magnus = alpha * (xi1 + xi2) + coefficient * _ad_action(xi1, xi2)
+    alpha, coefficient = magnus_weights(ds)
+    magnus = magnus_increment(xi1, xi2, alpha, coefficient)
     pose = base_pose * _exponential_transform(magnus)
     omega = wp.vec3d(magnus[0], magnus[1], magnus[2])
     linear = wp.vec3d(magnus[3], magnus[4], magnus[5])

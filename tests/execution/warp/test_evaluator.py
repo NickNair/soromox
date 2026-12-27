@@ -1,5 +1,7 @@
 """Contracts shared by prepared native PCS and GVS operations."""
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -34,7 +36,10 @@ from soromox.execution.warp.rod.inverse_dynamics import (
     JetInverseDynamicsJVP,
     prepare_inertial_force_and_jvp,
 )
-from soromox.execution.warp.rod.operands import PlanarRodOperands
+from soromox.execution.warp.rod.operands import (
+    PlanarPointOperands,
+    SpatialPointOperands,
+)
 from soromox.systems import GVS, PCSStructure, PlanarPCSStructure
 
 from ._equivalence import inertial_directions, inertial_force_jvp
@@ -569,26 +574,119 @@ def test_prepared_jvp_bindings(request, factory, native_warp_device, monkeypatch
         )
 
 
-def test_planar_inertial_force_and_jvp_from_operands(native_warp_device):
-    """Run the SE(2) recurrence directly from arrays without a model or recorder."""
+@pytest.mark.parametrize("factory", ["make_planar_pcs_model", "make_pcs_model"])
+@pytest.mark.parametrize("floating", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+def test_pcs_point_operands(request, factory, floating, full, native_warp_device):
+    """Share authored arrays across independent plans without sharing output buffers.
+
+    Args:
+        request: Pytest request used to resolve the model fixture.
+        factory: Name of the planar or spatial PCS fixture.
+        floating: Whether to include a floating base.
+        full: Whether to supply full sectional inertia matrices.
+        native_warp_device: Device for the prepared plans.
+
+    Returns:
+        None. Checks lazy construction, shared inputs and independent outputs.
+    """
+    model = request.getfixturevalue(factory)("jax")
+    if full:
+        model = model.update_link_params(sectional_inertia=model.M_segments)
+    if floating:
+        model = type(model)(model.params, floating_base=True)
+    owner = WarpEvaluator(model, device=native_warp_device, batch_size=2)
+    dynamics = owner.dynamics()
+    grid = owner._point_grid
+    assert "derivative_operands" not in vars(grid)
+    assert "_recorders" not in vars(owner)
+    assert "_planar_recording" not in vars(owner)
+    first = dynamics.prepare_jvp().kernel
+    second = owner.dynamics().prepare_jvp().kernel
+    assert first.recorder is second.recorder
+    assert first.results[0].bias.ptr != second.results[0].bias.ptr
+    assert owner._point_grid is grid
+    points = grid.derivative_operands
+    assert isinstance(
+        points, PlanarPointOperands if model.is_planar else SpatialPointOperands
+    )
+    indices, scales, reference = grid.strain
+    assert points.points is grid.points
+    assert points.scales is scales
+    assert points.reference.ptr == reference.ptr
+    assert first.model.gravity.ptr == points.gravity.ptr == grid.gravity.ptr
+    if model.is_planar:
+        assert first.recorder.weighted is grid.masses
+        assert first.model.masses.ptr == points.masses.ptr
+        assert first.model.reference.ptr == reference.ptr
+        assert first.model.points.ptr == grid.points.ptr
+        assert first.model.scales.ptr == scales.ptr
+        assert (points.masses.ptr == grid.masses.ptr) == full
+        assert (points.indices is indices) == (not floating)
+        internal = indices.numpy()
+        expected = np.where(internal >= 0, internal + (3 if floating else 0), internal)
+        np.testing.assert_array_equal(first.model.indices.numpy(), expected)
+    else:
+        assert points.indices is indices
+        assert first.recorder.arrays["weighted_masses"] is points.masses is grid.masses
+        assert first.recorder.gravity is points.gravity
+
+
+@pytest.mark.parametrize("planar", [True, False], ids=["se2", "se3"])
+def test_inertial_force_and_jvp_from_operands(native_warp_device, planar):
+    """Run both PCS recurrences directly from arrays without a model or recorder.
+
+    Args:
+        native_warp_device: Device for the point arrays and kernel launches.
+        planar: Whether to exercise the planar recurrence.
+
+    Returns:
+        None. Checks the effort and its JVP against the effective mass of a point
+        load.
+    """
     device = native_warp_device
 
     def array(values, dtype=wp.float64):
+        """Copy the test data to the launch device.
+
+        Args:
+            values: Host values for the array.
+            dtype: Warp element type.
+
+        Returns:
+            A Warp array on the selected device.
+        """
         return wp.array(np.asarray(values), dtype=dtype, device=device)
 
     # A 2 kg mass halfway along a unit rod with a single extension coordinate.
     # The effective inertia is 2 * 0.5**2, independent of the extension.
-    operands = PlanarRodOperands(
-        num_velocities=1,
-        floating=False,
-        indices=array([[-1, 0, -1]], wp.int32),
-        scales=array([[0.0, 1.0, 0.0]]),
-        reference=array([[0.0, 1.0, 0.0]], wp.vec3d),
-        points=array([[0.5, 1.0]]),
-        masses=array(np.diag([0.0, 2.0, 2.0])[None, None], wp.mat33d),
-        gravity=array([[0.0, 0.0, 0.0]], wp.vec3d),
-        eps=array([1e-6, 1e-6]),
-    )
+    if planar:
+        operands = PlanarPointOperands(
+            num_velocities=1,
+            floating=False,
+            indices=array([[-1, 0, -1]], wp.int32),
+            scales=array([[0.0, 1.0, 0.0]]),
+            reference=array([[0.0, 1.0, 0.0]], wp.vec3d),
+            points=array([[0.5, 1.0]]),
+            masses=array(np.diag([0.0, 2.0, 2.0])[None, None], wp.mat33d),
+            gravity=array([[0.0, 0.0, 0.0]], wp.vec3d),
+            eps=array([1e-6, 1e-6]),
+        )
+    else:
+        operands = SpatialPointOperands(
+            num_velocities=1,
+            floating=False,
+            indices=array([[-1, -1, -1, 0, -1, -1]], wp.int32),
+            scales=array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]]),
+            reference=array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]]),
+            points=array([[0.5, 1.0]]),
+            masses=array([[0.0, 0.0, 0.0, 2.0, 2.0, 2.0]]),
+            gravity=array(np.zeros(6)),
+        )
+        # Missing masses or a second tip would break the point to row mapping.
+        invalid = replace(operands, masses=array(np.zeros((3, 6))))
+        with pytest.raises(ValueError, match="inertia per point"):
+            prepare_inertial_force_and_jvp(invalid, 1, device)
     launch = prepare_inertial_force_and_jvp(operands, 1, device, directions=2)
     q, v, a = array([[0.1]]), array([[0.0]]), array([[3.0]])
     dq, dv, da = array([[1.0], [0.0]]), array([[0.0], [0.0]]), array([[0.0], [2.0]])
@@ -596,6 +694,66 @@ def test_planar_inertial_force_and_jvp_from_operands(native_warp_device):
     launch(q, v, a, dq, dv, da, (force, dforce))
     assert_allclose(force.numpy(), [[1.5]])
     assert_allclose(dforce.numpy(), [[0.0], [1.0]])
+
+
+@pytest.mark.parametrize("factory", ["make_planar_pcs_model", "make_pcs_model"])
+@pytest.mark.parametrize("floating", [False, True])
+def test_inertial_force_jvp_coordinate_map(
+    request, factory, floating, native_warp_device
+):
+    """Reject missing, repeated and invalid columns before launching point kernels.
+
+    Args:
+        request: Pytest request used to resolve the model fixture.
+        factory: Name of the planar or spatial PCS fixture.
+        floating: Whether to include a floating base.
+        native_warp_device: Device for the point arrays.
+
+    Returns:
+        None. Checks that permutations are accepted and invalid maps raise ValueError.
+    """
+    model = request.getfixturevalue(factory)("jax")
+    if floating:
+        model = type(model)(model.params, floating_base=True)
+    device = native_warp_device
+    operands = pcs_launches.PCSPointGrid(model, device).derivative_operands
+    indices = operands.indices.numpy().copy()
+    flat = indices.ravel()
+    first, second = np.flatnonzero(flat >= 0)[:2]
+    start = 3 if floating and model.is_planar else 0
+
+    def prepare(mapping, dtype=wp.int32):
+        """Prepare an analytical launch with a replacement strain map.
+
+        Args:
+            mapping: Strain indices for each segment.
+            dtype: Warp element type for the indices.
+
+        Returns:
+            A prepared force and JVP launch for a valid map.
+        """
+        arrays = replace(
+            operands, indices=wp.array(mapping, dtype=dtype, device=device)
+        )
+        return prepare_inertial_force_and_jvp(arrays, 1, device)
+
+    # A permutation still covers every column, including for a floating base.
+    flat[first], flat[second] = flat[second], flat[first]
+    prepare(indices)
+    with pytest.raises(ValueError, match="strain indices per segment"):
+        prepare(indices[:, :-1])
+    with pytest.raises(ValueError, match="INT32"):
+        prepare(indices, wp.int64)
+
+    invalid = [-1, flat[second], -2, start + model.num_internal_dofs]
+    if start:
+        invalid.append(0)  # Planar base columns belong to the root wrench.
+    for index in invalid:
+        flat[first] = index
+        with pytest.raises(
+            ValueError, match="each internal velocity index exactly once"
+        ):
+            prepare(indices)
 
 
 def test_inertial_force_jvp_launch_contract(fixed_basis_rod, native_warp_device):

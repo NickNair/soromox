@@ -157,6 +157,18 @@ fixed strain basis and fixed physical parameters, pass
 This works with fixed and floating bases. For a floating spatial base,
 include all four quaternion components in `dq`.
 
+For PlanarPCS and spatial PCS, strain is constant along each segment. The
+analytical JVP evaluates each quadrature point directly from the motion at
+the segment entrance. Only the segment tips propagate motion to the next
+segment. GVS integrates strain in order through the cells of each segment.
+Both approaches share the state calculations across all requested directions.
+
+Reuse a single `WarpEvaluator` for operations on the same PCS model. It
+prepares the point arrays once and shares compatible data across forward
+dynamics, analytical JVPs, Jets and reverse mode. Each prepared operation
+owns its output buffers and workspace. Prepare separate operations for
+concurrent calls.
+
 ## Batch worlds and directions
 
 Pass a single design to share it across worlds, or one design per world.

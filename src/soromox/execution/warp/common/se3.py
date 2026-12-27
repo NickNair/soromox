@@ -16,6 +16,8 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
 from soromox.execution.warp.common.so3 import _rotation_entry
 
 
+# Warp provides wp.vec3d for planar twists. Its generic vector family has
+# no wp.vec6d, so share this FP64 type across spatial kernels and buffers.
 Vec6d = wp.types.vector(length=6, dtype=wp.float64)
 SPATIAL_DIM = 6
 

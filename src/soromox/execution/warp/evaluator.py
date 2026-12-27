@@ -253,6 +253,15 @@ class WarpEvaluator:
         return True
 
     @cached_property
+    def _point_grid(self):
+        """Prepare the PCS quadrature grid once per evaluator.
+
+        Returns:
+            Device arrays shared by forward dynamics and derivative plans.
+        """
+        return pcs_launches.PCSPointGrid(self.model, self.device)
+
+    @cached_property
     def _planar_recording(self):
         """Prepare native planar recursion for dense fixed or floating rods.
 
@@ -261,7 +270,9 @@ class WarpEvaluator:
         """
         if self._rods or self._is_gvs or not self.model.is_planar:
             return None
-        return pcs_recording.PlanarRecording(self.model, self.device)
+        return pcs_recording.PlanarRecording(
+            self.model, self.device, point_grid=self._point_grid
+        )
 
     @cached_property
     def _recorders(self) -> tuple[RecordedDynamics, ...]:
@@ -272,7 +283,15 @@ class WarpEvaluator:
         """
         if self._rods:
             return tuple(r._recorders[0] for r in self._rods)
-        recorder = self._recording.dynamics(self.model, self.device)
+        if self._is_gvs or self.model.is_planar:
+            # The spatial recording of a planar rod embeds it in SE(3).
+            recorder = self._recording.dynamics(self.model, self.device)
+        else:
+            recorder = pcs_recording.dynamics(
+                self.model,
+                self.device,
+                point_operands=self._point_grid.derivative_operands,
+            )
         return (recorder,) * self.batch_size
 
     def _parameters(self, parameters):
@@ -433,7 +452,34 @@ class DynamicsEvaluator:
         self._matrix = (*self._v, model.num_velocities)
         self._planar_base = model.is_planar and model.floating_base
         if not packed:
-            self._launch = owner._launches.dynamics(model, n, owner.device)
+            if owner._is_gvs:
+                self._launch = gvs_launches.dynamics(model, n, owner.device)
+            else:
+                self._launch = pcs_launches.dynamics(
+                    model, n, owner.device, point_grid=owner._point_grid
+                )
+
+    def _prepare_inertial_force_and_jvp(self, *, directions):
+        """Prepare the analytical inertial force recurrence for this rod.
+
+        Args:
+            directions: Number of consecutive seed rows per state.
+
+        Returns:
+            A callable that writes the inertial force and its JVP using a private
+            workspace.
+        """
+        owner = self.owner
+        if owner._is_gvs:
+            return gvs_launches.inertial_force_and_jvp(
+                owner.model, owner.batch_size, owner.device, directions=directions
+            )
+        return inverse_dynamics.prepare_inertial_force_and_jvp(
+            owner._point_grid.derivative_operands,
+            owner.batch_size,
+            owner.device,
+            directions=directions,
+        )
 
     @cached_property
     def _input_views(self):
