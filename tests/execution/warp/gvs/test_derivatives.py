@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -24,7 +26,9 @@ from soromox.execution.warp.gvs.operands import (
     GVSOperands,
     dynamics_operands,
 )
+from soromox.execution.warp.pcs.prepared_launches import PCSPointGrid
 from soromox.execution.warp.rod.inverse_dynamics import prepare_inertial_force_and_jvp
+from soromox.execution.warp.rod.operands import PlanarCellOperands
 from soromox.systems import GVS, FixedBasisStrainParameterization, GVSSegment, JointSpec
 
 from .._equivalence import (
@@ -598,3 +602,244 @@ def test_inertial_force_and_jvp_reject_unsupported_models(
     operands = dynamics_operands(model, device)
     with pytest.raises(NotImplementedError, match="fixed strain basis"):
         prepare_inertial_force_and_jvp(operands, 1, device)
+
+
+def _planar_cell_force(q, v, a, lengths, reference, basis, offsets, weights, gravity):
+    """Compute generalized effort from world accelerations of the mass centers.
+
+    Args:
+        q: Configuration with an optional leading planar pose.
+        v: Configuration velocity.
+        a: Configuration acceleration.
+        lengths: Physical lengths of the integration cells.
+        reference: Two planar reference strains per cell.
+        basis: Two sampled basis matrices per cell.
+        offsets: Mass center offsets in cell exit frames.
+        weights: Central moment of inertia and two mass entries per cell.
+        gravity: Angular and linear gravity in world axes.
+
+    Returns:
+        Generalized inertial force obtained by virtual work in world coordinates.
+    """
+
+    def centers(x):
+        """Compose cell rotations and translations to locate each mass center.
+
+        Args:
+            x: Configuration in the same order as q.
+
+        Returns:
+            World angle and mass center coordinates for each cell.
+        """
+        internal = basis.shape[2]
+        pose = x[:3] if x.size > internal else jnp.zeros(3)
+        samples = reference + jnp.einsum("cski,k->csi", basis, x[x.size - internal :])
+        left, right = samples[:, 0], samples[:, 1]
+        # The linear part of the matrix commutator is J (w1 u2 - w2 u1).
+        diff = left[:, :1] * right[:, 1:] - right[:, :1] * left[:, 1:]
+        cross = jnp.stack((jnp.zeros_like(diff[:, 0]), -diff[:, 1], diff[:, 0]), axis=1)
+        omega = (
+            lengths[:, None] * (left + right) / 2
+            + jnp.sqrt(3.0) * lengths[:, None] ** 2 * cross / 12
+        )
+        angle = omega[:, 0]
+        sinc = jnp.sinc(angle / jnp.pi)
+        cosc = 0.5 * angle * jnp.sinc(angle / (2 * jnp.pi)) ** 2
+        translation = jnp.stack(
+            (
+                sinc * omega[:, 1] - cosc * omega[:, 2],
+                cosc * omega[:, 1] + sinc * omega[:, 2],
+            ),
+            axis=1,
+        )
+        angles = pose[0] + jnp.cumsum(angle)
+        start = angles - angle
+        pieces = jnp.stack(
+            (
+                jnp.cos(start) * translation[:, 0] - jnp.sin(start) * translation[:, 1],
+                jnp.sin(start) * translation[:, 0] + jnp.cos(start) * translation[:, 1],
+            ),
+            axis=1,
+        )
+        tip = pose[1:] + jnp.cumsum(pieces, axis=0)
+        return jnp.stack(
+            (
+                angles,
+                tip[:, 0]
+                + jnp.cos(angles) * offsets[:, 0]
+                - jnp.sin(angles) * offsets[:, 1],
+                tip[:, 1]
+                + jnp.sin(angles) * offsets[:, 0]
+                + jnp.cos(angles) * offsets[:, 1],
+            ),
+            axis=1,
+        )
+
+    jacobian, rate = jax.jvp(jax.jacfwd(centers), (q,), (v,))
+    acceleration = jacobian @ a + rate @ v
+    return jnp.einsum("cij,ci->j", jacobian, weights * (acceleration - gravity))
+
+
+@pytest.mark.parametrize(
+    "floating,directions,internal",
+    [(False, 1, 4), (True, 1, 4), (False, 3, 4), (True, 3, 4), (True, 3, 0)],
+)
+def test_planar_cell_force_and_jvp(native_warp_device, floating, directions, internal):
+    """Check ordered GVS cells against a JAX mass center reference.
+
+    Args:
+        native_warp_device: CPU or CUDA device for the Warp launches.
+        floating: Include a moving base with world velocities.
+        directions: Seeds per state, including the fused CUDA case.
+        internal: Number of shape coordinates, zero for a rigid floating rod.
+
+    Returns:
+        None. Checks both the force and its JVP for two independent states.
+    """
+    rng = np.random.default_rng(127)
+    lengths = np.array([0.07, 0.13, 0.12])
+    reference = rng.normal(0.0, 0.2, (3, 2, 3))
+    reference[:, :, 1] += 1.0
+    basis = rng.normal(size=(3, 2, internal, 3))
+    # A massless interior interval still moves the last mass.
+    weights = np.array([[0.03, 0.7, 0.7], [0.0, 0.0, 0.0], [0.04, 1.1, 1.1]])
+    offsets = rng.normal(0.0, 0.04, (3, 2)) if floating else np.zeros((3, 2))
+    maps = np.tile(np.eye(3), (3, 1, 1))
+    maps[:, 1, 0] = -offsets[:, 1]
+    maps[:, 2, 0] = offsets[:, 0]
+    masses = maps.transpose(0, 2, 1) @ (weights[:, :, None] * maps)
+    gravity = np.array([0.0, 0.2, -9.81])
+    nv = internal + 3 * int(floating)
+    device = native_warp_device
+
+    def array(values, dtype=wp.float64):
+        """Copy reference inputs to the launch device.
+
+        Args:
+            values: Host array.
+            dtype: Warp element type.
+
+        Returns:
+            Device array with the requested dtype.
+        """
+        return wp.array(values, dtype=dtype, device=device)
+
+    operands = PlanarCellOperands(
+        num_velocities=nv,
+        floating=floating,
+        lengths=array(lengths),
+        reference=array(reference, wp.vec3d),
+        basis=array(basis, wp.vec3d),
+        weighted_inertias=array(masses.reshape(3, 9) if floating else weights),
+        gravity=array(gravity[None], wp.vec3d),
+    )
+    launch = prepare_inertial_force_and_jvp(operands, 2, device, directions=directions)
+    qva = rng.normal(size=(3, 2, nv))
+    seeds = rng.normal(size=(3, 2 * directions, nv))
+    outputs = (
+        wp.empty((2, nv), dtype=wp.float64, device=device),
+        wp.empty((2 * directions, nv), dtype=wp.float64, device=device),
+    )
+    launch(*map(array, qva), *map(array, seeds), outputs)
+
+    def reference_jvp(state, seed):
+        """Differentiate the world force with JAX.
+
+        Args:
+            state: One configuration, velocity and acceleration.
+            seed: Their variations.
+
+        Returns:
+            Force and its variation.
+        """
+        return jax.jvp(
+            lambda x: _planar_cell_force(
+                *x, lengths, reference, basis, offsets, weights, gravity
+            ),
+            (state,),
+            (seed,),
+        )
+
+    expected, dexpected = jax.vmap(reference_jvp)(
+        np.repeat(qva.transpose(1, 0, 2), directions, axis=0), seeds.transpose(1, 0, 2)
+    )
+    assert_allclose(outputs[0].numpy(), expected[::directions], rtol=2e-10, atol=2e-11)
+    assert_allclose(outputs[1].numpy(), dexpected, rtol=2e-10, atol=2e-11)
+
+
+@pytest.mark.parametrize("floating", [False, True])
+def test_planar_cells_match_pcs(make_planar_pcs_model, native_warp_device, floating):
+    """Compare constant strain cells with the direct PlanarPCS point recurrence.
+
+    Args:
+        make_planar_pcs_model: Planar model fixture with two segments.
+        native_warp_device: CPU or CUDA device.
+        floating: Include a moving base.
+
+    Returns:
+        None. Checks all force derivatives at zero curvature and a bent state.
+    """
+    model = make_planar_pcs_model("jax")
+    if floating:
+        model = type(model)(model.params, floating_base=True)
+    device = native_warp_device
+    points = PCSPointGrid(model, device).derivative_operands
+    locations = points.points.numpy()
+    segments, count = locations.shape
+    lengths = np.diff(locations, axis=1, prepend=0.0).ravel()
+    # Integrate between successive quadrature points. A terminal cell with
+    # no inertia carries the entrance frame into the following segment.
+    masses = np.zeros((segments, count, 3, 3))
+    masses[:, : points.masses.shape[1]] = points.masses.numpy()
+    nv = model.num_velocities
+    base = 3 if floating else 0
+    basis = np.zeros((segments, count, 2, nv - base, 3))
+    indices = points.indices.numpy()
+    scales = points.scales.numpy()
+    for segment, i in zip(*np.nonzero(indices >= 0), strict=True):
+        basis[segment, :, :, indices[segment, i] - base, i] = scales[segment, i]
+    reference = np.repeat(points.reference.numpy(), 2 * count, axis=0)
+    cells = PlanarCellOperands(
+        num_velocities=nv,
+        floating=floating,
+        lengths=wp.array(lengths, dtype=wp.float64, device=device),
+        reference=wp.array(reference.reshape(-1, 2, 3), dtype=wp.vec3d, device=device),
+        basis=wp.array(
+            basis.reshape(-1, 2, nv - base, 3), dtype=wp.vec3d, device=device
+        ),
+        weighted_inertias=wp.array(
+            masses.reshape(-1, 9), dtype=wp.float64, device=device
+        ),
+        gravity=points.gravity,
+    )
+    directions = 3 * nv
+    plans = [
+        prepare_inertial_force_and_jvp(op, 1, device, directions=directions)
+        for op in (points, cells)
+    ]
+    rng = np.random.default_rng(261)
+    for straight in (True, False):
+        state = rng.normal(size=(3, 1, nv))
+        if straight:
+            state[0, :, base:] = 0.0
+        seeds = np.split(np.eye(directions), 3, axis=1)
+        inputs = [
+            wp.array(x, dtype=wp.float64, device=device) for x in (*state, *seeds)
+        ]
+        results = []
+        for launch in plans:
+            outputs = wp.empty_like(inputs[0]), wp.empty_like(inputs[3])
+            launch(*inputs, outputs)
+            results.append(tuple(x.numpy().copy() for x in outputs))
+        for expected, actual in zip(*results, strict=True):
+            assert_allclose(actual, expected, rtol=2e-10, atol=2e-11)
+
+    invalid = replace(cells, lengths=wp.zeros_like(cells.lengths))
+    with pytest.raises(ValueError, match="finite and positive"):
+        prepare_inertial_force_and_jvp(invalid, 1, device)
+    with pytest.raises(ValueError, match="basis"):
+        prepare_inertial_force_and_jvp(replace(cells, num_velocities=nv + 1), 1, device)
+    with pytest.raises(ValueError, match="weighted_inertias"):
+        prepare_inertial_force_and_jvp(
+            replace(cells, weighted_inertias=cells.lengths), 1, device
+        )

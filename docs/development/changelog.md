@@ -26,6 +26,9 @@ Describe the delta from the last release, not intermediate development changes.
   [#339](https://github.com/phi-lab-research/soromox/pull/339),
   [#346](https://github.com/phi-lab-research/soromox/pull/346),
   [#347](https://github.com/phi-lab-research/soromox/pull/347)).
+- Warp can evaluate the inertial force and its analytical JVP for a
+  [planar GVS cell grid](../api/execution/warp/index.md#differentiate-products-and-solves)
+  with a fixed or floating base ([#358](https://github.com/phi-lab-research/soromox/pull/358)).
 
 ### Changed
 
@@ -47,8 +50,9 @@ Describe the delta from the last release, not intermediate development changes.
   ([#339](https://github.com/phi-lab-research/soromox/pull/339),
   [#346](https://github.com/phi-lab-research/soromox/pull/346)).
 - In `soromox.execution.warp.rod.operands`, replace `RodOperands` with
-  `SpatialRodOperands` and `FloatingRodOperands` with `FloatingSpatialRodOperands`
-  ([#339](https://github.com/phi-lab-research/soromox/pull/339)).
+  `SpatialCellOperands` and `FloatingRodOperands` with `FloatingSpatialCellOperands`
+  ([#339](https://github.com/phi-lab-research/soromox/pull/339),
+  [#358](https://github.com/phi-lab-research/soromox/pull/358)).
 - Custom Warp kernels should import `SpatialRodJetData` from
   `soromox.execution.warp.rod.jets` in place of `RodJetData`. For spatial
   sampling, replace `rod.samples._DirectionalSamples` with

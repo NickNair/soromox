@@ -47,7 +47,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
 from soromox.execution.warp.common.planar_inertia import planar_momentum_components
 from soromox.execution.warp.common.se2 import (
     _inverse_adjoint,
-    _load_planar_vector,
     _planar_spin,
     _rotate_planar_vector,
     _small_adjoint,
@@ -55,6 +54,7 @@ from soromox.execution.warp.common.se2 import (
 
 from ...operands import PlanarPointOperands
 from ..common import direction_rows, prepare_launch, validate_point_indices
+from ..planar_motion import root_state, root_state_direction
 
 wp.set_module_options({"enable_backward": False})
 
@@ -507,15 +507,7 @@ def planar_inertial_state_entrance_sweep_at(
         None. Writes ``entrance_motion``.
     """
     count = data.points.shape[1]
-    velocity = wp.vec3d()
-    acceleration = -data.gravity[0]
-    if data.floating:
-        theta = data.q[state, 0]
-        velocity = _rotate_planar_vector(-theta, _load_planar_vector(data.v, state))
-        rotated = _rotate_planar_vector(
-            -theta, _load_planar_vector(data.a, state) - data.gravity[0]
-        )
-        acceleration = rotated - _planar_spin(velocity[0], velocity)
+    velocity, acceleration = root_state(data, state)
     for segment in range(data.points.shape[0]):
         data.entrance_motion[state, segment, 0] = velocity
         data.entrance_motion[state, segment, 1] = acceleration
@@ -629,25 +621,13 @@ def planar_inertial_direction_entrance_sweep_at(
     """
     count = data.points.shape[1]
     state = row // _directions(data)
-    # A fixed base has no motion variation.
-    velocity_direction = wp.vec3d()
-    acceleration_direction = wp.vec3d()
-    if data.floating:
-        theta = data.q[state, 0]
-        angle = data.dq[row, 0]
-        velocity = data.entrance_motion[state, 0, 0]
-        rotated = data.entrance_motion[state, 0, 1] + _planar_spin(
-            velocity[0], velocity
-        )
-        velocity_direction = _rotate_planar_vector(
-            -theta, _load_planar_vector(data.dv, row)
-        ) - _planar_spin(angle, velocity)
-        acceleration_direction = (
-            _rotate_planar_vector(-theta, _load_planar_vector(data.da, row))
-            - _planar_spin(angle, rotated)
-            - _planar_spin(velocity_direction[0], velocity)
-            - _planar_spin(velocity[0], velocity_direction)
-        )
+    velocity_direction, acceleration_direction = root_state_direction(
+        data,
+        state,
+        row,
+        data.entrance_motion[state, 0, 0],
+        data.entrance_motion[state, 0, 1],
+    )
     for segment in range(data.points.shape[0]):
         data.entrance_directions[row, segment, 0] = velocity_direction
         data.entrance_directions[row, segment, 1] = acceleration_direction

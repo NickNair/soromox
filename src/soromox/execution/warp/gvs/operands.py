@@ -12,9 +12,9 @@ from jax import Array
 from soromox.execution.types import GVSStrainOperands
 from soromox.execution.warp.config import gvs_block_dim
 from soromox.execution.warp.rod.operands import (
-    FloatingSpatialRodOperands,
+    FloatingSpatialCellOperands,
     RodKinematicsOperands,
-    SpatialRodOperands,
+    SpatialCellOperands,
 )
 
 
@@ -91,7 +91,7 @@ def _link_constant_strain(model: GVSOperandSource) -> Array:
     return jnp.all(~active | (model.basis_order_params == 0), axis=1).astype(jnp.int32)
 
 
-class GVSOperands(SpatialRodOperands):
+class GVSOperands(SpatialCellOperands):
     """Minimal shape-generic data passed to the GVS Warp executor.
 
     Static fields determine launch and output shapes and therefore participate
@@ -178,7 +178,7 @@ class GVSOperands(SpatialRodOperands):
         )
 
 
-class GVSFloatingOperands(FloatingSpatialRodOperands):
+class GVSFloatingOperands(FloatingSpatialCellOperands):
     """Runtime data for a statically augmented floating GVS Warp pipeline.
 
     Local joint and link operands are shared with :class:`GVSOperands`.

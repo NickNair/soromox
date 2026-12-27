@@ -11,9 +11,9 @@ from jax import Array
 
 from soromox.execution.config import PCSBackendParams
 from soromox.execution.warp.rod.operands import (
-    FloatingSpatialRodOperands,
+    FloatingSpatialCellOperands,
     RodKinematicsOperands,
-    SpatialRodOperands,
+    SpatialCellOperands,
 )
 
 
@@ -696,7 +696,7 @@ def _cell_endpoints(model):
 
 def recorded_dynamics_operands(
     model, device
-) -> SpatialRodOperands | FloatingSpatialRodOperands:
+) -> SpatialCellOperands | FloatingSpatialCellOperands:
     """Build the shared spatial recording operands from the PCS quadrature grid.
 
     Args:
@@ -704,7 +704,7 @@ def recorded_dynamics_operands(
         device: Target Warp device. The constant strain grid is device independent.
 
     Returns:
-        Spatial rod operands with one constant basis per active strain.
+        Spatial cell operands with one constant basis per active strain.
     """
     count, dofs = model.num_segments, model.num_internal_dofs
     lengths = np.asarray(model.L)
@@ -766,13 +766,13 @@ def recorded_dynamics_operands(
         "weighted_inertias": masses,
     }
     if model.floating_base:
-        return FloatingSpatialRodOperands(
+        return FloatingSpatialCellOperands(
             **common,
             num_internal_dofs=dofs,
             num_velocities=dofs + 6,
             gravity_world=gravity,
         )
-    return SpatialRodOperands(**common, num_dofs=dofs, gravity_base=gravity)
+    return SpatialCellOperands(**common, num_dofs=dofs, gravity_base=gravity)
 
 
 def recorded_kinematics_operands(model) -> RodKinematicsOperands:

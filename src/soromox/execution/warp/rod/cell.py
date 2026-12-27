@@ -10,10 +10,9 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_derivatives,
 )
 from soromox.execution.warp.common.magnus import (
-    magnus_increment,
     magnus_jacobian_action,
+    magnus_kinematics,
     magnus_node,
-    magnus_weights,
 )
 from soromox.execution.warp.common.se3 import (
     _ad_action,
@@ -178,14 +177,9 @@ def cell_kinematics_from_samples(
     Returns:
         Prepared native cell geometry, tangent coefficients, and velocity operands.
     """
-    alpha, commutator_coefficient = magnus_weights(length * width)
-    magnus = length * width * xi1
-    magnus_dot = length * width * xid1
-    if constant_strain == 0:
-        magnus = magnus_increment(xi1, xi2, alpha, commutator_coefficient)
-        magnus_dot = magnus_jacobian_action(
-            xi1, xi2, xid1, xid2, alpha, commutator_coefficient
-        )
+    magnus, magnus_dot, alpha, commutator_coefficient = magnus_kinematics(
+        xi1, xi2, xid1, xid2, length * width, constant_strain
+    )
     angle_sq = magnus[0] * magnus[0] + magnus[1] * magnus[1] + magnus[2] * magnus[2]
     coefficients = spatial_left_jacobian_coefficients(angle_sq)
     omega = wp.vec3d(magnus[0], magnus[1], magnus[2])

@@ -3,18 +3,21 @@
 from collections.abc import Callable
 
 from ..operands import (
-    FloatingSpatialRodOperands,
+    FloatingSpatialCellOperands,
+    PlanarCellOperands,
     PlanarPointOperands,
+    SpatialCellOperands,
     SpatialPointOperands,
-    SpatialRodOperands,
 )
+from .gvs import planar as planar_cells
 from .gvs import spatial as spatial_cells
 from .jvp import (
     AnalyticalInverseDynamicsJVP,
     JetInverseDynamicsJVP,
     prepare_inverse_dynamics_jvp,
 )
-from .pcs import planar, spatial
+from .pcs import planar as planar_points
+from .pcs import spatial as spatial_points
 
 __all__ = [
     "AnalyticalInverseDynamicsJVP",
@@ -27,8 +30,9 @@ __all__ = [
 def prepare_inertial_force_and_jvp(
     operands: PlanarPointOperands
     | SpatialPointOperands
-    | SpatialRodOperands
-    | FloatingSpatialRodOperands,
+    | PlanarCellOperands
+    | SpatialCellOperands
+    | FloatingSpatialCellOperands,
     batch_size: int,
     device,
     *,
@@ -37,7 +41,7 @@ def prepare_inertial_force_and_jvp(
     """Select the point or cell recurrence and geometry once when preparing a launch.
 
     Args:
-        operands: Planar or spatial rod data supplied by the model adapter.
+        operands: Planar or spatial point or cell data.
         batch_size: Number of states.
         device: Target Warp device.
         directions: Consecutive direction rows per state.
@@ -46,14 +50,18 @@ def prepare_inertial_force_and_jvp(
         Launch accepting q, v, a, dq, dv, da and a pair of output arrays.
     """
     if isinstance(operands, PlanarPointOperands):
-        return planar.prepare_inertial_force_and_jvp(
+        return planar_points.prepare_inertial_force_and_jvp(
             operands, batch_size, device, directions=directions
         )
     if isinstance(operands, SpatialPointOperands):
-        return spatial.prepare_inertial_force_and_jvp(
+        return spatial_points.prepare_inertial_force_and_jvp(
             operands, batch_size, device, directions=directions
         )
-    if isinstance(operands, (SpatialRodOperands, FloatingSpatialRodOperands)):
+    if isinstance(operands, PlanarCellOperands):
+        return planar_cells.prepare_inertial_force_and_jvp(
+            operands, batch_size, device, directions=directions
+        )
+    if isinstance(operands, (SpatialCellOperands, FloatingSpatialCellOperands)):
         return spatial_cells.prepare_inertial_force_and_jvp(
             operands, batch_size, device, directions=directions
         )

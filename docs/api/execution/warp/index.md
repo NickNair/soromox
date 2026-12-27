@@ -163,6 +163,12 @@ the segment entrance. Only the segment tips propagate motion to the next
 segment. GVS integrates strain in order through the cells of each segment.
 Both approaches share the state calculations across all requested directions.
 
+For a planar GVS grid with a fixed or floating base, pass `PlanarCellOperands`
+directly to `prepare_inertial_force_and_jvp`. Supply the reference strain and
+fixed basis at both Gauss points of each cell and the weighted inertia at its
+exit. The prepared launch writes the inertial force and its analytical JVP
+to the two output arrays you supply.
+
 Reuse a single `WarpEvaluator` for operations on the same PCS model. It
 prepares the point arrays once and shares compatible data across forward
 dynamics, analytical JVPs, Jets and reverse mode. Each prepared operation

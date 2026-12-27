@@ -661,7 +661,7 @@ class RecordedDynamics:
         evaluation uses Warp only.
 
         Args:
-            operands (SpatialRodOperands | FloatingSpatialRodOperands): Spatial
+            operands (SpatialCellOperands | FloatingSpatialCellOperands): Spatial
                 model arrays for a fixed or floating base.
             device (str | wp.Device): Warp device or device alias for copied constants and recorded
                 evaluation.
