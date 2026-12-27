@@ -691,12 +691,12 @@ def test_derivative_method_survives_design_binding(
 @pytest.mark.parametrize("floating", [False, True], ids=["fixed", "floating"])
 @pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 def test_acceleration_jvp_rows_match_single_solves(
-    request, family, floating, native_warp_device
+    make_rod_model, family, floating, native_warp_device
 ):
     """Solve each physical direction of a batch alone and compare its row.
 
     Args:
-        request: Fixture provider.
+        make_rod_model: Reference rod factory for all four families.
         family: Rod topology.
         floating: Whether the rod has a free base.
         native_warp_device: CPU or CUDA device.
@@ -705,15 +705,7 @@ def test_acceleration_jvp_rows_match_single_solves(
         None. The first direction of every state reuses the primal sweep, so
         each row must read its own physical Jets.
     """
-    factory = request.getfixturevalue(f"make_{family}_model")
-    if family == "gvs":
-        model = factory("jax", floating_base=floating, fixed_mount=floating)
-    elif family == "planar_gvs":
-        model = factory("jax", floating_base=floating)
-    else:
-        model = factory("jax")
-        if floating:
-            model = type(model)(model.params, floating_base=True)
+    model = make_rod_model(family, floating_base=floating, fixed_mount=floating)
     device = native_warp_device
     batch_size, directions = 2, 3
     rng = np.random.default_rng(47)

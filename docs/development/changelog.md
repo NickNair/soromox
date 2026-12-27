@@ -103,9 +103,8 @@ Describe the delta from the last release, not intermediate development changes.
 - Warp sampling JVPs retain physical Jet buffers across CUDA graph replays,
   including batches that mix designed rods with model defaults
   ([#366](https://github.com/phi-lab-research/soromox/pull/366)).
-- The Warp Jet acceleration JVP of PlanarPCS now uses the physical directions
-  of each state's first direction. With several states and directions, it
-  previously read the physical Jets of another row
+- Fixed incorrect PlanarPCS acceleration JVPs when batching multiple states
+  with distinct physical parameter directions in Warp Jets
   ([#374](https://github.com/phi-lab-research/soromox/pull/374)).
 
 ### Documentation

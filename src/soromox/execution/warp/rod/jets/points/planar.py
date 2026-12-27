@@ -483,12 +483,12 @@ def _project(
     """
     slot, environment = wp.tid()
     environment = _projection_row(environment, remaining)
-    model = model_at(models, environment * (q.shape[0] // parent.shape[0]))
+    row = environment * (q.shape[0] // parent.shape[0])
+    model = model_at(models, row)
     if not entrances:
         _outward_sweep(
             slot, environment, model, q, v, action, operators, entrances, parent, local
         )
-    row = environment * (q.shape[0] // parent.shape[0])
     column = slot + v.shape[1] + 2 - parent.shape[2]
     count = model.indices.shape[0]
     last = model.points.shape[1] - 1
