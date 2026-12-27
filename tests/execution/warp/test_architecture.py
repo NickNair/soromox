@@ -729,11 +729,14 @@ def test_warp_model_import_boundaries() -> None:
     assert not violations, "\n".join(violations)
 
 
-def test_spatial_cell_operands() -> None:
-    """GVS and recorded PCS share one spatial cell layout for either base."""
+def test_cell_operands() -> None:
+    """Keep the cell constructor fields and their order consistent across geometries."""
     from soromox.execution.warp.gvs.operands import GVSOperands
     from soromox.execution.warp.rod import operands
 
+    planar = inspect.signature(operands.PlanarCellOperands)
+    spatial = inspect.signature(operands.SpatialCellOperands)
+    assert tuple(planar.parameters) == tuple(spatial.parameters)
     assert issubclass(GVSOperands, operands.SpatialCellOperands)
     assert not hasattr(operands, "FloatingSpatialCellOperands")
     assert not hasattr(operands, "RodOperands")

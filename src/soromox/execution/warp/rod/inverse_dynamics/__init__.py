@@ -36,7 +36,7 @@ def prepare_inertial_force_and_jvp(
     *,
     directions: int = 1,
 ) -> Callable[..., None]:
-    """Select the point or cell recurrence and geometry once when preparing a launch.
+    """Prepare a launch for the inertial force and its analytical JVP.
 
     Args:
         operands: Planar or spatial point or cell data.
@@ -45,7 +45,9 @@ def prepare_inertial_force_and_jvp(
         directions: Consecutive direction rows per state.
 
     Returns:
-        Launch accepting q, v, a, dq, dv, da and a pair of output arrays.
+        A callable ``launch(q, v, a, dq, dv, da, (force, dforce))`` that writes
+        one force row per state and one JVP row per direction into the supplied
+        output arrays.
     """
     if isinstance(operands, PlanarPointOperands):
         return planar_points.prepare_inertial_force_and_jvp(

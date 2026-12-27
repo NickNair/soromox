@@ -26,6 +26,8 @@ per state. Each thread then owns both the value and its variation.
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import cache
+from typing import NamedTuple
 
 import numpy as np
 import warp as wp
@@ -40,6 +42,7 @@ from soromox.execution.warp.common.magnus import magnus_acceleration
 from soromox.execution.warp.common.motion_subspace.se3 import (
     local_motion_directional_derivatives,
 )
+from soromox.execution.warp.common.spatial import _load_spatial_vector
 from soromox.execution.warp.rod.cell import (
     _ALPHA,
     _COMMUTATOR,
@@ -50,6 +53,7 @@ from soromox.execution.warp.rod.cell import (
     _XID1,
     _XID2,
     _dynamic_strain_rate,
+    cell_kinematics_from_samples,
     evaluate_cell_kinematics,
 )
 from soromox.execution.warp.rod.operands import SpatialCellOperands
@@ -93,10 +97,10 @@ class SpatialInertialForceAndJVPData:
         joint_reference: Reference joint strains, shape ``(S, 6)``.
         joint_local_to_global: Joint coordinate map, shape ``(S, W)``.
         link_local_to_global: Link coordinate map, shape ``(S, W)``.
-        link_basis_rows: Spatial row of every sparse link basis column.
-        link_basis_z1: Sparse link basis values at the first Magnus nodes,
-            shape ``(S * C, W)``.
-        link_basis_z2: Sparse link basis values at the second Magnus nodes.
+        link_basis_rows: Strain component per sparse column. Unused for dense bases.
+        link_basis_z1: First Gauss samples, shape ``(S * C, W)`` for sparse
+            columns or ``(S * C * W, 6)`` for dense columns.
+        link_basis_z2: Second Gauss samples in the same layout.
         link_reference_z1: Reference strains at the first Magnus nodes,
             shape ``(S * C, 6)``.
         link_reference_z2: Reference strains at the second Magnus nodes.
@@ -254,180 +258,413 @@ def _cell_rates(
 
 
 @wp.func
-def inertial_state_terms_at(
-    data: SpatialInertialForceAndJVPData, state: int, node: int
+def _dense_samples(
+    data: SpatialInertialForceAndJVPData,
+    q: wp.array2d[wp.float64],
+    v: wp.array2d[wp.float64],
+    a: wp.array2d[wp.float64],
+    item: int,
+    row: int,
 ):
-    """Prepare the transport, twist and local motion of one node.
-
-    For a Magnus cell with strain samples ``xi`` affine in the coordinates,
-    ``omega_dot = J(xi_dot)`` and ``omega_ddot = J(xi_ddot) + H(xi_dot, xi_dot)``,
-    with ``J`` and ``H`` the Magnus Jacobian and Hessian actions. A joint is
-    linear, so its terms are basis actions.
+    """Apply each six-component column to all three inputs at both Gauss nodes.
 
     Args:
-        data: Kernel inputs and workspace.
-        state: State index.
-        node: Chain node.
+        data: Dense spatial basis at both nodes.
+        q: Gathered link coordinates or directions.
+        v: Gathered velocities or directions.
+        a: Gathered accelerations or directions.
+        item: Flattened segment and cell index.
+        row: Flattened state or direction and segment index.
 
     Returns:
-        None. Writes the node rotation, translation and local state.
+        Two samples each of strain, rate and acceleration without reference strain.
     """
-    cells = data.num_cells[0]
-    segment = node // (cells + 1)
-    cell = node % (cells + 1) - 1
-    omega = wp.spatial_vectord()
-    omega_dot = wp.spatial_vectord()
-    omega_ddot = wp.spatial_vectord()
-    xi1 = wp.spatial_vectord()
-    xi2 = wp.spatial_vectord()
-    xi_dot1 = wp.spatial_vectord()
-    xi_dot2 = wp.spatial_vectord()
-    xi_ddot1 = wp.spatial_vectord()
-    xi_ddot2 = wp.spatial_vectord()
-    alpha = wp.float64(0.0)
-    coefficient = wp.float64(0.0)
-    if cell < 0:
-        joints = data.joint_local_to_global
-        joint_basis = data.joint_basis
-        omega = _joint_strain(
-            joint_basis,
-            data.joint_reference,
-            data.q,
-            data.joint_q_indices,
+    x1, x2 = wp.spatial_vectord(), wp.spatial_vectord()
+    v1, v2 = wp.spatial_vectord(), wp.spatial_vectord()
+    a1, a2 = wp.spatial_vectord(), wp.spatial_vectord()
+    width = q.shape[1]
+    for i in range(width):
+        first = _load_spatial_vector(data.link_basis_z1, item * width + i)
+        second = _load_spatial_vector(data.link_basis_z2, item * width + i)
+        x1 += first * q[row, i]
+        x2 += second * q[row, i]
+        v1 += first * v[row, i]
+        v2 += second * v[row, i]
+        a1 += first * a[row, i]
+        a2 += second * a[row, i]
+    return x1, x2, v1, v2, a1, a2
+
+
+class _BasisKernels(NamedTuple):
+    """The two local actions and four kernels specialized for one basis layout."""
+
+    state_at: wp.Function
+    direction_at: wp.Function
+    state: wp.Kernel
+    direction: wp.Kernel
+    single: wp.Kernel
+    coordinates: wp.Kernel
+
+
+@cache
+def _basis_kernels(*, dense: bool) -> _BasisKernels:
+    """Specialize only the local basis actions and their transpose.
+
+    Args:
+        dense: Whether one coordinate can affect multiple strain components.
+
+    Returns:
+        Local state and direction functions, their launch kernels and the
+        coordinate reduction. Both layouts use the same gather and sweeps.
+    """
+
+    # Compile dense kernels only on demand, independently of the sparse module.
+    module = wp.get_module(__name__ + ".dense") if dense else None
+
+    @wp.func(module=module)
+    def inertial_state_terms_at(
+        data: SpatialInertialForceAndJVPData, state: int, node: int
+    ):
+        """Prepare the transport, twist and local motion of one node.
+
+        For a Magnus cell with strain samples ``xi`` affine in the coordinates,
+        ``omega_dot = J(xi_dot)`` and ``omega_ddot = J(xi_ddot) + H(xi_dot, xi_dot)``,
+        with ``J`` and ``H`` the Magnus Jacobian and Hessian actions. A joint is
+        linear, so its terms are basis actions.
+
+        Args:
+            data: Kernel inputs and workspace.
+            state: State index.
+            node: Chain node.
+
+        Returns:
+            None. Writes the node rotation, translation and local state.
+        """
+        cells = data.num_cells[0]
+        segment = node // (cells + 1)
+        cell = node % (cells + 1) - 1
+        omega = wp.spatial_vectord()
+        omega_dot = wp.spatial_vectord()
+        omega_ddot = wp.spatial_vectord()
+        xi1 = wp.spatial_vectord()
+        xi2 = wp.spatial_vectord()
+        xi_dot1 = wp.spatial_vectord()
+        xi_dot2 = wp.spatial_vectord()
+        xi_ddot1 = wp.spatial_vectord()
+        xi_ddot2 = wp.spatial_vectord()
+        alpha = wp.float64(0.0)
+        coefficient = wp.float64(0.0)
+        if cell < 0:
+            joints = data.joint_local_to_global
+            joint_basis = data.joint_basis
+            omega = _joint_strain(
+                joint_basis,
+                data.joint_reference,
+                data.q,
+                data.joint_q_indices,
+                state,
+                segment,
+            )
+            omega_dot = _joint_strain_rate(joint_basis, data.v, joints, state, segment)
+            omega_ddot = _joint_strain_rate(joint_basis, data.a, joints, state, segment)
+        else:
+            item = segment * cells + cell
+            row = state * data.segment_lengths.shape[0] + segment
+            if wp.static(dense):
+                x1, x2, v1, v2, xi_ddot1, xi_ddot2 = _dense_samples(
+                    data, data.q_link, data.v_link, data.a_link, item, row
+                )
+                kinematics = cell_kinematics_from_samples(
+                    x1 + _load_spatial_vector(data.link_reference_z1, item),
+                    v1,
+                    x2 + _load_spatial_vector(data.link_reference_z2, item),
+                    v2,
+                    data.segment_lengths[segment],
+                    data.cell_widths[item],
+                    data.link_constant_strain[segment],
+                )
+            else:
+                kinematics = evaluate_cell_kinematics(
+                    data.q_link,
+                    data.v_link,
+                    data.link_basis_z1,
+                    data.link_basis_z2,
+                    data.link_basis_rows,
+                    data.link_reference_z1,
+                    data.link_reference_z2,
+                    data.segment_lengths,
+                    data.cell_widths,
+                    data.link_constant_strain[segment],
+                    item,
+                    segment,
+                    row,
+                )
+            xi1, xi2 = kinematics[_XI1], kinematics[_XI2]
+            xi_dot1, xi_dot2 = kinematics[_XID1], kinematics[_XID2]
+            alpha, coefficient = kinematics[_ALPHA, 0], kinematics[_COMMUTATOR, 0]
+            omega, omega_dot = kinematics[_MAGNUS], kinematics[_MAGNUS_DOT]
+            if wp.static(not dense):
+                xi_ddot1, xi_ddot2 = _cell_rates(data, data.a_link, segment, cell, row)
+            omega_ddot = magnus_acceleration(
+                xi1, xi2, xi_dot1, xi_dot2, xi_ddot1, xi_ddot2, alpha, coefficient
+            )
+
+        inverse, translation, velocity, acceleration = local_motion(
+            omega, omega_dot, omega_ddot
+        )
+        data.node_rotation[state, node] = inverse
+        data.node_translation[state, node] = translation
+        chain.store_node_state(
+            data,
             state,
-            segment,
+            node,
+            omega,
+            omega_dot,
+            omega_ddot,
+            velocity,
+            acceleration,
+            xi1,
+            xi2,
+            xi_dot1,
+            xi_dot2,
+            xi_ddot1,
+            xi_ddot2,
         )
-        omega_dot = _joint_strain_rate(joint_basis, data.v, joints, state, segment)
-        omega_ddot = _joint_strain_rate(joint_basis, data.a, joints, state, segment)
-    else:
-        item = segment * cells + cell
-        row = state * data.segment_lengths.shape[0] + segment
-        kinematics = evaluate_cell_kinematics(
-            data.q_link,
-            data.v_link,
-            data.link_basis_z1,
-            data.link_basis_z2,
-            data.link_basis_rows,
-            data.link_reference_z1,
-            data.link_reference_z2,
-            data.segment_lengths,
-            data.cell_widths,
-            data.link_constant_strain[segment],
-            item,
-            segment,
-            row,
-        )
-        xi1, xi2 = kinematics[_XI1], kinematics[_XI2]
-        xi_dot1, xi_dot2 = kinematics[_XID1], kinematics[_XID2]
-        alpha, coefficient = kinematics[_ALPHA, 0], kinematics[_COMMUTATOR, 0]
-        omega, omega_dot = kinematics[_MAGNUS], kinematics[_MAGNUS_DOT]
-        xi_ddot1, xi_ddot2 = _cell_rates(data, data.a_link, segment, cell, row)
-        omega_ddot = magnus_acceleration(
-            xi1, xi2, xi_dot1, xi_dot2, xi_ddot1, xi_ddot2, alpha, coefficient
-        )
+        scalars = wp.spatial_vectord()
+        scalars[0] = alpha
+        scalars[1] = coefficient
+        data.node_state[state, node, chain.SCALARS] = scalars
 
-    inverse, translation, velocity, acceleration = local_motion(
-        omega, omega_dot, omega_ddot
-    )
-    data.node_rotation[state, node] = inverse
-    data.node_translation[state, node] = translation
-    chain.store_node_state(
-        data,
-        state,
-        node,
-        omega,
-        omega_dot,
-        omega_ddot,
-        velocity,
-        acceleration,
-        xi1,
-        xi2,
-        xi_dot1,
-        xi_dot2,
-        xi_ddot1,
-        xi_ddot2,
-    )
-    scalars = wp.spatial_vectord()
-    scalars[0] = alpha
-    scalars[1] = coefficient
-    data.node_state[state, node, chain.SCALARS] = scalars
+    @wp.func(module=module)
+    def inertial_direction_terms_at(
+        data: SpatialInertialForceAndJVPData, row: int, node: int
+    ):
+        """Vary the samples, twist and local motion of one node along a direction.
 
+        With ``dxi``, ``dxi_dot`` and ``dxi_ddot`` the strain actions of ``dq``,
+        ``dv`` and ``da`` for a Magnus cell,
 
-@wp.func
-def inertial_direction_terms_at(
-    data: SpatialInertialForceAndJVPData, row: int, node: int
-):
-    """Vary the samples, twist and local motion of one node along a direction.
+        - ``d(omega) = J(dxi)``, ``d(omega_dot) = J(dxi_dot) + H(xi_dot, dxi)``,
+        - ``d(omega_ddot) = J(dxi_ddot) + H(xi_ddot, dxi) + 2 H(xi_dot, dxi_dot)``.
 
-    With ``dxi``, ``dxi_dot`` and ``dxi_ddot`` the strain actions of ``dq``,
-    ``dv`` and ``da`` for a Magnus cell,
+        The variations then pass through ``local_motion_directional_derivatives``.
 
-    - ``d(omega) = J(dxi)``, ``d(omega_dot) = J(dxi_dot) + H(xi_dot, dxi)``,
-    - ``d(omega_ddot) = J(dxi_ddot) + H(xi_ddot, dxi) + 2 H(xi_dot, dxi_dot)``.
+        Args:
+            data: Kernel inputs, stored state terms and workspace.
+            row: Direction row.
+            node: Chain node.
 
-    The variations then pass through ``local_motion_directional_derivatives``.
+        Returns:
+            None. Writes ``node_directions`` for the active node.
+        """
+        cells = data.num_cells[0]
+        segment = node // (cells + 1)
+        cell = node % (cells + 1) - 1
+        state = row // chain.directions_per_state(data)
+        omega = data.node_state[state, node, chain.OMEGA]
+        omega_direction = wp.spatial_vectord()
+        omega_dot_direction = wp.spatial_vectord()
+        omega_ddot_direction = wp.spatial_vectord()
+        dxi1 = wp.spatial_vectord()
+        dxi2 = wp.spatial_vectord()
+        if cell < 0:
+            joints = data.joint_local_to_global
+            joint_basis = data.joint_basis
+            omega_direction = _joint_strain_rate(
+                joint_basis, data.dq, data.joint_q_indices, row, segment
+            )
+            omega_dot_direction = _joint_strain_rate(
+                joint_basis, data.dv, joints, row, segment
+            )
+            omega_ddot_direction = _joint_strain_rate(
+                joint_basis, data.da, joints, row, segment
+            )
+        else:
+            link = row * data.segment_lengths.shape[0] + segment
+            if wp.static(dense):
+                dxi1, dxi2, dxi_dot1, dxi_dot2, dxi_ddot1, dxi_ddot2 = _dense_samples(
+                    data,
+                    data.dq_link,
+                    data.dv_link,
+                    data.da_link,
+                    segment * cells + cell,
+                    link,
+                )
+            else:
+                dxi1, dxi2 = _cell_rates(data, data.dq_link, segment, cell, link)
+                dxi_dot1, dxi_dot2 = _cell_rates(
+                    data, data.dv_link, segment, cell, link
+                )
+                dxi_ddot1, dxi_ddot2 = _cell_rates(
+                    data, data.da_link, segment, cell, link
+                )
+            omega_direction, omega_dot_direction, omega_ddot_direction = (
+                chain.cell_directions(
+                    data,
+                    state,
+                    node,
+                    dxi1,
+                    dxi2,
+                    dxi_dot1,
+                    dxi_dot2,
+                    dxi_ddot1,
+                    dxi_ddot2,
+                )
+            )
 
-    Args:
-        data: Kernel inputs, stored state terms and workspace.
-        row: Direction row.
-        node: Chain node.
-
-    Returns:
-        None. Writes ``node_directions`` for the active node.
-    """
-    cells = data.num_cells[0]
-    segment = node // (cells + 1)
-    cell = node % (cells + 1) - 1
-    state = row // chain.directions_per_state(data)
-    omega = data.node_state[state, node, chain.OMEGA]
-    omega_direction = wp.spatial_vectord()
-    omega_dot_direction = wp.spatial_vectord()
-    omega_ddot_direction = wp.spatial_vectord()
-    dxi1 = wp.spatial_vectord()
-    dxi2 = wp.spatial_vectord()
-    if cell < 0:
-        joints = data.joint_local_to_global
-        joint_basis = data.joint_basis
-        omega_direction = _joint_strain_rate(
-            joint_basis, data.dq, data.joint_q_indices, row, segment
-        )
-        omega_dot_direction = _joint_strain_rate(
-            joint_basis, data.dv, joints, row, segment
-        )
-        omega_ddot_direction = _joint_strain_rate(
-            joint_basis, data.da, joints, row, segment
-        )
-    else:
-        link = row * data.segment_lengths.shape[0] + segment
-        dxi1, dxi2 = _cell_rates(data, data.dq_link, segment, cell, link)
-        dxi_dot1, dxi_dot2 = _cell_rates(data, data.dv_link, segment, cell, link)
-        dxi_ddot1, dxi_ddot2 = _cell_rates(data, data.da_link, segment, cell, link)
-        omega_direction, omega_dot_direction, omega_ddot_direction = (
-            chain.cell_directions(
-                data, state, node, dxi1, dxi2, dxi_dot1, dxi_dot2, dxi_ddot1, dxi_ddot2
+        pose_direction, velocity_direction, acceleration_direction = (
+            local_motion_directional_derivatives(
+                omega,
+                data.node_state[state, node, chain.OMEGA_DOT],
+                data.node_state[state, node, chain.OMEGA_DDOT],
+                omega_direction,
+                omega_dot_direction,
+                omega_ddot_direction,
             )
         )
-
-    pose_direction, velocity_direction, acceleration_direction = (
-        local_motion_directional_derivatives(
-            omega,
-            data.node_state[state, node, chain.OMEGA_DOT],
-            data.node_state[state, node, chain.OMEGA_DDOT],
-            omega_direction,
-            omega_dot_direction,
-            omega_ddot_direction,
+        data.node_directions[row, node, chain.OMEGA_DIRECTION] = omega_direction
+        data.node_directions[row, node, chain.POSE_DIRECTION] = pose_direction
+        data.node_directions[row, node, chain.VELOCITY_DIRECTION] = velocity_direction
+        data.node_directions[row, node, chain.ACCELERATION_DIRECTION] = (
+            acceleration_direction
         )
-    )
-    data.node_directions[row, node, chain.OMEGA_DIRECTION] = omega_direction
-    data.node_directions[row, node, chain.POSE_DIRECTION] = pose_direction
-    data.node_directions[row, node, chain.VELOCITY_DIRECTION] = velocity_direction
-    data.node_directions[row, node, chain.ACCELERATION_DIRECTION] = (
-        acceleration_direction
+
+        if cell >= 0 and data.link_constant_strain[segment] == 0:
+            data.node_directions[row, node, chain.SAMPLE1_DIRECTION] = dxi1
+            data.node_directions[row, node, chain.SAMPLE2_DIRECTION] = dxi2
+
+    @wp.kernel(enable_backward=False, module=module)
+    def homogeneous_inertial_state_terms_kernel(data: SpatialInertialForceAndJVPData):
+        """Evaluate each active joint or cell for every state.
+
+        Args:
+            data: Chain indices, joint and strain bases, and state inputs.
+
+        Returns:
+            None. Caches node transforms, local motion and strain samples.
+        """
+        state, slot = wp.tid()
+        inertial_state_terms_at(data, state, data.chain[slot][0])
+
+    @wp.kernel(enable_backward=False, module=module)
+    def homogeneous_inertial_direction_terms_kernel(
+        data: SpatialInertialForceAndJVPData,
+    ):
+        """Differentiate local terms at each active joint or cell.
+
+        Args:
+            data: Chain indices, cached state terms and direction rows.
+
+        Returns:
+            None. Stores twist, pose and local motion variations for the chain sweep.
+        """
+        row, slot = wp.tid()
+        inertial_direction_terms_at(data, row, data.chain[slot][0])
+
+    @wp.kernel(enable_backward=False, module=module)
+    def _single_terms_kernel(data: SpatialInertialForceAndJVPData):
+        """Evaluate each node and its sole direction in the same thread.
+
+        Args:
+            data: Active nodes, strain bases and a single seed per state.
+
+        Returns:
+            None. Caches node transforms, local terms and their directional variations.
+        """
+        state, slot = wp.tid()
+        node = data.chain[slot][0]
+        inertial_state_terms_at(data, state, node)
+        inertial_direction_terms_at(data, state, node)
+
+    @wp.kernel(enable_backward=False, module=module)
+    def homogeneous_inertial_coordinates_kernel(data: SpatialInertialForceAndJVPData):
+        """Reduce the sample projections in reverse cell order per local coordinate.
+
+        Each joint or link coordinate belongs to a single segment. Only the first
+        direction row writes its state, so the reduction needs no atomics.
+
+        Args:
+            data: Joint and link bases, coordinate indices and projected wrenches.
+
+        Returns:
+            None. Writes joint and link columns of the generalized force and its JVP.
+        """
+        row, index = wp.tid()
+        width = data.link_local_to_global.shape[1]
+        segment, local = index // width, index % width
+        directions = chain.directions_per_state(data)
+        state = row // directions
+        primal = row % directions == 0
+        cells = data.num_cells[0]
+        joint = segment * (cells + 1)
+        joint_column = data.joint_local_to_global[segment, local]
+        if joint_column >= 0:
+            basis = _joint_basis_column(data.joint_basis, segment, local)
+            if primal:
+                data.force[state, joint_column] = wp.dot(
+                    basis, data.projection[state, joint, 0]
+                )
+            data.force_jvp[row, joint_column] = wp.dot(
+                basis, data.projection_directions[row, joint, 0]
+            )
+        column = data.link_local_to_global[segment, local]
+        if column < 0:
+            return
+        if wp.static(not dense):
+            component = data.link_basis_rows[segment, local]
+        varying = data.link_constant_strain[segment] == 0
+        total = wp.float64(0.0)
+        dtotal = wp.float64(0.0)
+        count = cells
+        if segment == data.segment_lengths.shape[0] - 1:
+            count = _mass_points(data)
+        for offset in range(count):
+            cell = count - 1 - offset
+            node = joint + cell + 1
+            item = segment * cells + cell
+            if wp.static(dense):
+                basis_index = item * width + local
+                b1 = _load_spatial_vector(data.link_basis_z1, basis_index)
+                if primal:
+                    total += wp.dot(b1, data.projection[state, node, 0])
+                dtotal += wp.dot(b1, data.projection_directions[row, node, 0])
+                if varying:
+                    b2 = _load_spatial_vector(data.link_basis_z2, basis_index)
+                    if primal:
+                        total += wp.dot(b2, data.projection[state, node, 1])
+                    dtotal += wp.dot(b2, data.projection_directions[row, node, 1])
+            else:
+                b1 = data.link_basis_z1[item, local]
+                if primal:
+                    total += b1 * data.projection[state, node, 0][component]
+                dtotal += b1 * data.projection_directions[row, node, 0][component]
+                if varying:
+                    b2 = data.link_basis_z2[item, local]
+                    if primal:
+                        total += b2 * data.projection[state, node, 1][component]
+                    dtotal += b2 * data.projection_directions[row, node, 1][component]
+        if primal:
+            data.force[state, column] = total
+        data.force_jvp[row, column] = dtotal
+
+    return _BasisKernels(
+        inertial_state_terms_at,
+        inertial_direction_terms_at,
+        homogeneous_inertial_state_terms_kernel,
+        homogeneous_inertial_direction_terms_kernel,
+        _single_terms_kernel,
+        homogeneous_inertial_coordinates_kernel,
     )
 
-    if cell >= 0 and data.link_constant_strain[segment] == 0:
-        data.node_directions[row, node, chain.SAMPLE1_DIRECTION] = dxi1
-        data.node_directions[row, node, chain.SAMPLE2_DIRECTION] = dxi2
+
+(
+    inertial_state_terms_at,
+    inertial_direction_terms_at,
+    homogeneous_inertial_state_terms_kernel,
+    homogeneous_inertial_direction_terms_kernel,
+    _single_terms_kernel,
+    homogeneous_inertial_coordinates_kernel,
+) = _basis_kernels(dense=False)
 
 
 inertial_state_chain_at = chain.make_chain_sweep(
@@ -486,65 +723,6 @@ def homogeneous_inertial_projection_kernel(data: SpatialInertialForceAndJVPData)
 
 
 @wp.kernel(enable_backward=False)
-def homogeneous_inertial_coordinates_kernel(data: SpatialInertialForceAndJVPData):
-    """Reduce the sample projections in reverse cell order per local coordinate.
-
-    Each joint or link coordinate belongs to a single segment. Only the first
-    direction row writes its state, so the reduction needs no atomics.
-
-    Args:
-        data: Joint and link bases, coordinate indices and projected wrenches.
-
-    Returns:
-        None. Writes joint and link columns of the generalized force and its JVP.
-    """
-    row, index = wp.tid()
-    width = data.link_local_to_global.shape[1]
-    segment, local = index // width, index % width
-    directions = chain.directions_per_state(data)
-    state = row // directions
-    primal = row % directions == 0
-    cells = data.num_cells[0]
-    joint = segment * (cells + 1)
-    joint_column = data.joint_local_to_global[segment, local]
-    if joint_column >= 0:
-        basis = _joint_basis_column(data.joint_basis, segment, local)
-        if primal:
-            data.force[state, joint_column] = wp.dot(
-                basis, data.projection[state, joint, 0]
-            )
-        data.force_jvp[row, joint_column] = wp.dot(
-            basis, data.projection_directions[row, joint, 0]
-        )
-    column = data.link_local_to_global[segment, local]
-    if column < 0:
-        return
-    component = data.link_basis_rows[segment, local]
-    varying = data.link_constant_strain[segment] == 0
-    total = wp.float64(0.0)
-    dtotal = wp.float64(0.0)
-    count = cells
-    if segment == data.segment_lengths.shape[0] - 1:
-        count = _mass_points(data)
-    for offset in range(count):
-        cell = count - 1 - offset
-        node = joint + cell + 1
-        item = segment * cells + cell
-        b1 = data.link_basis_z1[item, local]
-        if primal:
-            total += b1 * data.projection[state, node, 0][component]
-        dtotal += b1 * data.projection_directions[row, node, 0][component]
-        if varying:
-            b2 = data.link_basis_z2[item, local]
-            if primal:
-                total += b2 * data.projection[state, node, 1][component]
-            dtotal += b2 * data.projection_directions[row, node, 1][component]
-    if primal:
-        data.force[state, column] = total
-    data.force_jvp[row, column] = dtotal
-
-
-@wp.kernel(enable_backward=False)
 def homogeneous_inertial_gather_kernel(data: SpatialInertialForceAndJVPData):
     """Gather link inputs for each direction and padded coordinate.
 
@@ -559,34 +737,6 @@ def homogeneous_inertial_gather_kernel(data: SpatialInertialForceAndJVPData):
     """
     row, index = wp.tid()
     inertial_gather_at(data, row, index)
-
-
-@wp.kernel(enable_backward=False)
-def homogeneous_inertial_state_terms_kernel(data: SpatialInertialForceAndJVPData):
-    """Evaluate each active joint or cell for every state.
-
-    Args:
-        data: Chain indices, joint and strain bases, and state inputs.
-
-    Returns:
-        None. Caches node transforms, local motion and strain samples.
-    """
-    state, slot = wp.tid()
-    inertial_state_terms_at(data, state, data.chain[slot][0])
-
-
-@wp.kernel(enable_backward=False)
-def homogeneous_inertial_direction_terms_kernel(data: SpatialInertialForceAndJVPData):
-    """Differentiate local terms at each active joint or cell.
-
-    Args:
-        data: Chain indices, cached state terms and direction rows.
-
-    Returns:
-        None. Stores twist, pose and local motion variations for the chain sweep.
-    """
-    row, slot = wp.tid()
-    inertial_direction_terms_at(data, row, data.chain[slot][0])
 
 
 @wp.kernel(enable_backward=False)
@@ -621,22 +771,6 @@ def homogeneous_inertial_direction_chain_kernel(data: SpatialInertialForceAndJVP
     """
     row, unused = wp.tid()
     inertial_direction_chain_at(data, row, unused)
-
-
-@wp.kernel(enable_backward=False)
-def _single_terms_kernel(data: SpatialInertialForceAndJVPData):
-    """Evaluate each node and its sole direction in the same thread.
-
-    Args:
-        data: Active nodes, strain bases and a single seed per state.
-
-    Returns:
-        None. Caches node transforms, local terms and their directional variations.
-    """
-    state, slot = wp.tid()
-    node = data.chain[slot][0]
-    inertial_state_terms_at(data, state, node)
-    inertial_direction_terms_at(data, state, node)
 
 
 @wp.kernel(enable_backward=False)
@@ -680,6 +814,7 @@ def prepare_inertial_force_and_jvp(
         )
     rows = direction_rows(batch_size, directions)
     device = wp.get_device(device)
+    joints, links = chain.coordinate_maps(operands, planar=False)
     floating = operands.floating
     nv = int(operands.num_velocities)
     nq = nv + int(floating)
@@ -706,29 +841,34 @@ def prepare_inertial_force_and_jvp(
         values = np.asarray(mapping)
         return array(np.where(values < 0, -1, values + offset), device)
 
-    data.joint_local_to_global = indices(
-        operands.joint_local_to_global, 6 if floating else 0
-    )
+    data.joint_local_to_global = indices(joints, 6 if floating else 0)
     data.joint_q_indices = (
-        indices(operands.joint_local_to_global, 7)
-        if floating
-        else data.joint_local_to_global
+        indices(joints, 7) if floating else data.joint_local_to_global
     )
-    data.link_local_to_global = indices(
-        operands.link_local_to_global, 6 if floating else 0
-    )
+    data.link_local_to_global = indices(links, 6 if floating else 0)
     data.joint_basis = array(
         np.reshape(operands.joint_basis, (segments * 6, width)), device
     )
     data.joint_reference = array(
         np.reshape(operands.joint_reference, (segments, 6)), device
     )
-    data.link_basis_rows = array(operands.link_basis_rows, device)
+    dense = operands.link_basis_rows is None
+    if dense:
+        shape = (segments, cells, width, 6)
+        if any(
+            np.shape(b) != shape
+            for b in (operands.link_basis_z1_values, operands.link_basis_z2_values)
+        ):
+            raise ValueError(f"Expected dense spatial basis samples with shape {shape}")
+        basis_shape = (items * width, 6)
+    else:
+        data.link_basis_rows = array(operands.link_basis_rows, device)
+        basis_shape = (items, width)
     data.link_basis_z1 = array(
-        np.reshape(operands.link_basis_z1_values, (items, width)), device
+        np.reshape(operands.link_basis_z1_values, basis_shape), device
     )
     data.link_basis_z2 = array(
-        np.reshape(operands.link_basis_z2_values, (items, width)), device
+        np.reshape(operands.link_basis_z2_values, basis_shape), device
     )
     data.link_reference_z1 = array(
         np.reshape(operands.link_reference_z1, (items, 6)), device
@@ -757,44 +897,35 @@ def prepare_inertial_force_and_jvp(
         )
 
     chain.allocate_workspace(data, batch_size, rows, nodes, device, planar=False)
-    # Bind the chain topology once. Skip identity joints and the massless
-    # end of the last segment, whose composite wrench is zero.
-    active_joints = (np.asarray(operands.joint_local_to_global) >= 0).any(axis=1) | (
-        np.asarray(operands.joint_reference).reshape(segments, 6) != 0
-    ).any(axis=1)
-    massive = data.weighted_inertias.shape[0] // segments
-    active_nodes = []
-    for segment, active in enumerate(active_joints):
-        joint = segment * (cells + 1)
-        if active:
-            active_nodes.append((joint, -1))
-        for cell in range(massive if segment == segments - 1 else cells):
-            item = segment * massive + cell if cell < massive else -1
-            active_nodes.append((joint + cell + 1, item))
+    active_nodes = chain.active_nodes(
+        operands, data.weighted_inertias.shape[0] // segments
+    )
     data.chain = wp.array(active_nodes, dtype=wp.vec2i, device=device)
     # With multiple directions a kernel boundary must publish state values
     # before the direction threads read them.
+    kernels = _basis_kernels(dense=dense)
     if directions == 1 and device.is_cuda:
         sweeps = (
-            (_single_terms_kernel, (batch_size, len(active_nodes))),
+            (kernels.single, (batch_size, len(active_nodes))),
             (_single_chain_kernel, (batch_size, 1)),
         )
     else:
         sweeps = (
-            (homogeneous_inertial_state_terms_kernel, (batch_size, len(active_nodes))),
-            (homogeneous_inertial_direction_terms_kernel, (rows, len(active_nodes))),
+            (kernels.state, (batch_size, len(active_nodes))),
+            (kernels.direction, (rows, len(active_nodes))),
             (homogeneous_inertial_state_chain_kernel, (batch_size, 1)),
             (homogeneous_inertial_direction_chain_kernel, (rows, 1)),
         )
-    stages = (
-        (homogeneous_inertial_gather_kernel, (rows, data.link_local_to_global.size)),
-        *sweeps,
-        (homogeneous_inertial_projection_kernel, (rows, len(active_nodes))),
-        (
-            homogeneous_inertial_coordinates_kernel,
-            (rows, data.link_local_to_global.size),
-        ),
-    )
+    # A rigid floating link has no internal columns to gather or reduce.
+    stages = sweeps
+    if width:
+        columns = (rows, data.link_local_to_global.size)
+        stages = (
+            (homogeneous_inertial_gather_kernel, columns),
+            *sweeps,
+            (homogeneous_inertial_projection_kernel, (rows, len(active_nodes))),
+            (kernels.coordinates, columns),
+        )
     return prepare_launch(data, stages, device, batch_size, rows, nq, nv)
 
 

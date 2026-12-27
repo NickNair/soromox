@@ -26,9 +26,11 @@ Describe the delta from the last release, not intermediate development changes.
   [#339](https://github.com/phi-lab-research/soromox/pull/339),
   [#346](https://github.com/phi-lab-research/soromox/pull/346),
   [#347](https://github.com/phi-lab-research/soromox/pull/347)).
-- Warp can evaluate the inertial force and its analytical JVP for a
-  [planar GVS cell grid](../api/execution/warp/index.md#differentiate-products-and-solves)
-  with a fixed or floating base ([#358](https://github.com/phi-lab-research/soromox/pull/358)).
+- Warp supports analytical inertial force JVPs for
+  [planar and spatial GVS cell grids](../api/execution/warp/index.md#differentiate-products-and-solves)
+  with fixed or floating bases and sparse or dense strain bases
+  ([#358](https://github.com/phi-lab-research/soromox/pull/358),
+  [#364](https://github.com/phi-lab-research/soromox/pull/364)).
 
 ### Changed
 
