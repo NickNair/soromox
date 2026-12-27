@@ -34,6 +34,11 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Performance
 
+- Warp acceleration JVPs for PlanarPCS, spatial PCS and GVS share a tiled
+  CUDA solver. Across 36 cases on an RTX 5090 with Warp 1.20.1 and FP64,
+  median graph replay time fell by 17.5% for analytical derivatives and
+  17.9% for Jets compared with `2b3f978d`.
+
 ### Deprecated
 
 ### Breaking changes

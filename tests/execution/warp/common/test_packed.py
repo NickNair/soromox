@@ -152,6 +152,74 @@ def test_cholesky_rows(width, native_warp_device):
     )
 
 
+@pytest.mark.parametrize("width", [1, 8, 9, 31, 32, 33, 64, 65, 97])
+def test_acceleration_solve(width, native_warp_device):
+    """Check panel boundaries, partial direction groups and an isolated bad pivot.
+
+    Args:
+        width: Number of generalized velocities.
+        native_warp_device: CPU or CUDA device.
+
+    Returns:
+        None. Compares both triangular solves and the factor with NumPy.
+    """
+    from types import SimpleNamespace
+
+    from soromox.execution.warp.rod.forward_dynamics.solve import _AccelerationSolve
+
+    # Three directions per state make groups of four span state boundaries.
+    states, directions = 3, 3
+    rng = np.random.default_rng(width)
+    a = rng.normal(size=(states, width, width))
+    matrix = a @ a.swapaxes(1, 2) + np.eye(width)
+    force = rng.normal(size=(states, width))
+    dforce = rng.normal(size=(states, directions, width))
+    terms = SimpleNamespace(
+        inertia=wp.array(matrix, device=native_warp_device),
+        bias=wp.zeros(force.shape, dtype=wp.float64, device=native_warp_device),
+        gravity=wp.zeros(force.shape, dtype=wp.float64, device=native_warp_device),
+    )
+    dynamics = SimpleNamespace(
+        _q=force.shape,
+        _direction_rows=lambda count: states * count,
+        allocate_outputs=lambda: terms,
+    )
+    solve = _AccelerationSolve(dynamics, directions=directions)
+    f = wp.array(force, device=native_warp_device)
+    df = wp.array(dforce.reshape(-1, width), device=native_warp_device)
+    dbias = wp.zeros_like(df)
+    solve.prepare_tangent(dbias)
+    solve.bind(f, f, f, None, None, df)
+    solve.primal.launch()
+    solve.tangent_solve.launch()
+
+    expected = np.linalg.solve(matrix, force[..., None])[..., 0]
+    tangent = np.linalg.solve(matrix, dforce.swapaxes(1, 2)).swapaxes(1, 2)
+    np.testing.assert_allclose(
+        np.tril(solve.factor.numpy()),
+        np.linalg.cholesky(matrix),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(solve.value.numpy(), expected, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(
+        solve.tangent.numpy().reshape(dforce.shape), tangent, atol=1e-12, rtol=1e-12
+    )
+
+    # Replay with a singular last pivot in only the middle state.
+    matrix[1, -1, :] = 0.0
+    matrix[1, :, -1] = 0.0
+    terms.inertia.assign(matrix)
+    solve.primal.launch()
+    solve.tangent_solve.launch()
+    expected[1] = np.nan
+    tangent[1] = np.nan
+    np.testing.assert_allclose(solve.value.numpy(), expected, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(
+        solve.tangent.numpy().reshape(dforce.shape), tangent, atol=1e-12, rtol=1e-12
+    )
+
+
 @pytest.mark.skipif(
     os.environ.get("SOROMOX_TEST_CUDA") != "1", reason="opt-in GPU factorization"
 )
