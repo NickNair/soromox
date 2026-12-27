@@ -83,9 +83,9 @@ def test_warp_jacobian_coefficients() -> None:
 
 @wp.kernel
 def _spatial_actions_kernel(
-    data: wp.array2d[se3.Vec6d],
+    data: wp.array2d[wp.spatial_vectord],
     # outputs
-    out: wp.array2d[se3.Vec6d],
+    out: wp.array2d[wp.spatial_vectord],
 ):
     """Apply the reduced tangent and its total derivative with both inputs moving.
 
@@ -134,7 +134,10 @@ def _planar_actions_kernel(
 
 @pytest.mark.parametrize(
     "n,kernel,vector",
-    [(3, _planar_actions_kernel, wp.vec3d), (6, _spatial_actions_kernel, se3.Vec6d)],
+    [
+        (3, _planar_actions_kernel, wp.vec3d),
+        (6, _spatial_actions_kernel, wp.spatial_vectord),
+    ],
 )
 def test_actions_and_adjoint_match_matrix_series(
     n: int, kernel: wp.Kernel, vector: type

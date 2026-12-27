@@ -16,16 +16,15 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
 from soromox.execution.warp.common.so3 import _rotation_entry
 
 
-# Warp provides wp.vec3d for planar twists. Its generic vector family has
-# no wp.vec6d, so share this FP64 type across spatial kernels and buffers.
-Vec6d = wp.types.vector(length=6, dtype=wp.float64)
 SPATIAL_DIM = 6
 
 wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
-def _ad_action(left: Vec6d, right: Vec6d) -> Vec6d:
+def _ad_action(
+    left: wp.spatial_vectord, right: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Apply the SE(3) Lie bracket without forming a dense matrix.
 
     Args:
@@ -41,7 +40,7 @@ def _ad_action(left: Vec6d, right: Vec6d) -> Vec6d:
     right_linear = wp.vec3d(right[3], right[4], right[5])
     angular = wp.cross(left_omega, right_omega)
     linear = wp.cross(left_linear, right_omega) + wp.cross(left_omega, right_linear)
-    return Vec6d(
+    return wp.spatial_vectord(
         angular[0],
         angular[1],
         angular[2],
@@ -52,7 +51,7 @@ def _ad_action(left: Vec6d, right: Vec6d) -> Vec6d:
 
 
 @wp.func
-def _angular_dot(a: Vec6d, b: Vec6d) -> wp.float64:
+def _angular_dot(a: wp.spatial_vectord, b: wp.spatial_vectord) -> wp.float64:
     """Dot product of the angular components of two twists.
 
     Args:
@@ -66,7 +65,7 @@ def _angular_dot(a: Vec6d, b: Vec6d) -> wp.float64:
 
 
 @wp.func
-def _angular_linear_dot(a: Vec6d, b: Vec6d) -> wp.float64:
+def _angular_linear_dot(a: wp.spatial_vectord, b: wp.spatial_vectord) -> wp.float64:
     """Dot the angular part of a with the linear part of b.
 
     Args:
@@ -81,8 +80,8 @@ def _angular_linear_dot(a: Vec6d, b: Vec6d) -> wp.float64:
 
 @wp.func
 def _reduced_action(
-    first_power: Vec6d, second_power: Vec6d, weights: wp.vec4d
-) -> Vec6d:
+    first_power: wp.spatial_vectord, second_power: wp.spatial_vectord, weights: wp.vec4d
+) -> wp.spatial_vectord:
     """Combine two adjoint powers and the lower block correction.
 
     Args:
@@ -127,7 +126,9 @@ def _reduced_weights(
 
 
 @wp.func
-def _left_action(xi: Vec6d, value: Vec6d, coefficients: wp.vec4d) -> Vec6d:
+def _left_action(
+    xi: wp.spatial_vectord, value: wp.spatial_vectord, coefficients: wp.vec4d
+) -> wp.spatial_vectord:
     """Apply the SE(3) left tangent to a spatial vector.
 
     Args:
@@ -147,13 +148,13 @@ def _left_action(xi: Vec6d, value: Vec6d, coefficients: wp.vec4d) -> Vec6d:
 
 @wp.func
 def _left_total_derivative_action(
-    xi: Vec6d,
-    xi_dot: Vec6d,
-    value: Vec6d,
-    value_dot: Vec6d,
+    xi: wp.spatial_vectord,
+    xi_dot: wp.spatial_vectord,
+    value: wp.spatial_vectord,
+    value_dot: wp.spatial_vectord,
     coefficients: wp.vec4d,
     coefficient_directions: wp.vec4d,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Evaluate the total derivative of a left-tangent action.
 
     Args:
@@ -236,7 +237,7 @@ def _translation(
 
 
 @wp.func
-def _exponential_blocks(xi: Vec6d):
+def _exponential_blocks(xi: wp.spatial_vectord):
     """Compute the two blocks needed for motion and wrench transport.
 
     Args:
@@ -259,26 +260,34 @@ def _exponential_blocks(xi: Vec6d):
 
 
 @wp.func
-def _transport_motion(rotation: wp.mat33d, translation: wp.vec3d, x: Vec6d) -> Vec6d:
+def _transport_motion(
+    rotation: wp.mat33d, translation: wp.vec3d, x: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Map motion to child axes using the inverse rotation and parent-frame offset."""
     w = wp.vec3d(x[0], x[1], x[2])
     u = wp.vec3d(x[3], x[4], x[5])
     linear = rotation * (u - wp.cross(translation, w))
     angular = rotation * w
-    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+    return wp.spatial_vectord(
+        angular[0], angular[1], angular[2], linear[0], linear[1], linear[2]
+    )
 
 
 @wp.func
-def _transport_wrench(rotation: wp.mat33d, translation: wp.vec3d, x: Vec6d) -> Vec6d:
+def _transport_wrench(
+    rotation: wp.mat33d, translation: wp.vec3d, x: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Map a child wrench to its parent using the same blocks as _transport_motion."""
     forward = wp.transpose(rotation)
     force = forward * wp.vec3d(x[3], x[4], x[5])
     moment = forward * wp.vec3d(x[0], x[1], x[2]) + wp.cross(translation, force)
-    return Vec6d(moment[0], moment[1], moment[2], force[0], force[1], force[2])
+    return wp.spatial_vectord(
+        moment[0], moment[1], moment[2], force[0], force[1], force[2]
+    )
 
 
 @wp.func
-def _exponential_transform(xi: Vec6d) -> wp.mat44d:
+def _exponential_transform(xi: wp.spatial_vectord) -> wp.mat44d:
     """Evaluate the homogeneous SE(3) exponential of a spatial coordinate.
 
     The final three entries are twist coordinates integrated through the
@@ -368,8 +377,8 @@ def _adjoint_inverse_action(
     translation: wp.vec3d,
     angle_sq: wp.float64,
     exponential_coefficients: wp.vec3d,
-    value: Vec6d,
-) -> Vec6d:
+    value: wp.spatial_vectord,
+) -> wp.spatial_vectord:
     """Apply an inverse SE(3) adjoint without materializing the matrix.
 
     Args:
@@ -382,7 +391,7 @@ def _adjoint_inverse_action(
     Returns:
         Inverse-adjoint action on ``value``.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for row in range(SPATIAL_DIM):
         row_value = wp.float64(0.0)
         for column in range(SPATIAL_DIM):
@@ -407,8 +416,8 @@ def _adjoint_inverse_transpose_action(
     translation: wp.vec3d,
     angle_sq: wp.float64,
     exponential_coefficients: wp.vec3d,
-    value: Vec6d,
-) -> Vec6d:
+    value: wp.spatial_vectord,
+) -> wp.spatial_vectord:
     """Apply a transposed inverse SE(3) adjoint without a matrix.
 
     This is the cotangent counterpart of :func:`_adjoint_inverse_action` and
@@ -425,7 +434,7 @@ def _adjoint_inverse_transpose_action(
         Transposed inverse-adjoint action on ``value``.
     """
 
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for column in range(SPATIAL_DIM):
         column_value = wp.float64(0.0)
         for row in range(SPATIAL_DIM):

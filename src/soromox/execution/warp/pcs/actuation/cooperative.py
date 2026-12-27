@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d
 
 wp.set_module_options({"enable_backward": False})
 
@@ -63,7 +62,7 @@ def _spatial_contribution(
     routing_intercepts: wp.array2d[wp.float64],
     routing_slopes: wp.array2d[wp.float64],
     epsilons: wp.array[wp.float64],
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Evaluate one weighted spatial PCS path-point contribution."""
     s = physical_points[segment, point]
     offset = wp.vec3d(
@@ -85,7 +84,7 @@ def _spatial_contribution(
         tangent = tangent_raw / norm
     moment = wp.cross(offset, tangent)
     weight = physical_weights[segment, point]
-    return Vec6d(
+    return wp.spatial_vectord(
         weight * moment[0],
         weight * moment[1],
         weight * moment[2],
@@ -199,7 +198,7 @@ def spatial_threadlike_force_path_kernel(
     path = lane
     while path < routing_intercepts.shape[0]:
         if segment >= path_start_segments[path] and segment <= path_end_segments[path]:
-            integrated = Vec6d()
+            integrated = wp.spatial_vectord()
             point = int(0)
             while point < physical_points.shape[1]:
                 integrated += _spatial_contribution(

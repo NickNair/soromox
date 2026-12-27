@@ -18,7 +18,6 @@ from soromox.execution.warp.common.floating_base import (
     _root_rotation,
     _spatial_root_jacobian_entry,
 )
-from soromox.execution.warp.common.se3 import Vec6d
 from soromox.execution.warp.common.spatial import (
     _column_vector,
     _force_action,
@@ -204,8 +203,8 @@ def make_chain_sweep(
                     continue
                 else:
                     column = slot - 32
-            motion = Vec6d()
-            velocity = Vec6d()
+            motion = wp.spatial_vectord()
+            velocity = wp.spatial_vectord()
             if wp.static(not defer_projection):
                 for row in range(n):
                     if column < n:
@@ -256,7 +255,7 @@ def make_chain_sweep(
                 if not fixed:
                     if column < n:
                         if column < offset + active_dofs[segment]:
-                            tangent = Vec6d()
+                            tangent = wp.spatial_vectord()
                             if column >= offset:
                                 internal = column - offset
                                 if cell < 0:
@@ -302,7 +301,7 @@ def make_chain_sweep(
                             motion = _motion_action(joint_adjoint, joint_row, motion)
                         else:
                             motion = _motion_action(cell_adjoint, cell_row, motion)
-                own = Vec6d()
+                own = wp.spatial_vectord()
                 if cell >= 0 and cell < mass_points:
                     item = segment * mass_points + cell
                     own = mass_action(weighted_masses, item, motion)
@@ -320,7 +319,7 @@ def make_chain_sweep(
                         gravity_wrenches[current + k, 0] = own[k]
                 node += 1
 
-            composite = Vec6d()
+            composite = wp.spatial_vectord()
             node = nodes - 1
             while node >= 0:
                 segment = node // (cells + 1)
@@ -369,7 +368,7 @@ def make_chain_sweep(
                             end = wp.min(end, column - offset + 1)
                         while internal < end:
                             local = global_to_local[segment, internal]
-                            tangent = Vec6d()
+                            tangent = wp.spatial_vectord()
                             if cell < 0 and local < 0:
                                 tangent = _column_vector(
                                     joint_tangent, joint_row, internal

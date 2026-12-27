@@ -27,7 +27,6 @@ from soromox.execution.warp.common.se2 import (
     _small_adjoint,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _angular_dot,
     _left_action,
     _left_total_derivative_action,
@@ -76,8 +75,8 @@ def _spatial_paired_jvp(
     dq: Vec4d,
     dv: Vec4d,
     da: Vec4d,
-    bar_velocity: Vec6d,
-    bar_acceleration: Vec6d,
+    bar_velocity: wp.spatial_vectord,
+    bar_acceleration: wp.spatial_vectord,
 ):
     """Pair the analytical SE(3) directions with output cotangents.
 
@@ -277,7 +276,7 @@ def _kernels(motion, paired, coordinate, twist, rows: int):
 
 _GEOMETRIES = {
     "se2": (_planar_motion, _planar_paired_jvp, Vec2d, wp.vec3d, 3),
-    "se3": (_spatial_motion, _spatial_paired_jvp, Vec4d, Vec6d, 6),
+    "se3": (_spatial_motion, _spatial_paired_jvp, Vec4d, wp.spatial_vectord, 6),
 }
 _KERNELS = {name: _kernels(*args) for name, args in _GEOMETRIES.items()}
 

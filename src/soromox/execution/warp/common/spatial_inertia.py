@@ -2,7 +2,6 @@
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d
 from soromox.execution.warp.common.storage import _matrix_value, _vector_value
 
 wp.set_module_options({"enable_backward": False})
@@ -162,7 +161,9 @@ def make_mass_action(diagonal: bool = False):
     """
 
     @wp.func
-    def mass_action(masses: wp.array2d[wp.float64], item: int, value: Vec6d) -> Vec6d:
+    def mass_action(
+        masses: wp.array2d[wp.float64], item: int, value: wp.spatial_vectord
+    ) -> wp.spatial_vectord:
         """Apply a weighted spatial inertia to a motion vector.
 
         Args:
@@ -173,7 +174,7 @@ def make_mass_action(diagonal: bool = False):
         Returns:
             Six-component momentum or wrench produced by the inertia action.
         """
-        result = Vec6d()
+        result = wp.spatial_vectord()
         for row in range(6):
             if wp.static(diagonal):
                 result[row] = masses[item, row] * value[row]

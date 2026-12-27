@@ -9,7 +9,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
     _forward_coefficients,
@@ -29,7 +28,7 @@ def spatial_pose_step_entry(
     base: wp.array4d[wp.float64],
     environment: int,
     base_index: int,
-    accumulated: Vec6d,
+    accumulated: wp.spatial_vectord,
     row: int,
     column: int,
 ) -> wp.float64:
@@ -73,7 +72,7 @@ def spatial_pose_step_entry(
 
 @wp.func
 def spatial_operator_entry(
-    accumulated: Vec6d,
+    accumulated: wp.spatial_vectord,
     row: int,
     column: int,
     transported: bool,
@@ -105,7 +104,7 @@ def spatial_operator_entry(
             row,
             column,
         )
-    basis = Vec6d()
+    basis = wp.spatial_vectord()
     basis[column] = wp.float64(1.0)
     tangent = _left_action(
         accumulated, basis, spatial_left_jacobian_coefficients(angle_sq)
@@ -118,7 +117,7 @@ def spatial_operator_entry(
 
 @wp.func
 def propagate_spatial_jacobian_column(
-    accumulated: Vec6d,
+    accumulated: wp.spatial_vectord,
     omega: wp.vec3d,
     translation: wp.vec3d,
     angle_sq: wp.float64,
@@ -131,7 +130,7 @@ def propagate_spatial_jacobian_column(
     active_indices: wp.array2d[wp.int32],
     active_scales: wp.array2d[wp.float64],
     segment_jacobian: wp.array4d[wp.float64],
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Propagate one body-Jacobian column through a constant-strain step.
 
     Args:
@@ -153,8 +152,8 @@ def propagate_spatial_jacobian_column(
         Propagated six-dimensional body-Jacobian column.
     """
 
-    source = Vec6d()
-    basis = Vec6d()
+    source = wp.spatial_vectord()
+    basis = wp.spatial_vectord()
     row = int(0)
     while row < 6:
         source[row] = segment_jacobian[environment, segment, row, column]
@@ -209,7 +208,7 @@ def spatial_pose_segment_states_kernel(
         row += 1
     segment = int(0)
     while segment < segment_lengths.shape[0]:
-        xi = Vec6d()
+        xi = wp.spatial_vectord()
         local = int(0)
         while local < 6:
             xi[local] = reference_strain[segment, local]
@@ -285,7 +284,7 @@ def spatial_segment_states_kernel(
         row += 1
     segment = int(0)
     while segment < num_segments:
-        xi = Vec6d()
+        xi = wp.spatial_vectord()
         local = int(0)
         while local < 6:
             xi[local] = reference_strain[segment, local]
@@ -417,7 +416,7 @@ def spatial_cooperative_segment_states_kernel(
         )
 
         length = segment_lengths[segment]
-        accumulated = Vec6d(
+        accumulated = wp.spatial_vectord(
             length * xi_shared[0],
             length * xi_shared[1],
             length * xi_shared[2],
@@ -578,7 +577,7 @@ def write_spatial_sample_jacobian(
         None. One output slice is written in place.
     """
 
-    xi = Vec6d()
+    xi = wp.spatial_vectord()
     k = int(0)
     while k < 6:
         xi[k] = segment_strain[environment, segment, k]
@@ -654,7 +653,7 @@ def spatial_pose_samples_kernel(
             segment = i
         i += 1
     segment = wp.max(0, wp.min(segment, num_segments - 1))
-    xi = Vec6d()
+    xi = wp.spatial_vectord()
     k = int(0)
     while k < 6:
         xi[k] = segment_strain[environment, segment, k]
@@ -709,7 +708,7 @@ def spatial_jacobian_samples_kernel(
         i += 1
     segment = wp.max(0, wp.min(segment, num_segments - 1))
     local_s = abscissa - segment_starts[segment]
-    xi = Vec6d()
+    xi = wp.spatial_vectord()
     k = int(0)
     while k < 6:
         xi[k] = segment_strain[environment, segment, k]
@@ -779,7 +778,7 @@ def spatial_samples_kernel(
         i += 1
     segment = wp.max(0, wp.min(segment, num_segments - 1))
     local_s = abscissa - segment_starts[segment]
-    xi = Vec6d()
+    xi = wp.spatial_vectord()
     k = int(0)
     while k < 6:
         xi[k] = segment_strain[environment, segment, k]

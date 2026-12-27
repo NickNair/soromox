@@ -7,7 +7,7 @@ from typing import Any
 import warp as wp
 
 from soromox.execution.warp.common.se2 import planar_bracket_linear
-from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+from soromox.execution.warp.common.se3 import _ad_action
 
 
 @wp.func
@@ -57,7 +57,7 @@ def _bracket(left: wp.vec3d, right: wp.vec3d):
 
 
 @wp.func
-def _bracket(left: Vec6d, right: Vec6d):  # noqa: F811 - Warp overload
+def _bracket(left: wp.spatial_vectord, right: wp.spatial_vectord):  # noqa: F811 - Warp overload
     """Compute the SE(3) Lie bracket.
 
     Args:

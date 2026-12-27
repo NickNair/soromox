@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d
 from soromox.execution.warp.rod.strain import (
     RodStrainData,
     strain_column,
@@ -72,7 +71,11 @@ def threadlike_strain_component(
 
 @wp.func
 def project_threadlike_moment(
-    basis: wp.array4d[wp.float64], segment: int, point: int, local: int, moment: Vec6d
+    basis: wp.array4d[wp.float64],
+    segment: int,
+    point: int,
+    local: int,
+    moment: wp.spatial_vectord,
 ) -> wp.float64:
     """Project a routed wrench onto one strain-basis column.
 
@@ -247,7 +250,7 @@ def _gvs_local_moment(
     routing_intercepts: wp.array2d[wp.float64],
     routing_slopes: wp.array2d[wp.float64],
     epsilons: wp.array[wp.float64],
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Evaluate one routed local moment from a prepared GVS strain.
 
     Args:
@@ -291,7 +294,7 @@ def _gvs_local_moment(
     if norm > epsilons[0]:
         tangent = tangent_raw / norm
     moment = wp.cross(offset, tangent)
-    return Vec6d(
+    return wp.spatial_vectord(
         moment[0],
         moment[1],
         moment[2],

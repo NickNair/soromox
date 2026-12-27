@@ -26,7 +26,7 @@ import warp as wp
 
 from ....common.floating_base import _root_rotation, _root_rotation_direction
 from ....common.motion_subspace.se3 import local_motion_directional_derivatives
-from ....common.se3 import Vec6d, _ad_action, _transport_motion, _transport_wrench
+from ....common.se3 import _ad_action, _transport_motion, _transport_wrench
 from ....common.spatial import (
     _load_spatial_vector,
     _rotate_spatial_vector,
@@ -71,29 +71,29 @@ class SpatialPointJVPData:
 
     rotation: wp.array2d[wp.mat33d]
     translation: wp.array2d[wp.vec3d]
-    omega: wp.array2d[Vec6d]
-    omega_dot: wp.array2d[Vec6d]
-    omega_ddot: wp.array2d[Vec6d]
-    local_velocity: wp.array2d[Vec6d]
-    local_acceleration: wp.array2d[Vec6d]
-    entrance_velocity: wp.array2d[Vec6d]
-    entrance_acceleration: wp.array2d[Vec6d]
-    pre_transport_acceleration: wp.array2d[Vec6d]
-    point_velocity: wp.array2d[Vec6d]
-    point_wrench: wp.array2d[Vec6d]
-    child_wrench: wp.array2d[Vec6d]
-    root_wrench: wp.array[Vec6d]
-    projection: wp.array2d[Vec6d]
+    omega: wp.array2d[wp.spatial_vectord]
+    omega_dot: wp.array2d[wp.spatial_vectord]
+    omega_ddot: wp.array2d[wp.spatial_vectord]
+    local_velocity: wp.array2d[wp.spatial_vectord]
+    local_acceleration: wp.array2d[wp.spatial_vectord]
+    entrance_velocity: wp.array2d[wp.spatial_vectord]
+    entrance_acceleration: wp.array2d[wp.spatial_vectord]
+    pre_transport_acceleration: wp.array2d[wp.spatial_vectord]
+    point_velocity: wp.array2d[wp.spatial_vectord]
+    point_wrench: wp.array2d[wp.spatial_vectord]
+    child_wrench: wp.array2d[wp.spatial_vectord]
+    root_wrench: wp.array[wp.spatial_vectord]
+    projection: wp.array2d[wp.spatial_vectord]
 
-    domega: wp.array2d[Vec6d]
-    pose_direction: wp.array2d[Vec6d]
-    local_dv: wp.array2d[Vec6d]
-    local_da: wp.array2d[Vec6d]
-    entrance_dv: wp.array2d[Vec6d]
-    entrance_da: wp.array2d[Vec6d]
-    point_dwrench: wp.array2d[Vec6d]
-    child_dwrench: wp.array2d[Vec6d]
-    projection_direction: wp.array2d[Vec6d]
+    domega: wp.array2d[wp.spatial_vectord]
+    pose_direction: wp.array2d[wp.spatial_vectord]
+    local_dv: wp.array2d[wp.spatial_vectord]
+    local_da: wp.array2d[wp.spatial_vectord]
+    entrance_dv: wp.array2d[wp.spatial_vectord]
+    entrance_da: wp.array2d[wp.spatial_vectord]
+    point_dwrench: wp.array2d[wp.spatial_vectord]
+    child_dwrench: wp.array2d[wp.spatial_vectord]
+    projection_direction: wp.array2d[wp.spatial_vectord]
 
 
 @wp.func
@@ -131,7 +131,7 @@ def _twist(
     q: wp.array2d[wp.float64],
     v: wp.array2d[wp.float64],
     a: wp.array2d[wp.float64],
-    reference: Vec6d,
+    reference: wp.spatial_vectord,
 ):
     """Integrate strain and its time derivatives up to one point.
 
@@ -152,8 +152,8 @@ def _twist(
     segment = node // count
     distance = data.points[segment, node % count]
     xi = reference
-    xid = Vec6d()
-    xidd = Vec6d()
+    xid = wp.spatial_vectord()
+    xidd = wp.spatial_vectord()
     for k in range(6):
         column = data.indices[segment, k]
         if column >= 0:
@@ -192,7 +192,13 @@ def _point_terms(data: SpatialPointJVPData):
 
 
 @wp.func
-def _motion(data: SpatialPointJVPData, state: int, node: int, v: Vec6d, a: Vec6d):
+def _motion(
+    data: SpatialPointJVPData,
+    state: int,
+    node: int,
+    v: wp.spatial_vectord,
+    a: wp.spatial_vectord,
+):
     """Transport motion from the segment entrance to a point.
 
     Args:
@@ -219,7 +225,12 @@ def _motion(data: SpatialPointJVPData, state: int, node: int, v: Vec6d, a: Vec6d
 
 @wp.func
 def _motion_direction(
-    data: SpatialPointJVPData, state: int, row: int, node: int, dv: Vec6d, da: Vec6d
+    data: SpatialPointJVPData,
+    state: int,
+    row: int,
+    node: int,
+    dv: wp.spatial_vectord,
+    da: wp.spatial_vectord,
 ):
     """Differentiate motion transport using ``dX = -X ad(pose_direction)``.
 
@@ -265,8 +276,8 @@ def _entrances(data: SpatialPointJVPData, state: int):
         None. Writes entrance velocities and accelerations and caches the acceleration
         before transport at each interior tip.
     """
-    v = Vec6d()
-    a = Vec6d()
+    v = wp.spatial_vectord()
+    a = wp.spatial_vectord()
     if data.floating:
         v, rotated, bias = root_state(data, state, _root_rotation(data.q, state))
         a = rotated + bias
@@ -303,7 +314,9 @@ def _entrances_and_local_directions(data: SpatialPointJVPData):
         row = index // nodes
         node = index % nodes
         state = row // _directions(data)
-        dw, drate, dacc = _twist(data, node, row, data.dq, data.dv, data.da, Vec6d())
+        dw, drate, dacc = _twist(
+            data, node, row, data.dq, data.dv, data.da, wp.spatial_vectord()
+        )
         pose, dr, drho = local_motion_directional_derivatives(
             data.omega[state, node],
             data.omega_dot[state, node],
@@ -331,8 +344,8 @@ def _entrance_directions(data: SpatialPointJVPData, row: int):
         entrance.
     """
     state = row // _directions(data)
-    dv = Vec6d()
-    da = Vec6d()
+    dv = wp.spatial_vectord()
+    da = wp.spatial_vectord()
     if data.floating:
         rotation = _root_rotation(data.q, state)
         v, rotated, bias = root_state(data, state, rotation)
@@ -419,7 +432,7 @@ def _wrenches(data: SpatialPointJVPData, state: int):
     """
     count = data.points.shape[1]
     massive = data.masses.shape[0] // data.points.shape[0]
-    wrench = Vec6d()
+    wrench = wp.spatial_vectord()
     for offset in range(data.points.shape[0]):
         segment = data.points.shape[0] - 1 - offset
         tip = (segment + 1) * count - 1
@@ -497,7 +510,7 @@ def _wrench_directions(data: SpatialPointJVPData):
     state = row // _directions(data)
     count = data.points.shape[1]
     massive = data.masses.shape[0] // data.points.shape[0]
-    dw = Vec6d()
+    dw = wp.spatial_vectord()
     for offset in range(data.points.shape[0]):
         segment = data.points.shape[0] - 1 - offset
         tip = (segment + 1) * count - 1
@@ -537,8 +550,8 @@ def _project(data: SpatialPointJVPData):
     count = data.points.shape[1]
     segment = node // count
     point = node % count
-    wrench = Vec6d()
-    dw = Vec6d()
+    wrench = wp.spatial_vectord()
+    dw = wp.spatial_vectord()
     if point < data.masses.shape[0] // data.points.shape[0]:
         wrench = data.point_wrench[state, node]
         dw = data.point_dwrench[row, node]
@@ -568,8 +581,8 @@ def _coordinates(data: SpatialPointJVPData):
     row, segment = wp.tid()
     directions = _directions(data)
     state = row // directions
-    value = Vec6d()
-    tangent = Vec6d()
+    value = wp.spatial_vectord()
+    tangent = wp.spatial_vectord()
     for point in range(data.points.shape[1]):
         node = segment * data.points.shape[1] + point
         if row % directions == 0:
@@ -624,7 +637,7 @@ def prepare_inertial_force_and_jvp(
             raise ValueError(f"Expected spatial {name} on {device}")
         setattr(data, name, values)
 
-    def workspace(size, width, dtype=Vec6d):
+    def workspace(size, width, dtype=wp.spatial_vectord):
         """Allocate a workspace for one field of the spatial recurrence.
 
         Args:
@@ -645,7 +658,7 @@ def prepare_inertial_force_and_jvp(
     data.rotation = workspace(batch_size, nodes, wp.mat33d)
     data.translation = workspace(batch_size, nodes, wp.vec3d)
     if data.floating:
-        data.root_wrench = wp.empty(batch_size, dtype=Vec6d, device=device)
+        data.root_wrench = wp.empty(batch_size, dtype=wp.spatial_vectord, device=device)
     for name in (
         "omega",
         "omega_dot",

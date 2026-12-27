@@ -10,7 +10,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_derivatives,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _ad_action,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
@@ -77,7 +76,7 @@ def spatial_local_operators_kernel(
     segment = environment_point // points_per_segment
     point = environment_point - segment * points_per_segment
 
-    xi = Vec6d(
+    xi = wp.spatial_vectord(
         reference_strain[segment, 0],
         reference_strain[segment, 1],
         reference_strain[segment, 2],
@@ -85,7 +84,7 @@ def spatial_local_operators_kernel(
         reference_strain[segment, 4],
         reference_strain[segment, 5],
     )
-    xid = Vec6d()
+    xid = wp.spatial_vectord()
     local = int(0)
     while local < SPATIAL_DIM:
         global_index = active_indices[segment, local]
@@ -127,7 +126,7 @@ def spatial_local_operators_kernel(
 
     local = int(0)
     while local < SPATIAL_DIM:
-        basis = Vec6d()
+        basis = wp.spatial_vectord()
         basis[local] = s
         tangent_column = _left_action(accumulated, basis, coefficients)
         transported_column = _adjoint_inverse_action(
@@ -161,7 +160,7 @@ def spatial_local_operators_kernel(
         accumulated,
         accumulated_dot,
         accumulated_dot,
-        Vec6d(),
+        wp.spatial_vectord(),
         coefficients,
         coefficient_derivatives * angle_sq_dot,
     )
@@ -464,7 +463,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
                             k,
                         )
                         k += 1
-                    local_eta = Vec6d(
+                    local_eta = wp.spatial_vectord(
                         local_velocity[operator_base_row + 0, 0],
                         local_velocity[operator_base_row + 1, 0],
                         local_velocity[operator_base_row + 2, 0],
@@ -472,7 +471,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
                         local_velocity[operator_base_row + 4, 0],
                         local_velocity[operator_base_row + 5, 0],
                     )
-                    transported_source = Vec6d(
+                    transported_source = wp.spatial_vectord(
                         transported_velocity_shared[0],
                         transported_velocity_shared[1],
                         transported_velocity_shared[2],

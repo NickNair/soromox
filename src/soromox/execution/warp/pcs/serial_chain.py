@@ -16,7 +16,6 @@ from ..common.planar_inertia import planar_mass_action, planar_momentum_wrench
 from ..common.relative_kinematics import _transport
 from ..common.se2 import _constant_strain_operators, planar_bracket_linear
 from ..common.se3 import (
-    Vec6d,
     _ad_action,
     _exponential_transform,
     _left_action,
@@ -101,11 +100,11 @@ def _planar_point_motion(
 
 @wp.func
 def _spatial_point_motion(
-    step: Vec6d,
-    rate: Vec6d,
-    velocity: Vec6d,
-    acceleration: Vec6d,
-) -> tuple[wp.mat44d, wp.vec4d, Vec6d, Vec6d]:
+    step: wp.spatial_vectord,
+    rate: wp.spatial_vectord,
+    velocity: wp.spatial_vectord,
+    acceleration: wp.spatial_vectord,
+) -> tuple[wp.mat44d, wp.vec4d, wp.spatial_vectord, wp.spatial_vectord]:
     """Propagate spatial motion from the segment entrance to one sample.
 
     Args:
@@ -128,7 +127,7 @@ def _spatial_point_motion(
         step,
         rate,
         rate,
-        Vec6d(),
+        wp.spatial_vectord(),
         coefficients,
         spatial_left_jacobian_derivatives(angle_sq) * angle_sq_dot,
     )
@@ -149,7 +148,7 @@ def _make_serial_chain(planar: bool) -> wp.Kernel:
         A fused kernel that integrates a batch of independent rods.
     """
     d = 3 if planar else 6
-    vector = wp.vec3d if planar else Vec6d
+    vector = wp.vec3d if planar else wp.spatial_vectord
     mass_action = planar_mass_action if planar else spatial_mass_action
 
     @wp.kernel(enable_backward=False, module="unique")
@@ -276,7 +275,7 @@ def _make_serial_chain(planar: bool) -> wp.Kernel:
                                     tangent[i, k] * scales[segment, k]
                                 )
                         else:
-                            basis = Vec6d()
+                            basis = wp.spatial_vectord()
                             basis[k] = s
                             column_step = _transport(
                                 transform, _left_action(step, basis, coefficients)

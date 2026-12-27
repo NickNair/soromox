@@ -21,7 +21,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_second_derivatives,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _ad_action,
     _angular_dot,
     _angular_linear_dot,
@@ -36,11 +35,11 @@ wp.set_module_options({"enable_backward": False})
 
 @wp.func
 def integrated_twist_directional_derivatives(
-    omega: Vec6d,
-    omega_dot: Vec6d,
-    omega_ddot: Vec6d,
-    direction: Vec6d,
-) -> tuple[Vec6d, Vec6d, Vec6d]:
+    omega: wp.spatial_vectord,
+    omega_dot: wp.spatial_vectord,
+    omega_ddot: wp.spatial_vectord,
+    direction: wp.spatial_vectord,
+) -> tuple[wp.spatial_vectord, wp.spatial_vectord, wp.spatial_vectord]:
     """Differentiate tangent-map motion terms along one twist direction.
 
     Matrix-free counterpart of ``integrated_twist_derivative_blocks`` in
@@ -71,13 +70,13 @@ def integrated_twist_directional_derivatives(
     # rate terms propagate the time derivative of the same recurrence.
     velocity_power = omega_dot
     acceleration_power = omega_ddot
-    rate_power = Vec6d()
-    velocity_q = Vec6d()
-    acceleration_q = Vec6d()
-    rate_q = Vec6d()
-    velocity = Vec6d()
-    acceleration = Vec6d()
-    convective = Vec6d()
+    rate_power = wp.spatial_vectord()
+    velocity_q = wp.spatial_vectord()
+    acceleration_q = wp.spatial_vectord()
+    rate_q = wp.spatial_vectord()
+    velocity = wp.spatial_vectord()
+    acceleration = wp.spatial_vectord()
+    convective = wp.spatial_vectord()
     for r in range(4):
         rate_q = (
             _ad_action(omega_dot, velocity_q)
@@ -111,8 +110,8 @@ def integrated_twist_directional_derivatives(
 
 @wp.func
 def wrench_projection_directional_derivative(
-    omega: Vec6d, wrench: Vec6d, direction: Vec6d
-) -> Vec6d:
+    omega: wp.spatial_vectord, wrench: wp.spatial_vectord, direction: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Differentiate the transposed tangent action on a fixed wrench.
 
     Matrix-free counterpart of ``integrated_wrench_projection_jacobian`` in
@@ -135,8 +134,8 @@ def wrench_projection_directional_derivative(
     # momentum_wrench(xi, w) = -ad(xi).T @ w, so the transposed powers are
     # A.T @ p = -momentum_wrench(omega, p) and D(A.T)[d] @ p = -momentum_wrench(d, p).
     power = wrench
-    power_direction = Vec6d()
-    result = Vec6d()
+    power_direction = wp.spatial_vectord()
+    result = wp.spatial_vectord()
     for r in range(4):
         power_direction = -momentum_wrench(omega, power_direction) - momentum_wrench(
             direction, power
@@ -148,18 +147,20 @@ def wrench_projection_directional_derivative(
 
 @wp.func
 def motion_and_directions(
-    omega: Vec6d,
-    omega_dot: Vec6d,
-    omega_ddot: Vec6d,
+    omega: wp.spatial_vectord,
+    omega_dot: wp.spatial_vectord,
+    omega_ddot: wp.spatial_vectord,
     weights: wp.vec4d,
     weights_dot: wp.vec4d,
-    omega_direction: Vec6d,
-    omega_dot_direction: Vec6d,
-    omega_ddot_direction: Vec6d,
+    omega_direction: wp.spatial_vectord,
+    omega_dot_direction: wp.spatial_vectord,
+    omega_ddot_direction: wp.spatial_vectord,
     weights_direction: wp.vec4d,
     weights_dot_direction: wp.vec4d,
     with_acceleration: bool,
-) -> tuple[Vec6d, Vec6d, Vec6d, Vec6d]:
+) -> tuple[
+    wp.spatial_vectord, wp.spatial_vectord, wp.spatial_vectord, wp.spatial_vectord
+]:
     """Evaluate motion and variations with reduced left or right tangent weights.
 
     The tangent is I + w0 A + w1 A² + w2 L A + w3 L A², where
@@ -194,8 +195,8 @@ def motion_and_directions(
         + _reduced_action(dp, dq, weights)
         + _reduced_action(p, q, weights_direction)
     )
-    acceleration = Vec6d()
-    acceleration_direction = Vec6d()
+    acceleration = wp.spatial_vectord()
+    acceleration_direction = wp.spatial_vectord()
     if with_acceleration:
         tp = _ad_action(omega, omega_ddot)
         tq = _ad_action(omega_dot, p) + _ad_action(omega, tp)
@@ -241,13 +242,13 @@ def _weight_correction(x: wp.float64, k: wp.float64, c: wp.vec4d) -> wp.vec4d:
 
 @wp.func
 def local_motion_directional_derivatives(
-    omega: Vec6d,
-    omega_dot: Vec6d,
-    omega_ddot: Vec6d,
-    omega_direction: Vec6d,
-    omega_dot_direction: Vec6d,
-    omega_ddot_direction: Vec6d,
-) -> tuple[Vec6d, Vec6d, Vec6d]:
+    omega: wp.spatial_vectord,
+    omega_dot: wp.spatial_vectord,
+    omega_ddot: wp.spatial_vectord,
+    omega_direction: wp.spatial_vectord,
+    omega_dot_direction: wp.spatial_vectord,
+    omega_ddot_direction: wp.spatial_vectord,
+) -> tuple[wp.spatial_vectord, wp.spatial_vectord, wp.spatial_vectord]:
     """Differentiate the local motion of one node along a twist variation.
 
     Matrix-free counterpart of ``motion_subspace_with_derivatives`` in

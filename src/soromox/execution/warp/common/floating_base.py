@@ -9,7 +9,6 @@ from soromox.execution.warp.common.rotations import (
     _quaternion_rotation_transpose_entry,
     _quaternion_rotation_matrix,
 )
-from soromox.execution.warp.common.se3 import Vec6d
 
 wp.set_module_options({"enable_backward": False})
 
@@ -31,7 +30,7 @@ def _root_rotation(base_pose: wp.array2d[wp.float64], environment: int) -> wp.ma
 @wp.func
 def _root_rotation_direction(
     q: wp.array2d[wp.float64], dq: wp.array2d[wp.float64], state: int, row: int
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Body angular variation of a normalized scalar-last quaternion.
 
     The imaginary part of 2 * inverse(q) * dq includes the derivative
@@ -40,7 +39,7 @@ def _root_rotation_direction(
     xyz = wp.vec3d(q[state, 0], q[state, 1], q[state, 2])
     w = q[state, 3]
     norm_sq = wp.dot(xyz, xyz) + w * w
-    result = Vec6d()
+    result = wp.spatial_vectord()
     if norm_sq > wp.float64(0.0):
         dxyz = wp.vec3d(dq[row, 0], dq[row, 1], dq[row, 2])
         angle = (wp.float64(2.0) / norm_sq) * (
@@ -52,7 +51,7 @@ def _root_rotation_direction(
 
 
 @wp.func
-def _root_jacobian_column(rotation: wp.mat33d, column: int) -> Vec6d:
+def _root_jacobian_column(rotation: wp.mat33d, column: int) -> wp.spatial_vectord:
     """Return a column of the angular and linear velocity map diag(R.T, R.T).
 
     Args:
@@ -62,7 +61,7 @@ def _root_jacobian_column(rotation: wp.mat33d, column: int) -> Vec6d:
     Returns:
         Six entries of the base velocity map, zero for an internal coordinate.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     if column < 3:
         for row in range(3):
             result[row] = rotation[row, column]
@@ -89,13 +88,17 @@ def _root_motion(rotation: wp.mat33d, v: wp.array2d[wp.float64], environment: in
         v[environment, 3], v[environment, 4], v[environment, 5]
     )
     bias = -wp.cross(omega, linear)
-    velocity = Vec6d(omega[0], omega[1], omega[2], linear[0], linear[1], linear[2])
+    velocity = wp.spatial_vectord(
+        omega[0], omega[1], omega[2], linear[0], linear[1], linear[2]
+    )
     zero = wp.float64(0.0)
-    return velocity, Vec6d(zero, zero, zero, bias[0], bias[1], bias[2])
+    return velocity, wp.spatial_vectord(zero, zero, zero, bias[0], bias[1], bias[2])
 
 
 @wp.func
-def _root_gravity(rotation: wp.mat33d, gravity: wp.array[wp.float64]) -> Vec6d:
+def _root_gravity(
+    rotation: wp.mat33d, gravity: wp.array[wp.float64]
+) -> wp.spatial_vectord:
     """Express both parts of the spatial gravity vector in the base frame.
 
     Args:
@@ -107,7 +110,9 @@ def _root_gravity(rotation: wp.mat33d, gravity: wp.array[wp.float64]) -> Vec6d:
     """
     angular = rotation * wp.vec3d(gravity[0], gravity[1], gravity[2])
     linear = rotation * wp.vec3d(gravity[3], gravity[4], gravity[5])
-    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+    return wp.spatial_vectord(
+        angular[0], angular[1], angular[2], linear[0], linear[1], linear[2]
+    )
 
 
 @wp.func

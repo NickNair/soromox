@@ -9,7 +9,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_coefficients,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
     _adjoint_inverse_transpose_action,
@@ -78,8 +77,8 @@ def spatial_segment_pose_twist_kernel(
 
     segment = int(0)
     while segment < segment_lengths.shape[0]:
-        xi = Vec6d()
-        xid = Vec6d()
+        xi = wp.spatial_vectord()
+        xid = wp.spatial_vectord()
         local = int(0)
         while local < SPATIAL_DIM:
             xi[local] = reference_strain[segment, local]
@@ -175,8 +174,8 @@ def spatial_pose_twist_samples_kernel(
         i += 1
     segment = wp.max(0, wp.min(segment, num_segments - 1))
     local_s = abscissa - segment_starts[segment]
-    xi = Vec6d()
-    xid = Vec6d()
+    xi = wp.spatial_vectord()
+    xid = wp.spatial_vectord()
     row = int(0)
     while row < SPATIAL_DIM:
         xi[row] = segment_strain[environment, segment, row]
@@ -268,7 +267,7 @@ def spatial_sample_vjp_kernel(
         i += 1
     segment = wp.max(0, wp.min(segment, num_segments - 1))
     local_s = abscissa - segment_starts[segment]
-    xi = Vec6d()
+    xi = wp.spatial_vectord()
     row = int(0)
     while row < SPATIAL_DIM:
         xi[row] = segment_strain[environment, segment, row]
@@ -311,7 +310,7 @@ def spatial_sample_vjp_kernel(
         wp.atomic_add(segment_wrench, environment, segment, row, source_wrench[row])
         active = active_indices[segment, row]
         if active >= 0:
-            basis = Vec6d()
+            basis = wp.spatial_vectord()
             basis[row] = local_s * active_scales[segment, row]
             tangent = _left_action(accumulated, basis, coefficients)
             effort = wp.float64(0.0)
@@ -350,7 +349,7 @@ def spatial_segment_vjp_kernel(
     environment = wp.tid()
     segment = segment_lengths.shape[0] - 1
     while segment >= 0:
-        xi = Vec6d()
+        xi = wp.spatial_vectord()
         row = int(0)
         while row < SPATIAL_DIM:
             xi[row] = segment_strain[environment, segment, row]
@@ -375,7 +374,7 @@ def spatial_segment_vjp_kernel(
             segment_wrench[environment, segment, row] += source_wrench[row]
             active = active_indices[segment, row]
             if active >= 0:
-                basis = Vec6d()
+                basis = wp.spatial_vectord()
                 basis[row] = length * active_scales[segment, row]
                 tangent = _left_action(accumulated, basis, coefficients)
                 effort = wp.float64(0.0)
@@ -419,7 +418,7 @@ def spatial_cooperative_segment_vjp_kernel(
     barrier = wp.tile_zeros(shape=(1,), dtype=wp.int32, storage="shared")
     segment = segment_lengths.shape[0] - 1
     while segment >= 0:
-        xi = Vec6d()
+        xi = wp.spatial_vectord()
         row = int(0)
         while row < SPATIAL_DIM:
             xi[row] = segment_strain[environment, segment, row]
@@ -461,7 +460,7 @@ def spatial_cooperative_segment_vjp_kernel(
             segment_wrench[environment, segment, lane] += source_wrench[lane]
             active = active_indices[segment, lane]
             if active >= 0:
-                basis = Vec6d()
+                basis = wp.spatial_vectord()
                 basis[lane] = length * active_scales[segment, lane]
                 tangent = _left_action(accumulated, basis, coefficients)
                 effort = wp.float64(0.0)

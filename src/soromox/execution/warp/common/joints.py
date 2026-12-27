@@ -15,7 +15,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_derivatives,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _ad_action,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
@@ -39,7 +38,7 @@ def _joint_strain(
     local_to_global: wp.array2d[wp.int32],
     environment: int,
     segment: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Assemble one joint exponential coordinate from active coordinates.
 
     Args:
@@ -53,7 +52,7 @@ def _joint_strain(
     Returns:
         Six-dimensional joint exponential coordinate.
     """
-    value = Vec6d(
+    value = wp.spatial_vectord(
         reference[segment, 0],
         reference[segment, 1],
         reference[segment, 2],
@@ -79,7 +78,7 @@ def _joint_strain_rate(
     local_to_global: wp.array2d[wp.int32],
     environment: int,
     segment: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Assemble one joint exponential-coordinate rate.
 
     Args:
@@ -92,7 +91,7 @@ def _joint_strain_rate(
     Returns:
         Six-dimensional joint exponential-coordinate rate.
     """
-    value = Vec6d()
+    value = wp.spatial_vectord()
     base_row = segment * SPATIAL_DIM
     # Keep the six component updates static: dynamic indexed updates lose replay values.
     for local_column in range(local_to_global.shape[1]):
@@ -107,7 +106,7 @@ def _joint_strain_rate(
 @wp.func
 def _joint_basis_column(
     basis: wp.array2d[wp.float64], segment: int, column: int
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Load one six-dimensional local joint-basis column.
 
     Args:
@@ -119,7 +118,7 @@ def _joint_basis_column(
         Selected spatial basis column.
     """
     base_row = segment * SPATIAL_DIM
-    return Vec6d(
+    return wp.spatial_vectord(
         basis[base_row + 0, column],
         basis[base_row + 1, column],
         basis[base_row + 2, column],
@@ -205,7 +204,12 @@ def joint_terms_at(data: JointTermsData, work_item: int):
         omega, translation, angle_sq, exponential_coefficients, velocity
     )
     derivative_velocity = _left_total_derivative_action(
-        xi, xid, xid, Vec6d(), coefficients, coefficient_derivatives * angle_sq_dot
+        xi,
+        xid,
+        xid,
+        wp.spatial_vectord(),
+        coefficients,
+        coefficient_derivatives * angle_sq_dot,
     )
     for row in range(SPATIAL_DIM):
         data.tangent_dot_v[output_base_row + row, 0] = derivative_velocity[row]
@@ -216,7 +220,7 @@ def joint_terms_at(data: JointTermsData, work_item: int):
             )
             adjoint_array[output_base_row + row, column] = adjoint_value
     for column in range(SPATIAL_DIM):
-        adjoint_column = Vec6d()
+        adjoint_column = wp.spatial_vectord()
         for row in range(SPATIAL_DIM):
             adjoint_column[row] = adjoint_array[output_base_row + row, column]
         derivative_column = -_ad_action(eta, adjoint_column)

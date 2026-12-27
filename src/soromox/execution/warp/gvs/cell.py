@@ -12,7 +12,6 @@ from __future__ import annotations
 import warp as wp
 
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _adjoint_inverse_entry,
 )
 from soromox.execution.warp.gvs.strain_parameterization import (
@@ -538,7 +537,7 @@ def prepare_parameterized_cell(
     projection[3] = state[_LEFT_COEFFICIENTS]
     projection[4] = state[_EXP_COEFFICIENTS]
     projection[5] = state[_TRANSLATION]
-    projection[6] = Vec6d(
+    projection[6] = wp.spatial_vectord(
         state[_ALPHA, 0],
         state[_COMMUTATOR, 0],
         state[_ANGLE_SQ, 0],

@@ -12,7 +12,6 @@ import numpy as np
 import warp as wp
 from jax import Array
 
-from soromox.execution.warp.common.se3 import Vec6d
 from soromox.execution.warp.rod.strain import (
     RodStrainData,
     strain_column,
@@ -134,7 +133,7 @@ def material_point(
         increment = strain_value(
             data.field, segment, s, data.q_internal, environment, length
         )
-        gi, gj = Vec6d(), Vec6d()
+        gi, gj = wp.spatial_vectord(), wp.spatial_vectord()
         if local_i >= 0:
             gi = strain_column(
                 data.field, segment, s, data.q_internal, environment, local_i, length

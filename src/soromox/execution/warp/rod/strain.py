@@ -5,8 +5,6 @@ from typing import Any
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d
-
 from .basis import _basis_slot_value
 
 
@@ -212,7 +210,7 @@ def strain_column(
     item: int,
     column: int,
     length: wp.float64,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """One six-component column of the physical strain-coordinate Jacobian.
 
     Args:
@@ -228,7 +226,7 @@ def strain_column(
     Returns:
         One six-component column of the physical strain-coordinate Jacobian.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for term in range(data.kinds.shape[1]):
         kind = data.kinds[segment, term]
         if kind != 0:
@@ -307,7 +305,7 @@ def strain_value(
     q: wp.array2d[wp.float64],
     item: int,
     length: wp.float64,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Physical six-component strain increment, excluding reference strain.
 
     Args:
@@ -322,7 +320,7 @@ def strain_value(
     Returns:
         Physical six-component strain increment, excluding reference strain.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for term in range(data.kinds.shape[1]):
         kind = data.kinds[segment, term]
         if kind != 0:

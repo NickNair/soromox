@@ -16,7 +16,6 @@ from soromox.execution.warp.common.magnus import (
     magnus_weights,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _ad_action,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
@@ -42,7 +41,7 @@ def _load_sparse_column(
     cell_item: int,
     segment: int,
     column: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Load one sparse spatial basis column.
 
     Args:
@@ -55,7 +54,7 @@ def _load_sparse_column(
     Returns:
         Six-dimensional column with at most one nonzero entry.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     row = rows[segment, column]
     if row >= 0:
         result[row] = values[cell_item, column]
@@ -71,7 +70,7 @@ def _dynamic_strain(
     cell_item: int,
     segment: int,
     coordinate_item: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Assemble spatially varying strain at one integration cell endpoint.
 
     Args:
@@ -86,7 +85,7 @@ def _dynamic_strain(
     Returns:
         Six-dimensional strain at the selected cell endpoint.
     """
-    value = Vec6d(
+    value = wp.spatial_vectord(
         reference[cell_item, 0],
         reference[cell_item, 1],
         reference[cell_item, 2],
@@ -110,7 +109,7 @@ def _dynamic_strain_rate(
     cell_item: int,
     segment: int,
     coordinate_item: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Assemble spatially varying strain rate at one cell endpoint.
 
     Args:
@@ -124,7 +123,7 @@ def _dynamic_strain_rate(
     Returns:
         Six-dimensional strain rate at the selected cell endpoint.
     """
-    value = Vec6d()
+    value = wp.spatial_vectord()
     for column in range(velocities.shape[1]):
         velocity = velocities[coordinate_item, column]
         row = basis_rows[segment, column]
@@ -157,10 +156,10 @@ CellKinematics = wp.types.matrix(shape=(16, 6), dtype=wp.float64)
 
 @wp.func
 def cell_kinematics_from_samples(
-    xi1: Vec6d,
-    xid1: Vec6d,
-    xi2: Vec6d,
-    xid2: Vec6d,
+    xi1: wp.spatial_vectord,
+    xid1: wp.spatial_vectord,
+    xi2: wp.spatial_vectord,
+    xid2: wp.spatial_vectord,
     length: wp.float64,
     width: wp.float64,
     constant_strain: int,
@@ -330,7 +329,7 @@ def cell_tangent_column(
     cell_item: int,
     segment: int,
     local_column: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Map a sparse strain-basis column through the cell exponential.
 
     Args:
@@ -345,7 +344,7 @@ def cell_tangent_column(
         local_column: Padded segment-local basis column.
 
     Returns:
-        result (Vec6d): Six-vector tangent column in angular-linear order.
+        result (wp.spatial_vectord): Six-vector tangent column in angular-linear order.
     """
     basis1 = _load_sparse_column(basis_z1, basis_rows, cell_item, segment, local_column)
     magnus_basis = state[_LENGTH, 0] * state[_WIDTH, 0] * basis1
@@ -374,7 +373,9 @@ def cell_tangent_column(
 
 
 @wp.func
-def cell_velocity_from_bias(state: CellKinematics, magnus_basis_dot_v: Vec6d):
+def cell_velocity_from_bias(
+    state: CellKinematics, magnus_basis_dot_v: wp.spatial_vectord
+):
     """Tangent velocity and bias for either fixed or configuration-dependent fields.
 
     Args:
@@ -437,12 +438,12 @@ def cell_velocity_terms(state: CellKinematics):
         state: CellKinematics containing strain values and rates at cell endpoints.
 
     Returns:
-        result (tuple[Vec6d, Vec6d, Vec6d]): Tuple (link_velocity, step_velocity,
-            tangent_dot_v) of spatial six-vectors. The step velocity is transported
-            by the cell inverse adjoint; the last term is the time derivative of the
-            tangent acting on velocity.
+        Three ``wp.spatial_vectord`` values in order, the link velocity, step
+        velocity and time derivative of the tangent applied to velocity.
+        The step velocity is the link velocity transported by the inverse
+        adjoint of the cell.
     """
-    magnus_basis_dot_v = Vec6d()
+    magnus_basis_dot_v = wp.spatial_vectord()
     if state[_CONSTANT_STRAIN, 0] == 0:
         magnus_basis_dot_v = (
             wp.float64(2.0)
@@ -529,7 +530,11 @@ def _write_cell_adjoint_column(
 
 @wp.func
 def _write_cell_motion(
-    data: RodCellTermsData, item: int, link: Vec6d, step: Vec6d, derivative: Vec6d
+    data: RodCellTermsData,
+    item: int,
+    link: wp.spatial_vectord,
+    step: wp.spatial_vectord,
+    derivative: wp.spatial_vectord,
 ):
     """Store the link velocity, step velocity and tangent derivative for one cell.
 
@@ -721,15 +726,15 @@ def _prepare_parameterized_cell(data: RodCellTermsData, item: int):
 
 @wp.func
 def _project_parameterized_cell_tangent(
-    g1: Vec6d,
-    g2: Vec6d,
-    xi1: Vec6d,
-    xi2: Vec6d,
-    magnus: Vec6d,
+    g1: wp.spatial_vectord,
+    g2: wp.spatial_vectord,
+    xi1: wp.spatial_vectord,
+    xi2: wp.spatial_vectord,
+    magnus: wp.spatial_vectord,
     alpha: wp.float64,
     commutator: wp.float64,
     coefficients: wp.vec4d,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Apply the common Magnus and exponential tangent to two strain columns.
 
     Args:
@@ -758,13 +763,13 @@ def _parameterized_cell_tangent(
     length: wp.float64,
     z1: wp.float64,
     z2: wp.float64,
-    xi1: Vec6d,
-    xi2: Vec6d,
-    magnus: Vec6d,
+    xi1: wp.spatial_vectord,
+    xi2: wp.spatial_vectord,
+    magnus: wp.spatial_vectord,
     alpha: wp.float64,
     commutator: wp.float64,
     coefficients: wp.vec4d,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Project one strain Jacobian column through the prepared Magnus step.
 
     Args:

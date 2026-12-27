@@ -7,7 +7,7 @@ from typing import Any
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+from soromox.execution.warp.common.se3 import _ad_action
 from soromox.execution.warp.common.spatial_inertia import _mass_vector_action
 from soromox.execution.warp.common.storage import _vector_value
 
@@ -17,7 +17,9 @@ SPATIAL_DIM = 6
 
 
 @wp.func
-def _load_spatial_vector(values: wp.array2d[wp.float64], item: int) -> Vec6d:
+def _load_spatial_vector(
+    values: wp.array2d[wp.float64], item: int
+) -> wp.spatial_vectord:
     """Load one six-vector from item-major storage.
 
     Args:
@@ -28,7 +30,7 @@ def _load_spatial_vector(values: wp.array2d[wp.float64], item: int) -> Vec6d:
         Six-dimensional spatial vector stored at ``item``.
     """
 
-    return Vec6d(
+    return wp.spatial_vectord(
         values[item, 0],
         values[item, 1],
         values[item, 2],
@@ -41,7 +43,7 @@ def _load_spatial_vector(values: wp.array2d[wp.float64], item: int) -> Vec6d:
 @wp.func
 def _load_spatial_vector3d(
     values: wp.array3d[wp.float64], environment: int, item: int
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Load one six-vector from batched item-major storage.
 
     Args:
@@ -53,7 +55,7 @@ def _load_spatial_vector3d(
         Six-dimensional spatial vector stored at ``environment, item``.
     """
 
-    return Vec6d(
+    return wp.spatial_vectord(
         values[environment, item, 0],
         values[environment, item, 1],
         values[environment, item, 2],
@@ -64,7 +66,9 @@ def _load_spatial_vector3d(
 
 
 @wp.func
-def _store_spatial_vector(values: wp.array2d[wp.float64], item: int, value: Vec6d):
+def _store_spatial_vector(
+    values: wp.array2d[wp.float64], item: int, value: wp.spatial_vectord
+):
     """Store one six-vector in item-major storage.
 
     Args:
@@ -82,8 +86,8 @@ def _store_spatial_vector(values: wp.array2d[wp.float64], item: int, value: Vec6
 
 @wp.func
 def _flattened_matrix_action(
-    matrix: wp.array2d[wp.float64], base_row: int, value: Vec6d
-) -> Vec6d:
+    matrix: wp.array2d[wp.float64], base_row: int, value: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Apply one flattened six-by-six matrix to a spatial vector.
 
     Args:
@@ -95,7 +99,7 @@ def _flattened_matrix_action(
         Matrix action on ``value``.
     """
 
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for row in range(SPATIAL_DIM):
         for column in range(SPATIAL_DIM):
             result[row] += matrix[base_row + row, column] * value[column]
@@ -104,8 +108,8 @@ def _flattened_matrix_action(
 
 @wp.func
 def _flattened_matrix_transpose_action(
-    matrix: wp.array2d[wp.float64], base_row: int, value: Vec6d
-) -> Vec6d:
+    matrix: wp.array2d[wp.float64], base_row: int, value: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Apply the transpose of one flattened six-by-six matrix.
 
     Args:
@@ -117,7 +121,7 @@ def _flattened_matrix_transpose_action(
         Transposed matrix action on ``value``.
     """
 
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for column in range(SPATIAL_DIM):
         for row in range(SPATIAL_DIM):
             result[column] += matrix[base_row + row, column] * value[row]
@@ -125,21 +129,27 @@ def _flattened_matrix_transpose_action(
 
 
 @wp.func
-def _rotate_spatial_vector(rotation: wp.mat33d, x: Vec6d) -> Vec6d:
+def _rotate_spatial_vector(
+    rotation: wp.mat33d, x: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Change the axes of the angular and linear parts at a common origin."""
     angular = rotation * wp.vec3d(x[0], x[1], x[2])
     linear = rotation * wp.vec3d(x[3], x[4], x[5])
-    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+    return wp.spatial_vectord(
+        angular[0], angular[1], angular[2], linear[0], linear[1], linear[2]
+    )
 
 
 @wp.func
-def _swap_halves(x: Vec6d) -> Vec6d:
+def _swap_halves(x: wp.spatial_vectord) -> wp.spatial_vectord:
     """Exchange the angular and linear parts to apply a transposed tangent."""
-    return Vec6d(x[3], x[4], x[5], x[0], x[1], x[2])
+    return wp.spatial_vectord(x[3], x[4], x[5], x[0], x[1], x[2])
 
 
 @wp.func
-def _rotate_spatial_to_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
+def _rotate_spatial_to_inertial(
+    pose: wp.mat44d, value: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Rotate a body-frame spatial vector into the inertial frame.
 
     Args:
@@ -150,7 +160,7 @@ def _rotate_spatial_to_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
         Inertial-frame spatial vector.
     """
 
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for row in range(SPATIAL_DIM):
         local_row = row if row < 3 else row - 3
         offset = 0 if row < 3 else 3
@@ -160,7 +170,9 @@ def _rotate_spatial_to_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
 
 
 @wp.func
-def _rotate_spatial_from_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
+def _rotate_spatial_from_inertial(
+    pose: wp.mat44d, value: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Rotate an inertial-frame spatial cotangent into the body frame.
 
     Args:
@@ -171,7 +183,7 @@ def _rotate_spatial_from_inertial(pose: wp.mat44d, value: Vec6d) -> Vec6d:
         Body-frame spatial cotangent.
     """
 
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for row in range(SPATIAL_DIM):
         local_row = row if row < 3 else row - 3
         offset = 0 if row < 3 else 3
@@ -206,7 +218,7 @@ def _coadjoint_wrench(
     base_row: int,
     masses: wp.array2d[wp.float64],
     quadrature: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Combine inertial acceleration and coadjoint momentum terms.
 
     Args:
@@ -232,8 +244,8 @@ def _coadjoint_wrench(
         _vector_value(velocity_first, velocity_second, use_first, base_row, 4),
         _vector_value(velocity_first, velocity_second, use_first, base_row, 5),
     )
-    momentum = Vec6d()
-    acceleration = Vec6d()
+    momentum = wp.spatial_vectord()
+    acceleration = wp.spatial_vectord()
     for row in range(SPATIAL_DIM):
         momentum[row] = _mass_vector_action(
             masses,
@@ -256,7 +268,7 @@ def _coadjoint_wrench(
     moment = wp.vec3d(momentum[0], momentum[1], momentum[2])
     force = wp.vec3d(momentum[3], momentum[4], momentum[5])
     angular, linear = spatial_momentum_components(omega, linear_velocity, moment, force)
-    return acceleration + Vec6d(
+    return acceleration + wp.spatial_vectord(
         angular[0], angular[1], angular[2], linear[0], linear[1], linear[2]
     )
 
@@ -271,7 +283,7 @@ def _diagonal_coadjoint_wrench(
     base_row: int,
     masses: wp.array2d[wp.float64],
     quadrature: int,
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Combine inertial acceleration and coadjoint momentum terms.
 
     Args:
@@ -308,7 +320,7 @@ def _diagonal_coadjoint_wrench(
         masses[quadrature, 5] * linear_velocity[2],
     )
     angular, linear = spatial_momentum_components(omega, linear_velocity, moment, force)
-    return Vec6d(
+    return wp.spatial_vectord(
         masses[quadrature, 0]
         * _vector_value(derivative_first, derivative_second, use_first, base_row, 0)
         + angular[0],
@@ -331,7 +343,9 @@ def _diagonal_coadjoint_wrench(
 
 
 @wp.func
-def _motion_action(matrix: wp.array2d[wp.float64], base: int, value: Vec6d) -> Vec6d:
+def _motion_action(
+    matrix: wp.array2d[wp.float64], base: int, value: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Apply a spatial motion transform using its repeated block structure.
 
     Args:
@@ -343,7 +357,7 @@ def _motion_action(matrix: wp.array2d[wp.float64], base: int, value: Vec6d) -> V
     Returns:
         The operator times ``value`` as a six-component vector.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for row in range(3):
         for k in range(3):
             result[row] += matrix[base + row, k] * value[k]
@@ -353,7 +367,9 @@ def _motion_action(matrix: wp.array2d[wp.float64], base: int, value: Vec6d) -> V
 
 
 @wp.func
-def _force_action(matrix: wp.array2d[wp.float64], base: int, value: Vec6d) -> Vec6d:
+def _force_action(
+    matrix: wp.array2d[wp.float64], base: int, value: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Apply the transpose of a spatial motion transform to a wrench.
 
     Args:
@@ -365,7 +381,7 @@ def _force_action(matrix: wp.array2d[wp.float64], base: int, value: Vec6d) -> Ve
     Returns:
         The transposed operator times ``value``, preserving motion-force duality.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for row in range(3):
         for k in range(3):
             result[row] += matrix[base + k, row] * value[k]
@@ -375,7 +391,9 @@ def _force_action(matrix: wp.array2d[wp.float64], base: int, value: Vec6d) -> Ve
 
 
 @wp.func
-def _column_vector(values: wp.array2d[wp.float64], row: int, column: int) -> Vec6d:
+def _column_vector(
+    values: wp.array2d[wp.float64], row: int, column: int
+) -> wp.spatial_vectord:
     """Read a spatial vector from a column of a flattened workspace.
 
     Args:
@@ -386,14 +404,16 @@ def _column_vector(values: wp.array2d[wp.float64], row: int, column: int) -> Vec
     Returns:
         Six-component vector read from ``values[row:row + 6, column]``.
     """
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for k in range(6):
         result[k] = values[row + k, column]
     return result
 
 
 @wp.func
-def momentum_wrench(velocity: Vec6d, momentum: Vec6d) -> Vec6d:
+def momentum_wrench(
+    velocity: wp.spatial_vectord, momentum: wp.spatial_vectord
+) -> wp.spatial_vectord:
     """Compute the convective wrench from body velocity and momentum.
 
     Args:
@@ -401,8 +421,8 @@ def momentum_wrench(velocity: Vec6d, momentum: Vec6d) -> Vec6d:
         momentum: Six-vector of angular and linear momentum in the same frame.
 
     Returns:
-        result (Vec6d): Moment/force six-vector representing the spatial velocity cross-dual
-            action.
+        A ``wp.spatial_vectord`` holding the convective moment followed by the
+        convective force, both expressed in the body frame.
     """
     omega = wp.vec3d(velocity[0], velocity[1], velocity[2])
     linear = wp.vec3d(velocity[3], velocity[4], velocity[5])
@@ -411,7 +431,9 @@ def momentum_wrench(velocity: Vec6d, momentum: Vec6d) -> Vec6d:
     moment, force = spatial_momentum_components(
         omega, linear, angular_momentum, linear_momentum
     )
-    return Vec6d(moment[0], moment[1], moment[2], force[0], force[1], force[2])
+    return wp.spatial_vectord(
+        moment[0], moment[1], moment[2], force[0], force[1], force[2]
+    )
 
 
 @wp.func
@@ -419,10 +441,10 @@ def transport_joint_motion(
     adjoint: wp.array2d[wp.float64],
     adjoint_dot: wp.array2d[wp.float64],
     base: int,
-    velocity: Vec6d,
-    bias: Vec6d,
-    relative_velocity: Vec6d,
-    tangent_dot: Vec6d,
+    velocity: wp.spatial_vectord,
+    bias: wp.spatial_vectord,
+    relative_velocity: wp.spatial_vectord,
+    tangent_dot: wp.spatial_vectord,
 ):
     """Propagate body velocity and convective acceleration through a joint.
 
@@ -449,10 +471,10 @@ def transport_joint_motion(
 def transport_cell_motion(
     adjoint: wp.array2d[wp.float64],
     base: int,
-    velocity: Vec6d,
-    bias: Vec6d,
-    tangent_dot: Vec6d,
-    step_velocity: Vec6d,
+    velocity: wp.spatial_vectord,
+    bias: wp.spatial_vectord,
+    tangent_dot: wp.spatial_vectord,
+    step_velocity: wp.spatial_vectord,
 ):
     """Propagate body velocity and convective acceleration through a Magnus cell.
 

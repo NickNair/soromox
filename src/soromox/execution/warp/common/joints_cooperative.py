@@ -11,7 +11,6 @@ from soromox.execution.warp.common.lie_algebra.jacobian_coefficients import (
     spatial_left_jacobian_derivatives,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _ad_action,
     _adjoint_inverse_action,
     _adjoint_inverse_entry,
@@ -133,7 +132,7 @@ def cooperative_joint_terms_at(
     wp.tile_scatter_masked(
         translation_shared, translation_index, translation_value, translation_index < 3
     )
-    xi = Vec6d(
+    xi = wp.spatial_vectord(
         xi_shared[0],
         xi_shared[1],
         xi_shared[2],
@@ -141,7 +140,7 @@ def cooperative_joint_terms_at(
         xi_shared[4],
         xi_shared[5],
     )
-    xid = Vec6d(
+    xid = wp.spatial_vectord(
         xid_shared[0],
         xid_shared[1],
         xid_shared[2],
@@ -162,7 +161,12 @@ def cooperative_joint_terms_at(
             xi[0] * xid[0] + xi[1] * xid[1] + xi[2] * xid[2]
         )
         derivative_velocity = _left_total_derivative_action(
-            xi, xid, xid, Vec6d(), coefficients, coefficient_derivatives * angle_sq_dot
+            xi,
+            xid,
+            xid,
+            wp.spatial_vectord(),
+            coefficients,
+            coefficient_derivatives * angle_sq_dot,
         )
         row = int(0)
         while row < SPATIAL_DIM:
@@ -173,7 +177,7 @@ def cooperative_joint_terms_at(
     eta_component = lane
     eta_value = wp.float64(0.0)
     if eta_component < SPATIAL_DIM:
-        velocity = Vec6d(
+        velocity = wp.spatial_vectord(
             joint_velocity[output_base_row + 0, 0],
             joint_velocity[output_base_row + 1, 0],
             joint_velocity[output_base_row + 2, 0],
@@ -212,7 +216,7 @@ def cooperative_joint_terms_at(
     wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
     column = lane
     if column < SPATIAL_DIM:
-        adjoint_column = Vec6d(
+        adjoint_column = wp.spatial_vectord(
             adjoint[output_base_row + 0, column],
             adjoint[output_base_row + 1, column],
             adjoint[output_base_row + 2, column],
@@ -221,7 +225,7 @@ def cooperative_joint_terms_at(
             adjoint[output_base_row + 5, column],
         )
         derivative_column = -_ad_action(
-            Vec6d(
+            wp.spatial_vectord(
                 eta_shared[0],
                 eta_shared[1],
                 eta_shared[2],

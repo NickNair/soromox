@@ -17,7 +17,7 @@ from soromox.execution.warp.common.magnus import (
     magnus_weights,
 )
 from soromox.execution.warp.common.motion_subspace import se2, se3
-from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+from soromox.execution.warp.common.se3 import _ad_action
 from soromox.execution.warp.common.spatial import _load_spatial_vector3d
 from soromox.execution.warp.rod.jets import planar, spatial
 from soromox.systems._inertia_derivatives import local_operators
@@ -57,9 +57,9 @@ def _planar_motion_kernel(
 
 @wp.kernel
 def _spatial_motion_kernel(
-    data: wp.array2d[Vec6d],
+    data: wp.array2d[wp.spatial_vectord],
     # outputs
-    out: wp.array2d[Vec6d],
+    out: wp.array2d[wp.spatial_vectord],
 ):
     """Evaluate spatial motion and wrench derivatives.
 
@@ -86,7 +86,7 @@ def _spatial_motion_kernel(
     "dim,kernel,vector",
     [
         (3, _planar_motion_kernel, wp.vec3d),
-        (6, _spatial_motion_kernel, Vec6d),
+        (6, _spatial_motion_kernel, wp.spatial_vectord),
     ],
 )
 def test_motion_directions(dim: int, kernel: wp.Kernel, vector: type) -> None:
@@ -237,9 +237,9 @@ def test_local_motion_directions_match_jax(joint, scale):
 
 @wp.kernel
 def _local_motion_from_variations_kernel(
-    twists: wp.array[Vec6d],
+    twists: wp.array[wp.spatial_vectord],
     # outputs
-    out: wp.array[Vec6d],
+    out: wp.array[wp.spatial_vectord],
 ):
     """Evaluate local motion variations from complete twist variations.
 
@@ -315,7 +315,7 @@ def test_planar_local_motion_directions_match_jax(angle: float) -> None:
     "kernel,vector,dim,translation",
     [
         (_planar_local_motion_kernel, wp.vec3d, 3, 1),
-        (_local_motion_from_variations_kernel, Vec6d, 6, 3),
+        (_local_motion_from_variations_kernel, wp.spatial_vectord, 6, 3),
     ],
 )
 def test_local_motion_keeps_twist_curvature(
@@ -377,7 +377,9 @@ def _planar_body_bias(inputs: wp.array2d[wp.vec3d], out: wp.array2d[wp.vec3d]):
 
 
 @wp.kernel(enable_backward=False)
-def _spatial_body_motion(inputs: wp.array2d[Vec6d], out: wp.array2d[Vec6d]):
+def _spatial_body_motion(
+    inputs: wp.array2d[wp.spatial_vectord], out: wp.array2d[wp.spatial_vectord]
+):
     """Check motion and axis slots against the full proximal derivative.
 
     Args:
@@ -414,12 +416,15 @@ def _spatial_body_motion(inputs: wp.array2d[Vec6d], out: wp.array2d[Vec6d]):
     out[i, 4] = axis_direction
     out[i, 5] = -ref_velocity
     out[i, 6] = unused_direction
-    out[i, 7] = Vec6d()
+    out[i, 7] = wp.spatial_vectord()
 
 
 @pytest.mark.parametrize(
     "kernel,vector,width,columns",
-    [(_planar_body_bias, wp.vec3d, 3, 2), (_spatial_body_motion, Vec6d, 6, 8)],
+    [
+        (_planar_body_bias, wp.vec3d, 3, 2),
+        (_spatial_body_motion, wp.spatial_vectord, 6, 8),
+    ],
 )
 def test_body_motion_directions(kernel, vector, width, columns, native_warp_device):
     """Compare both optimized body rules with the original analytical derivatives.

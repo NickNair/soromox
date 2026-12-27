@@ -14,7 +14,6 @@ from soromox.execution.warp.common.magnus import (
     magnus_weights,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _adjoint_inverse_action,
     _adjoint_inverse_transpose_action,
     _exponential_transform,
@@ -92,7 +91,7 @@ def gvs_node_pose_twist_at(
     num_segments = segment_lengths.shape[0]
     num_cells = num_cells_array[0]
     current_pose = wp.mat44d()
-    current_twist = Vec6d()
+    current_twist = wp.spatial_vectord()
     row = int(0)
     while row < 4:
         column = int(0)
@@ -106,7 +105,7 @@ def gvs_node_pose_twist_at(
         current_pose = current_pose * _relative_pose_from_inverse_adjoint(
             joint_adjoint, joint_base
         )
-        joint_twist = Vec6d()
+        joint_twist = wp.spatial_vectord()
         row = int(0)
         while row < SPATIAL_DIM:
             joint_twist[row] = joint_velocity[joint_base + row, 0]
@@ -125,7 +124,7 @@ def gvs_node_pose_twist_at(
             current_pose = current_pose * _relative_pose_from_inverse_adjoint(
                 cell_adjoint, cell_base
             )
-            link_twist = Vec6d()
+            link_twist = wp.spatial_vectord()
             row = int(0)
             while row < SPATIAL_DIM:
                 link_twist[row] = cell_link_velocity[cell_base + row, 0]
@@ -344,10 +343,10 @@ def gvs_pose_twist_samples_at(
     ds = width * length
     node_item = (environment * num_segments + segment) * (num_cells + 1) + cell
     base_pose = _load_node_pose(node_pose, node_item)
-    xi1 = Vec6d()
-    xi2 = Vec6d()
-    xid1 = Vec6d()
-    xid2 = Vec6d()
+    xi1 = wp.spatial_vectord()
+    xi2 = wp.spatial_vectord()
+    xid1 = wp.spatial_vectord()
+    xid2 = wp.spatial_vectord()
     local = int(0)
     reference_item = segment * num_cells + cell
     x1 = x_base + magnus_points[0] * width
@@ -691,8 +690,8 @@ def gvs_sample_vjp_at(
     ds = width * length
     node_item = (environment * num_segments + segment) * (num_cells + 1) + cell
     base_pose = _load_node_pose(node_pose, node_item)
-    xi1 = Vec6d()
-    xi2 = Vec6d()
+    xi1 = wp.spatial_vectord()
+    xi2 = wp.spatial_vectord()
     local = int(0)
     reference_item = segment * num_cells + cell
     x1 = x_base + magnus_points[0] * width
@@ -762,8 +761,8 @@ def gvs_sample_vjp_at(
         global_index = link_local_to_global[segment, local]
         basis_row = link_basis_rows[segment, local]
         if global_index >= 0 and (basis_row >= 0 or strain.kinds.shape[0] > 0):
-            basis_z1 = Vec6d()
-            basis_z2 = Vec6d()
+            basis_z1 = wp.spatial_vectord()
+            basis_z2 = wp.spatial_vectord()
             if strain.kinds.shape[0] > 0:
                 basis_z1 = strain_column(
                     strain, segment, x1, q_internal, environment, local, length

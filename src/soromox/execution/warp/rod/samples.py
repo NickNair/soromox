@@ -14,7 +14,6 @@ from soromox.execution.warp.common.magnus import (
     magnus_weights,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _adjoint_inverse_action,
     _exponential_transform,
     _forward_coefficients,
@@ -165,9 +164,9 @@ def write_sample_jacobian(
     s_normalized_base: wp.float64,
     width: wp.float64,
     ds: wp.float64,
-    magnus: Vec6d,
-    xi1: Vec6d,
-    xi2: Vec6d,
+    magnus: wp.spatial_vectord,
+    xi1: wp.spatial_vectord,
+    xi2: wp.spatial_vectord,
     pose: wp.mat44d,
     link_global_to_local: wp.array2d[wp.int32],
     link_basis_rows: wp.array2d[wp.int32],
@@ -229,12 +228,12 @@ def write_sample_jacobian(
     # Retained floating histories also contain the six base velocity columns.
     base_columns = node_jacobian.shape[1] - jacobians.shape[3]
     for column in range(column_start, jacobians.shape[3], column_stride):
-        tangent = Vec6d()
+        tangent = wp.spatial_vectord()
         local = link_global_to_local[segment, column]
         if local >= 0:
             if constant_strain:
                 row_index = link_basis_rows[segment, local]
-                direction = Vec6d()
+                direction = wp.spatial_vectord()
                 scale = ds
                 if row_index < 3 and scale_rotations_array[0] != 0:
                     scale = ds / segment_lengths[segment]
@@ -288,15 +287,15 @@ def write_sample_jacobian(
                         local,
                         x2,
                     )
-                    basis_z1 = Vec6d()
-                    basis_z2 = Vec6d()
+                    basis_z1 = wp.spatial_vectord()
+                    basis_z2 = wp.spatial_vectord()
                     basis_z1[basis_row] = value_z1
                     basis_z2[basis_row] = value_z2
                     magnus_basis = magnus_jacobian_action(
                         xi1, xi2, basis_z1, basis_z2, alpha, commutator_coefficient
                     )
                     tangent = _left_action(magnus, magnus_basis, coefficients)
-        source = Vec6d()
+        source = wp.spatial_vectord()
         for k in range(SPATIAL_DIM):
             source[k] = (
                 node_jacobian[node_item * SPATIAL_DIM + k, base_columns + column]
@@ -463,7 +462,7 @@ class RodSamplesData:
 @wp.func
 def _sample_strain_at(
     data: RodSamplesData, environment: int, segment: int, s_normalized: wp.float64
-) -> Vec6d:
+) -> wp.spatial_vectord:
     """Evaluate the strain increment at a Magnus point.
 
     Args:
@@ -484,7 +483,7 @@ def _sample_strain_at(
             environment,
             data.segment_lengths[segment],
         )
-    result = Vec6d()
+    result = wp.spatial_vectord()
     for local in range(data.link_local_to_global.shape[1]):
         global_index = data.link_local_to_global[segment, local]
         row = data.link_basis_rows[segment, local]
@@ -539,9 +538,9 @@ def sample_cell_at(
     node_item = (environment * num_segments + segment) * (num_cells + 1) + cell
     base_pose = _load_node_pose(data.node_pose, node_item)
     reference_item = segment * num_cells + cell
-    xi1 = Vec6d()
-    xi2 = Vec6d()
-    magnus = Vec6d()
+    xi1 = wp.spatial_vectord()
+    xi2 = wp.spatial_vectord()
+    magnus = wp.spatial_vectord()
     constant_strain = data.link_constant_strain[segment] != 0
     if constant_strain:
         # Lie brackets of identical strains vanish, including their total derivative.

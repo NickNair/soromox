@@ -4,7 +4,6 @@
 import numpy as np
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d
 from soromox.execution.warp.rod.strain import (
     RodStrainData,
     StrainSample,
@@ -121,7 +120,7 @@ def strain_columns_from_derivatives(
     Returns:
         First and second nodal strain-Jacobian columns, each a six-vector.
     """
-    first, second = Vec6d(), Vec6d()
+    first, second = wp.spatial_vectord(), wp.spatial_vectord()
     for term in range(data.kinds.shape[1]):
         kind = data.kinds[segment, term]
         ia, ib, ic = (

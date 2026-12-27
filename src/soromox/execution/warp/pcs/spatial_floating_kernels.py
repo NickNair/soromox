@@ -7,7 +7,7 @@ import warp as wp
 
 from soromox.execution.warp.common.floating_base import _spatial_root_jacobian_entry
 from soromox.execution.warp.common.rotations import _quaternion_rotation_matrix
-from soromox.execution.warp.common.se3 import Vec6d, _ad_action
+from soromox.execution.warp.common.se3 import _ad_action
 from soromox.execution.warp.common.spatial import _coadjoint_wrench
 from soromox.execution.warp.common.spatial_inertia import (
     _mass_jacobian_action,
@@ -279,7 +279,7 @@ def spatial_floating_persistent_chain_kernel(
                         k,
                     )
                     k += 1
-                local_eta = Vec6d(
+                local_eta = wp.spatial_vectord(
                     local_velocity[operator_base_row + 0, 0],
                     local_velocity[operator_base_row + 1, 0],
                     local_velocity[operator_base_row + 2, 0],
@@ -287,7 +287,7 @@ def spatial_floating_persistent_chain_kernel(
                     local_velocity[operator_base_row + 4, 0],
                     local_velocity[operator_base_row + 5, 0],
                 )
-                transported_source = Vec6d(
+                transported_source = wp.spatial_vectord(
                     transported_velocity_shared[0],
                     transported_velocity_shared[1],
                     transported_velocity_shared[2],

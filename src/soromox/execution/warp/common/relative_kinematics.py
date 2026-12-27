@@ -20,7 +20,6 @@ from soromox.execution.warp.common.magnus import (
 )
 from soromox.execution.warp.common.rotations import _quaternion_rotation_matrix
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _exponential_transform,
     _left_action,
 )
@@ -122,7 +121,7 @@ class RelativeKinematicsOperands(eqx.Module):
 
 
 @wp.func
-def _transport(transform: wp.mat44d, vector: Vec6d) -> Vec6d:
+def _transport(transform: wp.mat44d, vector: wp.spatial_vectord) -> wp.spatial_vectord:
     """Apply an inverse adjoint to an angular-linear vector."""
     rotation = wp.mat33d()
     translation = wp.vec3d()
@@ -135,7 +134,9 @@ def _transport(transform: wp.mat44d, vector: Vec6d) -> Vec6d:
         wp.vec3d(vector[3], vector[4], vector[5]) - wp.cross(translation, angular)
     )
     angular = wp.transpose(rotation) @ angular
-    return Vec6d(angular[0], angular[1], angular[2], linear[0], linear[1], linear[2])
+    return wp.spatial_vectord(
+        angular[0], angular[1], angular[2], linear[0], linear[1], linear[2]
+    )
 
 
 @wp.kernel(enable_backward=False)
@@ -210,10 +211,10 @@ def relative_kinematics_kernel(
     """
     environment, segment, lane = wp.tid()
     pose = wp.identity(n=4, dtype=wp.float64)
-    derivative = Vec6d()
+    derivative = wp.spatial_vectord()
     for cell in range(distances.shape[1]):
-        xi1, xi2 = Vec6d(), Vec6d()
-        b1, b2 = Vec6d(), Vec6d()
+        xi1, xi2 = wp.spatial_vectord(), wp.spatial_vectord()
+        b1, b2 = wp.spatial_vectord(), wp.spatial_vectord()
         for row in range(6):
             index = segment * distances.shape[1] + cell
             xi1[row] = strains[environment, index, 0, row]
@@ -252,7 +253,7 @@ def relative_kinematics_kernel(
                     joint_jacobians[environment, segment, row, lane - 1] = derivative[
                         row
                     ]
-                derivative = Vec6d()
+                derivative = wp.spatial_vectord()
     if lane == 0:
         for row in range(4):
             for column in range(4):

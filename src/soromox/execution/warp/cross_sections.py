@@ -32,9 +32,6 @@ __all__ = [
     "project_rod_material_kernel",
 ]
 
-# Define this locally: the dynamics spatial helpers disable Warp autodiff.
-Vec6d = wp.types.vector(length=6, dtype=wp.float64)
-
 
 _PI = wp.constant(wp.float64(3.141592653589793))
 
@@ -616,10 +613,10 @@ def _section_diagonals(props: wp.vec4d, elastic: wp.vec3d):
     polar, iy, iz, area = props[0], props[1], props[2], props[3]
     sy, sz, torsion = elastic[0], elastic[1], elastic[2]
     zero = wp.float64(0.0)
-    inertia = Vec6d(polar, iy, iz, area, area, area)
-    young = Vec6d(zero, iy, iz, area, zero, zero)
-    shear = Vec6d(torsion, zero, zero, zero, sy, sz)
-    damping = Vec6d(
+    inertia = wp.spatial_vectord(polar, iy, iz, area, area, area)
+    young = wp.spatial_vectord(zero, iy, iz, area, zero, zero)
+    shear = wp.spatial_vectord(torsion, zero, zero, zero, sy, sz)
+    damping = wp.spatial_vectord(
         torsion,
         wp.float64(3.0) * iy,
         wp.float64(3.0) * iz,
@@ -653,9 +650,9 @@ def rod_section_values(
             (-1, 0.5].
 
     Returns:
-        result (tuple[Vec6d, Vec6d, Vec6d, Vec6d]): Inertia, unit Young's modulus,
-            unit shear modulus and unit viscosity diagonals in angular-linear order.
-            Rotational entries have units [m^4], translational entries [m^2].
+        Four ``wp.spatial_vectord`` diagonals for inertia, unit Young's modulus,
+        unit shear modulus and unit viscosity. Angular entries have units of
+        m^4 and precede the three linear entries in m^2.
     """
     cavity = wp.vec2d(wp.float64(0.0))
     if hollow:

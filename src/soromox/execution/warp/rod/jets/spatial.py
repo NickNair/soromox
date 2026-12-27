@@ -16,7 +16,6 @@ from ...common.lie_algebra.jacobian_coefficients import (
 )
 from ...common.magnus import magnus_node, magnus_weights
 from ...common.motion_subspace.se3 import motion_and_directions
-from ...common.se3 import Vec6d
 from ...common.spatial import spatial_momentum_components
 from ...derivative_method import (
     DERIVATIVE_METHOD_ANALYTICAL,
@@ -722,7 +721,7 @@ def _spatial_parts(vector: SpatialVectorJet):
         Value and direction in angular, linear order.
     """
     return (
-        Vec6d(
+        wp.spatial_vectord(
             vector.w[0].value,
             vector.w[1].value,
             vector.w[2].value,
@@ -730,7 +729,7 @@ def _spatial_parts(vector: SpatialVectorJet):
             vector.u[1].value,
             vector.u[2].value,
         ),
-        Vec6d(
+        wp.spatial_vectord(
             vector.w[0].grad[0],
             vector.w[1].grad[0],
             vector.w[2].grad[0],
@@ -768,7 +767,7 @@ def _weight_parts(weights: _AdjointPolynomialWeights):
 
 
 @wp.func
-def _spatial_jet(value: Vec6d, direction: Vec6d):
+def _spatial_jet(value: wp.spatial_vectord, direction: wp.spatial_vectord):
     """Pair a spatial value with its direction.
 
     Args:

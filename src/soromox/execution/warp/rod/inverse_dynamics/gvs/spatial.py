@@ -47,7 +47,6 @@ from soromox.execution.warp.common.motion_subspace.se3 import (
     local_motion_directional_derivatives,
 )
 from soromox.execution.warp.common.se3 import (
-    Vec6d,
     _ad_action,
     _transport_motion,
     _transport_wrench,
@@ -177,7 +176,7 @@ class SpatialInertialForceAndJVPData:
     """
 
     floating: bool
-    root_wrench: wp.array[Vec6d]
+    root_wrench: wp.array[wp.spatial_vectord]
     joint_q_indices: wp.array2d[wp.int32]
     q: wp.array2d[wp.float64]
     v: wp.array2d[wp.float64]
@@ -208,13 +207,13 @@ class SpatialInertialForceAndJVPData:
     num_cells: wp.array[wp.int32]
     node_rotation: wp.array2d[wp.mat33d]
     node_translation: wp.array2d[wp.vec3d]
-    node_state: wp.array3d[Vec6d]
+    node_state: wp.array3d[wp.spatial_vectord]
     chain: wp.array[wp.vec2i]
-    projection: wp.array3d[Vec6d]
-    node_motion: wp.array3d[Vec6d]
-    node_directions: wp.array3d[Vec6d]
-    projection_directions: wp.array3d[Vec6d]
-    node_force_directions: wp.array2d[Vec6d]
+    projection: wp.array3d[wp.spatial_vectord]
+    node_motion: wp.array3d[wp.spatial_vectord]
+    node_directions: wp.array3d[wp.spatial_vectord]
+    projection_directions: wp.array3d[wp.spatial_vectord]
+    node_force_directions: wp.array2d[wp.spatial_vectord]
     force: wp.array2d[wp.float64]
     force_jvp: wp.array2d[wp.float64]
 
@@ -340,15 +339,15 @@ def inertial_state_terms_at(
     cells = data.num_cells[0]
     segment = node // (cells + 1)
     cell = node % (cells + 1) - 1
-    omega = Vec6d()
-    omega_dot = Vec6d()
-    omega_ddot = Vec6d()
-    xi1 = Vec6d()
-    xi2 = Vec6d()
-    xi_dot1 = Vec6d()
-    xi_dot2 = Vec6d()
-    xi_ddot1 = Vec6d()
-    xi_ddot2 = Vec6d()
+    omega = wp.spatial_vectord()
+    omega_dot = wp.spatial_vectord()
+    omega_ddot = wp.spatial_vectord()
+    xi1 = wp.spatial_vectord()
+    xi2 = wp.spatial_vectord()
+    xi_dot1 = wp.spatial_vectord()
+    xi_dot2 = wp.spatial_vectord()
+    xi_ddot1 = wp.spatial_vectord()
+    xi_ddot2 = wp.spatial_vectord()
     alpha = wp.float64(0.0)
     coefficient = wp.float64(0.0)
     if cell < 0:
@@ -407,7 +406,7 @@ def inertial_state_terms_at(
     data.node_state[state, node, _SAMPLE_DOT2] = xi_dot2
     data.node_state[state, node, _SAMPLE_DDOT1] = xi_ddot1
     data.node_state[state, node, _SAMPLE_DDOT2] = xi_ddot2
-    scalars = Vec6d()
+    scalars = wp.spatial_vectord()
     scalars[0] = alpha
     scalars[1] = coefficient
     data.node_state[state, node, _SCALARS] = scalars
@@ -440,14 +439,14 @@ def inertial_direction_terms_at(
     cell = node % (cells + 1) - 1
     state = row // _directions(data)
     omega = data.node_state[state, node, _OMEGA]
-    omega_direction = Vec6d()
-    omega_dot_direction = Vec6d()
-    omega_ddot_direction = Vec6d()
+    omega_direction = wp.spatial_vectord()
+    omega_dot_direction = wp.spatial_vectord()
+    omega_ddot_direction = wp.spatial_vectord()
     xi1 = data.node_state[state, node, _SAMPLE1]
     xi2 = data.node_state[state, node, _SAMPLE2]
     coefficient = data.node_state[state, node, _SCALARS][1]
-    dxi1 = Vec6d()
-    dxi2 = Vec6d()
+    dxi1 = wp.spatial_vectord()
+    dxi2 = wp.spatial_vectord()
     if cell < 0:
         joints = data.joint_local_to_global
         joint_basis = data.joint_basis
@@ -539,12 +538,12 @@ def _make_chain_sweep(*, write_state: bool, directional: bool) -> wp.Function:
         state = row
         if wp.static(directional and not write_state):
             state = row // _directions(data)
-        velocity = Vec6d()
-        acceleration = Vec6d()
-        velocity_direction = Vec6d()
-        acceleration_direction = Vec6d()
+        velocity = wp.spatial_vectord()
+        acceleration = wp.spatial_vectord()
+        velocity_direction = wp.spatial_vectord()
+        acceleration_direction = wp.spatial_vectord()
         rotation = wp.mat33d()
-        angle = Vec6d()
+        angle = wp.spatial_vectord()
         if data.floating:
             rotation = _root_rotation(data.q, state)
             velocity, rotated, bias = root_state(data, state, rotation)
@@ -586,8 +585,8 @@ def _make_chain_sweep(*, write_state: bool, directional: bool) -> wp.Function:
                 )
             velocity = _transport_motion(inverse, translation, entry_velocity)
             acceleration = _transport_motion(inverse, translation, entry_acceleration)
-            force = Vec6d()
-            force_direction = Vec6d()
+            force = wp.spatial_vectord()
+            force_direction = wp.spatial_vectord()
             item = data.chain[slot][1]
             if item >= 0:
                 masses = data.weighted_inertias
@@ -610,8 +609,8 @@ def _make_chain_sweep(*, write_state: bool, directional: bool) -> wp.Function:
             if wp.static(directional):
                 data.node_force_directions[row, node] = force_direction
 
-        wrench = Vec6d()
-        wrench_direction = Vec6d()
+        wrench = wp.spatial_vectord()
+        wrench_direction = wp.spatial_vectord()
         for offset in range(nodes):
             node = data.chain[nodes - 1 - offset][0]
             inverse = data.node_rotation[state, node]
@@ -922,7 +921,7 @@ def prepare_inertial_force_and_jvp(
     data = SpatialInertialForceAndJVPData()
     data.floating = floating
     if floating:
-        data.root_wrench = wp.empty(batch_size, dtype=Vec6d, device=device)
+        data.root_wrench = wp.empty(batch_size, dtype=wp.spatial_vectord, device=device)
 
     # Keep padding at -1. Coordinate and velocity offsets differ by one
     # because the base quaternion has four stored components.
@@ -991,7 +990,7 @@ def prepare_inertial_force_and_jvp(
             wp.empty((rows * segments, width), dtype=wp.float64, device=device),
         )
 
-    def workspace(shape, dtype=Vec6d):
+    def workspace(shape, dtype=wp.spatial_vectord):
         """Allocate scratch storage for a spatial chain field.
 
         Args:

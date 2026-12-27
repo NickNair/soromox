@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import warp as wp
 
-from soromox.execution.warp.common.se3 import Vec6d
 from soromox.execution.warp.pcs.actuation.cooperative import (
     PCS_THREADLIKE_PATH_POINT_MAX_PATHS,
     PCS_THREADLIKE_SERIAL_MAX_PATHS,
@@ -185,7 +184,7 @@ def spatial_threadlike_matrix_kernel(
         segment >= path_start_segments[path] and segment <= path_end_segments[path]
     )
 
-    strain = Vec6d()
+    strain = wp.spatial_vectord()
     row = int(0)
     while row < 6:
         strain[row] = reference_strain[segment, row]
@@ -194,7 +193,7 @@ def spatial_threadlike_matrix_kernel(
             strain[row] += active_scales[segment, row] * q_internal[environment, active]
         row += 1
 
-    integrated = Vec6d()
+    integrated = wp.spatial_vectord()
     point = int(0)
     while point < physical_points.shape[1]:
         if active_path:
@@ -260,7 +259,7 @@ def spatial_threadlike_force_kernel(
     segment = item % num_segments
     environment = item // num_segments
 
-    strain = Vec6d()
+    strain = wp.spatial_vectord()
     row = int(0)
     while row < 6:
         strain[row] = reference_strain[segment, row]
@@ -269,7 +268,7 @@ def spatial_threadlike_force_kernel(
             strain[row] += active_scales[segment, row] * q_internal[environment, active]
         row += 1
 
-    accumulated = Vec6d()
+    accumulated = wp.spatial_vectord()
     path = int(0)
     while path < routing_intercepts.shape[0]:
         if segment >= path_start_segments[path] and segment <= path_end_segments[path]:

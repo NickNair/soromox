@@ -30,9 +30,6 @@ from soromox.execution.warp.common.recorded import (
     make_recorded_kernel,
     recorded_placeholder,
 )
-from soromox.execution.warp.common.se3 import (
-    Vec6d,
-)
 from soromox.execution.warp.common.spatial import (
     _column_vector,
     _force_action,
@@ -110,7 +107,7 @@ def _transport_state(
     previous_gravity = _load_spatial_vector(g, node - 1)
     relative_velocity = _column_vector(terms.relative_velocity, base, 0)
     derivative = _column_vector(terms.tangent_dot, base, 0)
-    next_velocity, next_bias = Vec6d(), Vec6d()
+    next_velocity, next_bias = wp.spatial_vectord(), wp.spatial_vectord()
     if joint:
         next_velocity, next_bias = transport_joint_motion(
             terms.adjoint,
@@ -164,7 +161,7 @@ def _transport_node(
     local = -1
     if col >= base_dofs:
         local = terms.mapping[segment, col - base_dofs]
-    column = Vec6d()
+    column = wp.spatial_vectord()
     for k in range(6):
         column[k] = jac[node - 1, k, col]
         if local >= 0:
@@ -355,9 +352,9 @@ def _root(frame: _RecordedDynamicsData, index: int):
             world-frame velocities and gravity and include the rotating-frame bias.
     """
     rotation = wp.mat33d()
-    velocity = Vec6d()
-    bias = Vec6d()
-    gravity = Vec6d()
+    velocity = wp.spatial_vectord()
+    bias = wp.spatial_vectord()
+    gravity = wp.spatial_vectord()
     if frame.floating:
         rotation = _root_rotation(frame.q, 0)
         velocity, bias = _root_motion(rotation, frame.v, 0)
@@ -469,16 +466,16 @@ def _mass_action(frame: _RecordedDynamicsData, index: int):
         (item // frame.points) * (frame.cell.num_cells[0] + 1) + item % frame.points + 2
     )
     if columns > 0:
-        column = Vec6d()
+        column = wp.spatial_vectord()
         for r in range(6):
             column[r] = frame.jac[node, r, col]
         weighted = spatial_mass_action(frame.masses, item, column)
         for r in range(6):
             frame.weighted_jac[item, r, col] = weighted[r]
     if col == 0:
-        velocity = Vec6d()
-        acceleration = Vec6d()
-        gravity = Vec6d()
+        velocity = wp.spatial_vectord()
+        acceleration = wp.spatial_vectord()
+        gravity = wp.spatial_vectord()
         for r in range(6):
             velocity[r] = frame.velocity[node, r]
             acceleration[r] = frame.bias[node, r]
@@ -494,7 +491,9 @@ def _mass_action(frame: _RecordedDynamicsData, index: int):
 
 
 @wp.func
-def _local_wrench(frame: _RecordedDynamicsData, item: int, column: int) -> Vec6d:
+def _local_wrench(
+    frame: _RecordedDynamicsData, item: int, column: int
+) -> wp.spatial_vectord:
     """Load one local inertia action, bias wrench or signed gravity wrench.
 
     Args:
@@ -506,7 +505,7 @@ def _local_wrench(frame: _RecordedDynamicsData, item: int, column: int) -> Vec6d
         Wrench expressed in the mass point's body frame.
     """
     n = frame.weighted_jac.shape[2]
-    wrench = Vec6d()
+    wrench = wp.spatial_vectord()
     for k in range(6):
         if column < n:
             wrench[k] = frame.weighted_jac[item, k, column]
@@ -536,13 +535,13 @@ def _accumulate_wrenches(frame: _RecordedDynamicsData, column: int):
         node = nodes - 1 - reverse
         segment = node // (cells + 1)
         cell = node % (cells + 1) - 1
-        wrench = Vec6d()
+        wrench = wp.spatial_vectord()
         if reverse > 0:
             for k in range(6):
                 wrench[k] = history[node + 1, k, column]
         if cell >= 0 and cell < frame.points:
             wrench += _local_wrench(frame, segment * frame.points + cell, column)
-        parent = Vec6d()
+        parent = wp.spatial_vectord()
         if cell < 0:
             parent = _force_action(frame.joint.adjoint, segment * 6, wrench)
         else:

@@ -35,6 +35,10 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Breaking changes
 
+- Custom Warp kernels that import `Vec6d` from `soromox.execution.warp.common.se3`
+  or `soromox.execution.warp.cross_sections` should use `wp.spatial_vectord`
+  directly. Twists still store angular components first, and wrenches still
+  store moments first.
 - Replace direct imports of `InverseDynamicsJVP` from `rod.jets.inertia`
   with `JetInverseDynamicsJVP` from `rod.inverse_dynamics`, and
   `AccelerationJVP` from `rod.jets.acceleration` with `JetAccelerationJVP`
