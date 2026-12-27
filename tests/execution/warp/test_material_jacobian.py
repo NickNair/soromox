@@ -38,6 +38,8 @@ def _design(model, device):
     "family",
     [
         "planar_pcs",
+        "planar_gvs",
+        "floating_planar_gvs",
         "pcs",
         "gvs",
         "floating_planar",
@@ -72,6 +74,10 @@ def test_material_columns(request, family, native_warp_device):
         model = type(planar)(planar.params, floating_base=True)
         model = model.update_link_params(
             tip_inertia=jnp.tile(jnp.eye(3) * 0.001, (2, 1, 1))
+        )
+    elif family == "floating_planar_gvs":
+        model = request.getfixturevalue("make_planar_gvs_model")(
+            "jax", floating_base=True
         )
     elif family == "floating_gvs":
         model = request.getfixturevalue("make_gvs_model")(

@@ -67,25 +67,32 @@ def _lift_planar_configuration(model, q):
     )
 
 
-def jax_dynamics_terms(model, q, v):
-    """Use the JAX rod directly or project the spatial dynamics onto XY.
+def jax_dynamics_terms(model, q, v, **link_params):
+    """Evaluate JAX mechanics with optional design inputs, projecting XY views.
 
     Args:
         model: Reference rod or planar GVS view.
         q: Configuration of one rod.
         v: Generalized velocity.
+        **link_params: Optional physical changes applied to the source links.
 
     Returns:
         Mass matrix, velocity bias and gravity in the input velocity coordinates.
     """
-    if not isinstance(model, PlanarGVS):
-        return model.dynamics_terms(q, v, backend="jax")
-    cols = _planar_columns(model)
-    speed = jnp.zeros(model.spatial.num_velocities).at[cols].set(v)
-    matrix, bias, gravity = model.spatial.dynamics_terms(
-        _lift_planar_configuration(model, q), speed
-    )
-    return matrix[cols][:, cols], bias[cols], gravity[cols]
+    planar = isinstance(model, PlanarGVS)
+    source = model.spatial if planar else model
+    if planar:
+        cols = _planar_columns(model)
+        q = _lift_planar_configuration(model, q)
+        v = jnp.zeros(source.num_velocities).at[cols].set(v)
+    if link_params:
+        terms = source.update_link_params(**link_params)._assemble_dynamics_terms(q, v)
+    else:
+        terms = source.dynamics_terms(q, v, backend="jax")
+    if planar:
+        matrix, bias, gravity = terms
+        return matrix[cols][:, cols], bias[cols], gravity[cols]
+    return terms
 
 
 def jax_material_samples(model, q, points):

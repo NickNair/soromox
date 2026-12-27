@@ -11,29 +11,33 @@ try:
 except ImportError:
     pytest.skip("Warp is required for native evaluator tests", allow_module_level=True)
 
+from soromox.autodiff import custom_jvp_mode
 from soromox.execution.warp import WarpEvaluator
 from soromox.execution.warp.common.recorded import RecordedGraph
 
+from ._equivalence import jax_dynamics_terms, jax_material_samples, planar_gvs_inputs
+
 
 @pytest.mark.parametrize(
-    "factory, constant_segments",
+    "family, constant_segments",
     [
-        ("make_planar_pcs_model", ()),
-        ("make_pcs_model", ()),
-        ("make_gvs_model", ()),
-        pytest.param("make_gvs_model", (0, 1), id="gvs-constant"),
-        pytest.param("make_gvs_model", (0,), id="gvs-mixed"),
+        ("planar_pcs", ()),
+        ("pcs", ()),
+        ("gvs", ()),
+        ("planar_gvs", (1,)),
+        pytest.param("gvs", (0, 1), id="gvs-constant"),
+        pytest.param("gvs", (0,), id="gvs-mixed"),
     ],
 )
 @pytest.mark.parametrize("floating", [False, True])
 def test_recorded_state(
-    request, factory, constant_segments, floating, native_warp_device
+    make_rod_model, family, constant_segments, floating, native_warp_device
 ):
     """Compare Warp and JAX with identical cotangents on all five outputs.
 
     Args:
-        request: Fixture resolver.
-        factory: Model factory name.
+        make_rod_model: Reference rod factory.
+        family: Rod family.
         constant_segments: GVS links with order zero on every active row.
         floating: Include base coordinates and velocities.
         native_warp_device: CPU or CUDA device for the Warp evaluation.
@@ -41,13 +45,9 @@ def test_recorded_state(
     Returns:
         None. Checks the full configuration and velocity gradients of both rows.
     """
-    make = request.getfixturevalue(factory)
-    if factory == "make_gvs_model":
-        model = make("jax", floating_base=floating, constant_segments=constant_segments)
-    else:
-        model = make("jax")
-        if floating:
-            model = type(model)(model.params, floating_base=True)
+    model = make_rod_model(
+        family, floating_base=floating, constant_segments=constant_segments
+    )
     device = native_warp_device
     rng = np.random.default_rng(125)
     q = rng.uniform(-0.21, 0.23, (2, model.num_coordinates))
@@ -72,10 +72,10 @@ def test_recorded_state(
         terms = dyn.record(*inputs, retain_kinematics=True)
         samples = kin.record_from(terms)
     outputs = (terms.inertia, terms.bias, terms.gravity, *samples)
-    if factory == "make_gvs_model":
-        mask = rod._recorders[0].arrays["link_constant_strain"]
+    if family in ("gvs", "planar_gvs"):
+        mask = rod._cell_grid.operands.link_constant_strain
         np.testing.assert_array_equal(
-            mask.numpy(), np.isin(np.arange(model.num_segments), constant_segments)
+            np.asarray(mask), np.isin(np.arange(model.num_segments), constant_segments)
         )
     seeds = tuple(rng.normal(size=x.shape) for x in outputs)
     cotangents = {
@@ -94,11 +94,9 @@ def test_recorded_state(
         Returns:
             Inertia, bias, gravity, sample poses and inertial Jacobians.
         """
-        terms = model.dynamics_terms(qi, vi, backend="jax")
-        samples = model.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
-            qi, jnp.asarray(points), backend="jax"
-        )
-        if model.is_planar and floating:
+        terms = jax_dynamics_terms(model, qi, vi)
+        samples = jax_material_samples(model, qi, points)
+        if family == "planar_pcs" and floating:
             # The floating JAX pose extracts a principal angle from a rotation.
             # Integrate curvature for the continuous angle and its derivative
             # at zero and across complete turns, as in dense planar recordings.
@@ -138,3 +136,82 @@ def test_recorded_state(
         graph.launch()
         for x, want in zip(inputs, grads, strict=True):
             assert_allclose(x.grad.numpy(), sign * want, rtol=2e-8, atol=2e-9)
+
+
+def test_planar_gvs_reverse_dynamics(planar_gvs_model, native_warp_device):
+    """Compare both recorded graphs to JAX, including multiple adjoint seeds.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks the configuration and velocity gradients.
+    """
+    device = native_warp_device
+    rod = WarpEvaluator(planar_gvs_model, device=device)
+    assert rod.supports_recording
+    q, v, _, db, dg, _ = planar_gvs_inputs(planar_gvs_model, device, worlds=1)
+    d = rod.dynamics()
+    pull = d.prepare_vjp(directions=2)
+    weights = wp.array(np.einsum("bi,bj->bij", db.numpy(), dg.numpy()), device=device)
+    x, y = (jnp.asarray(z.numpy()[0]) for z in (q, v))
+    with custom_jvp_mode(False):
+        _, reverse = jax.vjp(
+            lambda a, b: jax_dynamics_terms(planar_gvs_model, a, b), x, y
+        )
+    for seed in (None, weights, None):
+        dm = np.zeros_like(weights.numpy()) if seed is None else weights.numpy()
+        expected = jax.vmap(reverse)((dm, db.numpy(), dg.numpy()))
+        actual = pull(q, v, inertia=seed, bias=db, gravity=dg)
+        for got, ref in zip(actual, expected, strict=True):
+            assert_allclose(got.numpy(), ref, rtol=2e-8, atol=1e-9)
+
+
+def test_planar_gvs_reverse_samples(planar_gvs_model, native_warp_device):
+    """Reuse the recorded nodes for a loss on poses and Jacobians.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Compares the configuration gradient with JAX.
+    """
+    device = native_warp_device
+    points = np.array([0.07, 0.28, 0.44, float(planar_gvs_model.length)])
+    rod = WarpEvaluator(planar_gvs_model, device=device)
+    q, v, *_ = planar_gvs_inputs(planar_gvs_model, device, worlds=1)
+    q.requires_grad = True
+    kin = rod.kinematics(material_points=points)
+
+    def loss(x):
+        """Contract sampled values with the two test seeds.
+
+        Args:
+            x: Configuration of one rod.
+
+        Returns:
+            Scalar objective for the JAX gradient.
+        """
+        pose, jac = jax_material_samples(planar_gvs_model, x, points)
+        return pose.sum() + jac.sum()
+
+    expected = jax.grad(loss)(jnp.asarray(q.numpy()[0]))
+    for retain in (True, False):
+        with wp.Tape() as tape:
+            if retain:
+                terms = rod.dynamics().evaluate(q, v, retain_kinematics=True)
+                out = kin.record_from(terms)
+            else:
+                out = kin.evaluate(q)
+        tape.backward(grads={a: wp.ones_like(a, requires_grad=False) for a in out})
+        assert_allclose(q.grad.numpy()[0], expected, rtol=2e-8, atol=1e-9)
+        tape.zero()
+
+    for index, field in enumerate(("pose", "jacobian")):
+        selected = rod.kinematics(material_points=points, outputs=field)
+        with wp.Tape():
+            sample = selected.evaluate(q)
+        assert sample[1 - index] is None
+        assert_allclose(sample[index].numpy(), out[index].numpy(), atol=1e-10)

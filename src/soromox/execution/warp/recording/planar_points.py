@@ -16,10 +16,10 @@ from ..common.recorded import (
 )
 from ..common.se2 import _constant_strain_operators, planar_pose_step
 from ..common.so2 import _rotate_vector_transpose, _rotation_matrix
+from ..pcs.serial_chain import _planar_point_motion
 from ..rod.jets import J, seeded
 from ..rod.points.grid import RodPointGrid
 from ..rod.samples.locations import prepare_point_sample_locations
-from .serial_chain import _planar_point_motion
 
 
 @wp.struct

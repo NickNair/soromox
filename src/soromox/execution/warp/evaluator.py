@@ -257,13 +257,9 @@ class WarpEvaluator:
         """Report whether the selected model family supports native dynamics AD.
 
         Returns:
-            True for PCS in both geometries and for spatial GVS.
+            True for both planar and spatial PCS and GVS.
         """
-        return (
-            all(child.supports_recording for child in self._rods)
-            if self._rods
-            else not self._planar_gvs
-        )
+        return True
 
     @cached_property
     def _cell_grid(self):
@@ -292,9 +288,8 @@ class WarpEvaluator:
         """
         if self._rods or not self.model.is_planar:
             return None
-        if self._is_gvs:
-            return self._cell_grid.sampling
-        return pcs_recording.PlanarPointRecording(self.model, self._point_grid)
+        grid = self._cell_grid if self._is_gvs else self._point_grid
+        return grid.planar_recording
 
     @cached_property
     def _recorders(self) -> tuple[RecordedDynamics, ...]:
@@ -527,7 +522,7 @@ class DynamicsEvaluator:
         """Report whether the prepared dynamics can run on a tape.
 
         Returns:
-            True for PCS in both geometries and for spatial GVS.
+            True for both planar and spatial PCS and GVS.
         """
         return self.owner.supports_recording
 
@@ -807,8 +802,6 @@ class DynamicsEvaluator:
                 inertia, bias or gravity. It returns fresh configuration and
                 velocity gradients ordered by state row and then direction.
         """
-        if not self.supports_recording:
-            raise NotImplementedError("Planar GVS recording is unavailable")
         if DerivativeMethod(derivative_method) is not DerivativeMethod.AUTODIFF:
             raise NotImplementedError(
                 "prepare_vjp differentiates through the recorded tape. The "
@@ -1114,8 +1107,6 @@ class DynamicsEvaluator:
             Recorded dynamics results and the row views used by the spatial sampler.
         """
         owner = self.owner
-        if owner._planar_gvs:
-            raise NotImplementedError("Planar GVS recording is unavailable")
         if owner._planar_recording is not None:
             _check_array(q, self._q, owner.device)
             _check_array(v, self._v, owner.device)

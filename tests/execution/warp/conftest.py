@@ -230,6 +230,7 @@ def make_planar_gvs_model() -> ModelFactory:
         backend: ExecutionBackend,
         *,
         floating_base=False,
+        lengths=(0.25, 0.19),
         coupled=False,
         components=("kappa_z", "sigma_x"),
     ) -> PlanarGVS:
@@ -238,6 +239,7 @@ def make_planar_gvs_model() -> ModelFactory:
         Args:
             backend: Execution backend of the spatial source.
             floating_base: Whether the state includes a moving base.
+            lengths: Lengths in metres for the two links.
             coupled: Include coupled tip inertias and unequal quadrature counts.
             components: Active planar strains in basis order.
 
@@ -255,7 +257,7 @@ def make_planar_gvs_model() -> ModelFactory:
                 ),
                 num_gauss_points=(7, 5)[i] if coupled else 5,
             )
-            for i, length in enumerate((0.25, 0.19))
+            for i, length in enumerate(lengths)
         ]
         model = GVS.from_segments(
             segments,
@@ -477,6 +479,8 @@ _FIXED_BASIS_RODS = (
     "pcs_floating",
     "gvs",
     "gvs_floating",
+    "planar_gvs",
+    "planar_gvs_floating",
 )
 
 
@@ -494,20 +498,6 @@ def _jvp_model(case, make_rod_model):
     return make_rod_model(
         case.removesuffix("_floating"), floating_base=floating, fixed_mount=floating
     )
-
-
-@pytest.fixture(params=[*_FIXED_BASIS_RODS, "planar_gvs", "planar_gvs_floating"])
-def analytical_rod(request, make_rod_model):
-    """Select a rod with analytical inverse dynamics derivatives.
-
-    Args:
-        request: Pytest request with the rod family and base type.
-        make_rod_model: Reference rod factory for all four families.
-
-    Returns:
-        A rod with the requested geometry and base.
-    """
-    return _jvp_model(request.param, make_rod_model)
 
 
 @pytest.fixture(params=_FIXED_BASIS_RODS)

@@ -9,6 +9,7 @@ from numpy.testing import assert_allclose
 
 from soromox.autodiff import custom_jvp_mode
 from soromox.execution.warp import (
+    PlanarGVS,
     RodDesignParameters,
     RodDesignParametersBatch,
     WarpEvaluator,
@@ -19,6 +20,8 @@ from soromox.execution.warp.derivative_method import (
 )
 from soromox.execution.warp.rod.forward_dynamics import JetAccelerationJVP
 from soromox.execution.warp.rod.inverse_dynamics import JetInverseDynamicsJVP
+
+from ._equivalence import jax_dynamics_terms, jax_material_samples, planar_gvs_inputs
 
 
 def _design(model, device):
@@ -40,7 +43,9 @@ def _design(model, device):
     )
 
 
-@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "sigmoid"])
+@pytest.mark.parametrize(
+    "family", ["planar_pcs", "planar_gvs", "pcs", "gvs", "sigmoid"]
+)
 def test_physical_directions(request, family, native_warp_device):
     """Check two worlds and two physical directions per world against independent references.
 
@@ -53,7 +58,11 @@ def test_physical_directions(request, family, native_warp_device):
         None. Checks values, directional derivatives and reverse contractions.
     """
     device = native_warp_device
-    if family == "sigmoid":
+    if family == "planar_gvs":
+        model = request.getfixturevalue("make_planar_gvs_model")(
+            "jax", lengths=(0.12, 0.09)
+        )
+    elif family == "sigmoid":
         model = request.getfixturevalue("make_gvs_model")("jax", strain="sigmoid")
     else:
         model = request.getfixturevalue(f"make_{family}_model")("jax")
@@ -136,13 +145,12 @@ def test_physical_directions(request, family, native_warp_device):
 
     reference = evaluate(q, v)
     x = jnp.asarray(q.numpy()[0])
+    source = model.spatial if isinstance(model, PlanarGVS) else model
     jax_values = (
-        *model.dynamics_terms(x, jnp.asarray(v.numpy()[0]), backend="jax"),
-        *model.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
-            x, jnp.array([0.04, 0.17]), backend="jax"
-        ),
-        model.elastic_force(x),
-        model.damping_matrix(x),
+        *jax_dynamics_terms(model, x, jnp.asarray(v.numpy()[0])),
+        *jax_material_samples(model, x, [0.04, 0.17]),
+        source.elastic_force(x),
+        source.damping_matrix(x),
     )
     for actual, expected in zip(
         [*reference[:5], *reference[6:]], jax_values, strict=True
@@ -150,15 +158,15 @@ def test_physical_directions(request, family, native_warp_device):
         assert_allclose(actual[0], expected, rtol=2e-7, atol=1e-9)
     # Rebuild the second world from its physical leaves. The samples follow
     # fixed fractions of 0.12 m and 0.09 m in the original two segments.
-    updated = model.update_link_params(
+    updated = source.update_link_params(
         length=jnp.array([0.15, 0.07]), density=jnp.array([780.0, 910.0])
     )
     x = jnp.asarray(q.numpy()[1])
+    if isinstance(model, PlanarGVS):
+        updated = PlanarGVS(updated)
     changed = (
-        *updated.dynamics_terms(x, jnp.asarray(v.numpy()[1]), backend="jax"),
-        *updated.forward_kinematics_and_jacobian_inertialframe_abscissa_batched(
-            x, jnp.array([0.15 / 3, 0.15 + 0.07 * 5 / 9]), backend="jax"
-        ),
+        *jax_dynamics_terms(updated, x, jnp.asarray(v.numpy()[1])),
+        *jax_material_samples(updated, x, [0.15 / 3, 0.15 + 0.07 * 5 / 9]),
     )
     for actual, expected in zip(reference[:5], changed, strict=True):
         assert_allclose(actual[1], expected, rtol=2e-7, atol=1e-9)
@@ -263,8 +271,7 @@ def test_inverse_dynamics_jvp_matches_jax(rod_jvp_case, physical, native_warp_de
 
     def inertial_effort(q, v, a, length, density):
         """Evaluate M a + bias + gravity with the perturbed design."""
-        rod = model.update_link_params(length=length, density=density)
-        m, c, g = rod._assemble_dynamics_terms(q, v)
+        m, c, g = jax_dynamics_terms(model, q, v, length=length, density=density)
         return m @ a + c + g
 
     rows = np.repeat(np.arange(q.shape[0]), directions)
@@ -407,7 +414,7 @@ def test_design_validation(make_planar_pcs_model):
         op.evaluate(rows, rows, op.allocate_outputs(), parameters=[d.record()])
 
 
-@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 def test_shared_design_directions(request, family, native_warp_device):
     """Check repeated physical operands and rebinding of a reusable plan.
 
@@ -451,7 +458,7 @@ def test_shared_design_directions(request, family, native_warp_device):
     assert_allclose(dots.inertia.numpy(), 0, atol=1e-10)
 
 
-@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 def test_prepared_design_jvp(request, family, native_warp_device):
     """Compare reuse with fresh preparation after edits, rebindings and zero seeds.
 
@@ -512,7 +519,7 @@ def test_prepared_design_jvp(request, family, native_warp_device):
         refresh({})
 
 
-@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 @pytest.mark.parametrize("use_default", [True, False], ids=["default", "independent"])
 def test_sample_design_replay(make_rod_model, family, use_default, native_warp_device):
     """Replay sampling with fresh lengths and seeds in two independent worlds.
@@ -558,7 +565,7 @@ def test_sample_design_replay(make_rod_model, family, use_default, native_warp_d
                 assert_allclose(actual.numpy(), wanted.numpy(), rtol=1e-11, atol=1e-12)
 
 
-@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 def test_live_jet_bindings(request, family, native_warp_device):
     """Check mutable seeds, changed geometry and replaced physical bundles.
 
@@ -681,7 +688,7 @@ def test_derivative_method_survives_design_binding(
         )
 
 
-@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs"])
+@pytest.mark.parametrize("family", ["planar_pcs", "pcs", "gvs", "planar_gvs"])
 def test_bound_operations(request, family, native_warp_device):
     """Compare named directions, shared operands, recordings and reusable outputs.
 
@@ -789,3 +796,126 @@ def test_analytical_inverse_dynamics_jvp_rejects_bound_design(
         dyn.prepare_inverse_dynamics_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
     with pytest.raises(NotImplementedError, match="bound design"):
         dyn.prepare_acceleration_jvp(derivative_method=DerivativeMethod.ANALYTICAL)
+
+
+def test_planar_gvs_physical_derivatives(
+    planar_gvs_model, make_planar_gvs_model, native_warp_device
+):
+    """Differentiate segment densities and the geometry on the original rod.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        make_planar_gvs_model: Factory for the two-link planar GVS model.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks derivatives with respect to link density and length.
+    """
+    device = native_warp_device
+    design = _design(planar_gvs_model, device)
+    rod = WarpEvaluator(planar_gvs_model, device=device, design_parameters=design)
+    q, v, *_ = planar_gvs_inputs(planar_gvs_model, device, worlds=1)
+    x, y = (jnp.asarray(z.numpy()[0]) for z in (q, v))
+
+    def assemble(density, length):
+        """Evaluate planar dynamics at a trial design.
+
+        Args:
+            density: Density per link.
+            length: Length per link.
+
+        Returns:
+            Projected inertia, bias and gravity at the fixed test state.
+        """
+        return jax_dynamics_terms(
+            planar_gvs_model, x, y, density=density, length=length
+        )
+
+    rho = jnp.array([840.0, 960.0])
+    length = jnp.array([0.26, 0.17])
+    design.density.assign(np.asarray(rho))
+    design.length.assign(np.asarray(length))
+    dr, dl = jnp.array([12.0, -30.0]), jnp.array([0.03, -0.02])
+    with custom_jvp_mode(False):
+        values, dots = jax.jvp(assemble, (rho, length), (dr, dl))
+        ref = jax.jacfwd(assemble)(rho, length)
+    dyn = rod.dynamics()
+    state = dyn.evaluate(q, v)
+    jets, tangents = dyn.prepare_jvp()(
+        q,
+        v,
+        dparameters={
+            "density": wp.array(np.asarray(dr), device=device),
+            "length": wp.array(np.asarray(dl), device=device),
+        },
+    )
+    operators, columns = dyn.prepare_material_jacobian()(q, v)
+    for i, name in enumerate(("inertia", "bias", "gravity")):
+        for obj in (state, jets, operators):
+            assert_allclose(
+                getattr(obj, name).numpy()[0], values[i], rtol=2e-8, atol=1e-9
+            )
+        assert_allclose(
+            getattr(tangents, name).numpy()[0], dots[i], rtol=2e-8, atol=1e-9
+        )
+        assert_allclose(
+            getattr(columns, name).numpy()[0, :2],
+            jnp.moveaxis(ref[i], -1, 0),
+            rtol=2e-8,
+            atol=1e-9,
+        )
+    with wp.Tape() as tape:
+        terms = dyn.evaluate(q, v)
+    tape.backward(
+        grads={terms.gravity: wp.ones_like(terms.gravity, requires_grad=False)}
+    )
+    assert_allclose(
+        design.density.grad.numpy(), ref[2].sum(axis=0), rtol=2e-8, atol=1e-10
+    )
+
+    tape.zero()
+    # The reduced reverse sweep projects local wrenches without body Jacobians.
+    with wp.Tape() as tape:
+        forces = dyn.record(q, v, include_inertia=False)
+    tape.backward(
+        grads={
+            term: wp.ones_like(term, requires_grad=False)
+            for term in (forces.bias, forces.gravity)
+        }
+    )
+    force_derivative = design.density.grad.numpy() @ np.asarray(
+        dr
+    ) + design.length.grad.numpy() @ np.asarray(dl)
+    assert_allclose(
+        force_derivative, dots[1].sum() + dots[2].sum(), rtol=2e-8, atol=1e-10
+    )
+
+    tape.zero()
+    internal = x[-planar_gvs_model.num_internal_dofs :]
+    energy, force, damping = rod.material_response().evaluate(
+        wp.array(np.asarray(internal[None]), device=device)
+    )
+    # Rebuild the authored passive matrices at the new segment lengths.
+    updated = make_planar_gvs_model(
+        "jax", floating_base=planar_gvs_model.floating_base, lengths=(0.26, 0.17)
+    )
+    source = updated.spatial
+    assert_allclose(force.numpy()[0], source.K @ internal, atol=1e-9)
+    assert_allclose(energy.numpy()[0], 0.5 * internal @ source.K @ internal, atol=1e-9)
+    assert_allclose(damping.numpy()[0], source.D_active, atol=1e-9)
+    # Fixed material samples follow the change in each segment length.
+    kin = rod.kinematics(material_points=[0.125, 0.345])
+    expected = jax_material_samples(updated, x, [0.13, 0.345])
+    sampled, delta = kin.prepare_jvp()(q, dparameters={"length": design.length})
+    for result in (kin.evaluate(q), sampled):
+        for actual, reference in zip(result, expected, strict=True):
+            assert_allclose(actual.numpy()[0], reference, atol=1e-9)
+    with wp.Tape() as tape:
+        poses = kin.evaluate(q).poses
+    tape.backward(grads={poses: wp.ones_like(poses, requires_grad=False)})
+    # Compare only the sampling contribution to the length adjoint.
+    assert_allclose(
+        design.length.numpy() @ design.length.grad.numpy(),
+        delta.poses.numpy().sum(),
+        atol=1e-9,
+    )

@@ -36,7 +36,6 @@ reuse storage outside a tape. All four model types support Jets and analytical
 JVPs of inverse dynamics and acceleration. `samples` contains base and tip
 poses and their inertial Jacobians. Planar GVS poses contain principal yaw
 in radians followed by x and y in metres.
-Design parameters and recording are available for both PCS models and spatial GVS.
 
 Use `model.num_internal_dofs` for joint and strain coordinates. Size the
 inertia matrix and generalized forces using `model.num_velocities`, which
@@ -45,9 +44,10 @@ mount axes for a fixed base and world axes for a floating base.
 
 ## Vary geometry and material
 
-Bind a design to the evaluator to use the same physical inputs across
-operations. Each evaluation reads the current arrays. Material points are
-reference distances in meters and follow their segment as lengths change.
+Pass the same model or `PlanarGVS` view to `RodDesignParameters` and
+`WarpEvaluator` to share physical inputs across operations. Each evaluation
+reads the current arrays. Material points are reference distances in meters
+and follow their segment as lengths change.
 
 ```python
 from soromox.execution.warp import RodDesignParameters
@@ -189,7 +189,7 @@ nodes of each cell and the weighted inertia at its exit.
 
 Reuse a single `WarpEvaluator` for operations on the same model. Forward
 dynamics and analytical JVPs share the PCS quadrature points or GVS cell
-grid. Jets use the same traversal. Planar rods use
+grid. Jets and tape recordings use the same traversal. Planar rods use
 SE(2) throughout. Spatial rods use SE(3). Sampling includes the complete
 interval to the tip, even when the dynamics sweep ends at the last mass.
 Each operation owns its output buffers and workspace. Prepare separate

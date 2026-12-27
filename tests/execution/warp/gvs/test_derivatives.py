@@ -16,7 +16,7 @@ try:
 except ImportError:
     pytest.skip("Warp is required for native derivative tests", allow_module_level=True)
 
-from soromox.execution.warp import WarpEvaluator
+from soromox.execution.warp import PlanarGVS, WarpEvaluator
 from soromox.execution.warp.derivative_method import DerivativeMethod
 from soromox.execution.warp.gvs import prepared_launches as gvs_launches
 from soromox.execution.warp.gvs.executor import _local_dynamics_terms
@@ -1249,3 +1249,60 @@ def test_planar_gvs_material_samples(planar_gvs_model, native_warp_device):
         )
         for got in (values[i], actual[i]):
             assert_allclose(got.numpy(), ref[i][:1], rtol=2e-8, atol=1e-9)
+
+
+def test_planar_gvs_tip_inertia_at_zero_strain(planar_gvs_model, native_warp_device):
+    """Retain terminal cells and the off-diagonal inertia at zero rotation.
+
+    Args:
+        planar_gvs_model: Planar GVS rod with a fixed or floating base.
+        native_warp_device: CPU or CUDA device under test.
+
+    Returns:
+        None. Checks the effort and its derivative against JAX.
+    """
+    device = native_warp_device
+    block = jnp.eye(6).at[2, 4].set(0.2).at[4, 2].set(0.2)
+    block = block.at[1, 5].set(-0.2).at[5, 1].set(-0.2)
+    source = planar_gvs_model.spatial.update_link_params(
+        tip_inertia=jnp.stack((0.003 * block, 0.002 * block))
+    )
+    model = PlanarGVS(source)
+    dyn = WarpEvaluator(model, device=device).dynamics()
+    q, v, a, dq, dv, da = planar_gvs_inputs(model, device, worlds=1, directions=1)
+    q.zero_()
+
+    def effort(x, y, z):
+        """Assemble the JAX inverse dynamics reference.
+
+        Args:
+            x: Configuration of one rod.
+            y: Generalized velocity.
+            z: Generalized acceleration.
+
+        Returns:
+            Generalized effort including bias and gravity.
+        """
+        m, b, g = jax_dynamics_terms(model, x, y)
+        return m @ z + b + g
+
+    expected = jax.jvp(
+        effort,
+        tuple(t.numpy()[0] for t in (q, v, a)),
+        tuple(t.numpy()[0] for t in (dq, dv, da)),
+    )
+    for method in ("autodiff", "analytical"):
+        result = dyn.prepare_inverse_dynamics_jvp(derivative_method=method)(
+            q, v, a, dq=dq, dv=dv, da=da
+        )
+        for actual, ref in zip(result, expected, strict=True):
+            assert_allclose(actual.numpy()[0], ref, atol=1e-9, rtol=2e-8)
+    terms = dyn.evaluate(q, v)
+    assert_allclose(
+        terms.inertia.numpy()[0] @ a.numpy()[0]
+        + terms.bias.numpy()[0]
+        + terms.gravity.numpy()[0],
+        expected[0],
+        atol=1e-9,
+        rtol=2e-8,
+    )

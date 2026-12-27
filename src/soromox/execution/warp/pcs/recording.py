@@ -1,4 +1,4 @@
-"""Prepare planar and shared spatial recorders for PCS models."""
+"""Prepare spatial recorders for PCS models."""
 
 import warp as wp
 
@@ -9,16 +9,13 @@ from .operands import (
     recorded_dynamics_operands,
     recorded_kinematics_operands,
 )
-from .planar_recording import PlanarPointRecording
-
-__all__ = ["PlanarPointRecording", "dynamics", "kinematics"]
 
 
 def dynamics(model, device, *, point_operands=None) -> RecordedDynamics:
     """Prepare a spatial dynamics recorder for one rod.
 
     Args:
-        model: Fixed or floating PlanarPCS or PCS model.
+        model: Fixed or floating spatial PCS model.
         device: Warp device or device alias for the recording.
         point_operands: Shared spatial PCS masses and gravity when available.
 
@@ -39,7 +36,7 @@ def kinematics(model, material_points, dynamics) -> RecordedKinematics:
     """Bind material samples to a prepared dynamics recorder.
 
     Args:
-        model: PlanarPCS or PCS model used to prepare the dynamics.
+        model: Spatial PCS model used to prepare the dynamics.
         material_points: Reference distances from the base in meters.
         dynamics: Recorder providing the device, strain data and node layout.
 

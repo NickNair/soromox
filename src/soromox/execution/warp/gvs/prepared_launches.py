@@ -1,5 +1,7 @@
 """Native GVS launch sequences for reusable forward workspaces."""
 
+from functools import partial
+
 import warp as wp
 
 from soromox.execution.warp.common.buffers import (
@@ -220,19 +222,23 @@ def cell_grid(model, device) -> RodCellGrid:
     """
     device = wp.get_device(device)
     source = recorded_dynamics_operands(model, device)
-    project = planar_operands if isinstance(model, PlanarGVS) else None
+    if isinstance(model, PlanarGVS):
+        return RodCellGrid(
+            source,
+            device,
+            project=planar_operands,
+            planar_recording_factory=partial(PlanarCellRecording, model),
+        )
 
     def sampling(grid):
         """Bind just the geometry used by this rod's native sampler."""
-        if grid.is_planar:
-            return PlanarCellRecording(model, grid)
         if grid.operands.floating:
             return GVSFloatingKinematicsOperands.from_model(
                 model, block_dim=source.block_dim
             ).base_relative_kinematics
         return GVSKinematicsOperands.from_model(model, block_dim=source.block_dim)
 
-    return RodCellGrid(source, device, project=project, sampling_factory=sampling)
+    return RodCellGrid(source, device, sampling_factory=sampling)
 
 
 def dynamics(grid: RodCellGrid, batch_size: int):
@@ -319,7 +325,7 @@ def kinematics(grid: RodCellGrid, batch_size, num_samples, operation):
         Callable writing the requested world quantities.
     """
     if grid.is_planar:
-        return prepare_planar_kinematics(grid.sampling, batch_size, operation)
+        return prepare_planar_kinematics(grid.planar_recording, batch_size, operation)
     cells, op = grid.spatial_data, grid.sampling
     device, floating = grid.device, grid.operands.floating
     block = grid.operands.block_dim

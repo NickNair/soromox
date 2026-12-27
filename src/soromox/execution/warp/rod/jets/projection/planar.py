@@ -4,7 +4,10 @@ from typing import Any
 
 import warp as wp
 
-from ....common.planar_inertia import planar_momentum_components
+from ....common.planar_inertia import (
+    planar_momentum_components,
+    planar_sectional_components,
+)
 from ..common import J
 from ..motion.planar import PlanarMotionJet
 
@@ -37,17 +40,12 @@ def apply_sectional_inertia(model: Any, item: int, x: J.vec3):
     Returns:
         Planar momentum in angular, x and y order.
     """
-    result = J.vec3()
-    if item >= 0:
-        for i in range(3):
-            if model.weighted_masses.shape[1] == 6:
-                result[i] = model.weighted_masses[item, i + 2] * x[i]
-            else:
-                entry = J.scalar()
-                for j in range(3):
-                    entry += model.weighted_masses[item, (i + 2) * 6 + j + 2] * x[j]
-                result[i] = entry
-    return result
+    if item < 0:
+        return J.vec3()
+    angular, linear_x, linear_y = planar_sectional_components(
+        model.weighted_masses, item, x
+    )
+    return J.make_vec3(angular, linear_x, linear_y)
 
 
 @wp.func

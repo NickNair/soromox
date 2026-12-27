@@ -1,9 +1,12 @@
 """Prepared native forward launches shared by planar and spatial PCS."""
 
+from functools import partial
+
 import warp as wp
 
 from ..common.buffers import array, chain_workspace, workspace
 from ..common.floating_kinematics import prepare_floating_kinematics
+from ..recording.planar_points import PlanarPointRecording
 from ..rod.inverse_dynamics import prepare_inertial_force_and_jvp
 from ..rod.points.grid import RodPointGrid
 from . import (
@@ -53,7 +56,12 @@ def point_grid(model, device) -> RodPointGrid:
         return PCSKinematicsOperands.from_model(model)
 
     return RodPointGrid(
-        dynamics_operands(model, device), device, sampling_factory=sampling
+        dynamics_operands(model, device),
+        device,
+        sampling_factory=sampling,
+        planar_recording_factory=partial(PlanarPointRecording, model)
+        if model.is_planar
+        else None,
     )
 
 

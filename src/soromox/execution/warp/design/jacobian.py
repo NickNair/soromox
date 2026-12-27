@@ -4,7 +4,9 @@ import warp as wp
 
 from ..common.buffers import _require_forward_mode
 from ..outputs import MaterialOperators
+from ..rod.cells.grid import PlanarCellData
 from ..rod.jets import J
+from ..rod.jets.cells import planar as planar_cells
 from ..rod.jets.common import model_at
 from ..rod.jets.motion import planar, spatial
 from ..rod.jets.points import planar as planar_points
@@ -89,7 +91,44 @@ def _spatial_density(
 
 
 @wp.kernel
-def _planar_density(
+def _planar_cell_density(
+    models: wp.array[planar_cells.PlanarCellJetData],
+    grid: PlanarCellData,
+    history: wp.array3d[J.vec3],
+    forces: wp.array3d[J.vec3],
+    inertia: wp.array4d[wp.float64],
+    bias: wp.array3d[wp.float64],
+    gravity: wp.array3d[wp.float64],
+):
+    """Reduce planar cell wrenches in segment order, skipping omitted joints.
+
+    Args:
+        models: Planar cell descriptors in batch order.
+        grid: Active node indices in joint and cell order.
+        history: Body Jacobian columns.
+        forces: Inertia, bias and gravity wrenches from the Jet sweep.
+        inertia: Generalized inertia derivatives.
+        bias: Velocity bias derivatives.
+        gravity: Signed gravity derivatives.
+
+    Returns:
+        None. Writes each segment contribution before summation.
+    """
+    world, i, j = wp.tid()
+    model = model_at(models, world)
+    node = wp.int32(0)
+    for segment in range(model.segment_lengths.shape[0]):
+        total = wp.float64(0.0)
+        while node < grid.sources.shape[0]:
+            if grid.sources[node][0] // (model.cells + 1) != segment:
+                break
+            total += wp.dot(history[world, i, node], forces[world, j, node]).grad[0]
+            node += 1
+        _store_density(world, segment, i, j, total, inertia, bias, gravity)
+
+
+@wp.kernel
+def _planar_point_density(
     models: wp.array[planar_points.PlanarPointJetData],
     q: wp.array2d[J.scalar],
     operators: wp.array3d[planar.PlanarMotionJet],
@@ -228,7 +267,6 @@ class _MaterialJacobian:
         owner = dynamics.owner
         model, device = owner.model, owner.device
         self.device = device
-        self.planar = model.is_planar
         worlds = owner.batch_size
         if (
             not isinstance(batch, RodDesignParametersBatch)
@@ -252,7 +290,7 @@ class _MaterialJacobian:
         self.push = dynamics._prepare_jvp(worlds, True)
         self.dq = wp.zeros(dynamics._q, dtype=wp.float64, device=device)
         self.dv = wp.zeros(dynamics._v, dtype=wp.float64, device=device)
-        self.segments = batch.unique[0].segments
+        segments = batch.unique[0].segments
         n, internal = model.num_velocities, model.num_internal_dofs
 
         def allocate(*shape):
@@ -274,13 +312,42 @@ class _MaterialJacobian:
             allocate(internal, internal),
             allocate(internal, internal),
         )
-        width = 4 * self.segments
+        width = 4 * segments
         self.columns = MaterialOperators(
             allocate(width, n, n),
             allocate(width, n),
             allocate(width, n),
             allocate(width, internal, internal),
             allocate(width, internal, internal),
+        )
+
+        # The Jet sweep writes into persistent buffers. Only the input
+        # descriptors can change when a caller replaces a physical array.
+        buffers = self.push.projection_inputs
+        rows = n
+        if owner._planar_gvs:
+            kernel = _planar_cell_density
+            inputs = [owner._cell_grid.data, *buffers]
+        elif model.is_planar:
+            kernel = _planar_point_density
+            rows = segments
+            inputs = [self.push.inputs[0][1], *buffers]
+        else:
+            kernel = _spatial_density
+            inputs = [buffers]
+        self._density = wp.launch(
+            kernel,
+            (worlds, rows, n + 2),
+            [None, *inputs, *self.columns[:3]],
+            device=device,
+            record_cmd=True,
+        )
+        self._matrices = wp.launch(
+            _material_matrices,
+            self.values.stiffness.shape,
+            [None, self.indices, *self.values[3:], *self.columns[3:]],
+            device=device,
+            record_cmd=True,
         )
 
     def __call__(self, q, v):
@@ -299,29 +366,10 @@ class _MaterialJacobian:
         self.batch.validate()
         self.work.evaluate(self.seeds, project_passive=False)
         self.push(q, v, self.dq, self.dv, parameters=self.parameters)
-        worlds, n = self.dv.shape
-        model = self.push.bound
-        buffers = self.push.projection_inputs
-        if self.planar:
-            wp.launch(
-                _planar_density,
-                (worlds, self.segments, n + 2),
-                [model, self.push.inputs[0][1], *buffers, *self.columns[:3]],
-                device=self.device,
-            )
-        else:
-            wp.launch(
-                _spatial_density,
-                (worlds, n, n + 2),
-                [model, buffers, *self.columns[:3]],
-                device=self.device,
-            )
-        wp.launch(
-            _material_matrices,
-            self.values.stiffness.shape,
-            [self.work.descriptors, self.indices, *self.values[3:], *self.columns[3:]],
-            device=self.device,
-        )
+        self._density.set_param_at_index(0, self.push.bound)
+        self._matrices.set_param_at_index(0, self.work.descriptors)
+        self._density.launch()
+        self._matrices.launch()
         return self.values, self.columns
 
 

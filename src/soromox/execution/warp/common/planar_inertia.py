@@ -1,4 +1,4 @@
-"""Diagonal and full planar inertia actions for constant-strain kernels."""
+"""Planar inertia actions for point and cell recurrences."""
 
 from typing import Any
 
@@ -105,6 +105,42 @@ def planar_mass_action(masses: wp.array2d[wp.float64], item: int, value: wp.vec3
             for j in range(3):
                 result[i] += masses[item, 3 * i + j] * value[j]
     return result
+
+
+@wp.func
+def _sectional_row(masses: Any, item: int, row: int, value: Any):
+    """Multiply a spatial inertia row by the Z rotation and XY translations."""
+    start = 6 * row + 2
+    return (
+        masses[item, start] * value[0]
+        + masses[item, start + 1] * value[1]
+        + masses[item, start + 2] * value[2]
+    )
+
+
+@wp.func
+def planar_sectional_components(masses: Any, item: int, value: Any):
+    """Apply the planar block of a spatial inertia to ordinary vectors or Jets.
+
+    Args:
+        masses: Spatial diagonal (6) or full row-major (36) physical inertias.
+        item: Index of the quadrature sample or tip.
+        value: Planar motion in angular, x, y order.
+
+    Returns:
+        Momentum components for rotation about Z and translation along X and Y.
+    """
+    if masses.shape[1] == 6:
+        return (
+            masses[item, 2] * value[0],
+            masses[item, 3] * value[1],
+            masses[item, 4] * value[2],
+        )
+    return (
+        _sectional_row(masses, item, 2, value),
+        _sectional_row(masses, item, 3, value),
+        _sectional_row(masses, item, 4, value),
+    )
 
 
 @wp.func

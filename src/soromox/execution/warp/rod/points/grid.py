@@ -9,6 +9,7 @@ import warp as wp
 from numpy.typing import ArrayLike
 
 from ...common.buffers import array
+from ..grid import RodGridBindings
 from ..operands import PlanarPointOperands, SpatialPointOperands
 
 
@@ -88,7 +89,7 @@ def point_strain_data(op, device):
     return strain, eps
 
 
-class RodPointGrid:
+class RodPointGrid(RodGridBindings):
     """Share a rod's point arrays across batch sizes and derivative plans."""
 
     def __init__(
@@ -97,6 +98,7 @@ class RodPointGrid:
         device,
         *,
         sampling_factory: Callable | None = None,
+        planar_recording_factory: Callable | None = None,
     ):
         """Prepare the forward arrays once, retaining the source for derivatives.
 
@@ -105,12 +107,14 @@ class RodPointGrid:
             device: Target Warp device or alias.
             sampling_factory: Optional callable that takes this grid and prepares
                 sampling geometry on first use. Omit for dynamics only.
+            planar_recording_factory: Prepare the shared SE(2) recorder on first use.
 
         Returns:
             None. The grid retains the device arrays for subsequent launches.
         """
         self.operands = operands
         self.sampling_factory = sampling_factory
+        self.planar_recording_factory = planar_recording_factory
         self.device = wp.get_device(device)
         self.strain, self.eps = point_strain_data(operands, self.device)
         self.points = array(operands.local_points, self.device)
@@ -123,20 +127,6 @@ class RodPointGrid:
     def is_planar(self):
         """Whether the rod uses planar kinematics."""
         return self.operands.is_planar
-
-    @cached_property
-    def sampling(self):
-        """Bind model-specific kinematics data once across sample plans.
-
-        Returns:
-            The sampling geometry prepared by the model adapter.
-
-        Raises:
-            ValueError: If the grid contains only dynamics operands.
-        """
-        if self.sampling_factory is None:
-            raise ValueError("Sampling requires a grid prepared from a rod model")
-        return self.sampling_factory(self)
 
     @cached_property
     def derivative_operands(self) -> PlanarPointOperands | SpatialPointOperands:

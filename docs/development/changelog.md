@@ -32,10 +32,11 @@ Describe the delta from the last release, not intermediate development changes.
   ([#358](https://github.com/phi-lab-research/soromox/pull/358),
   [#364](https://github.com/phi-lab-research/soromox/pull/364)).
 - `WarpEvaluator` accepts a `PlanarGVS` view of an XY rod for dynamics,
-  material point sampling and Jet derivatives. Both base types support
-  analytical inverse dynamics and acceleration JVPs
+  material point sampling, Jets, tape recording and physical derivatives.
+  Both base types support analytical inverse dynamics and acceleration JVPs
   ([#365](https://github.com/phi-lab-research/soromox/pull/365),
-  [#366](https://github.com/phi-lab-research/soromox/pull/366)).
+  [#366](https://github.com/phi-lab-research/soromox/pull/366),
+  [#367](https://github.com/phi-lab-research/soromox/pull/367)).
 
 ### Changed
 

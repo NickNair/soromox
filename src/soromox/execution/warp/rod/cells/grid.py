@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 from ...common.buffers import array
+from ..grid import RodGridBindings
 from ..operands import PlanarCellOperands, SpatialCellOperands
 from .topology import active_nodes, coordinate_maps
 
@@ -281,7 +282,7 @@ class SpatialCellData(SpatialCellGeometry):
 
 
 @dataclass(frozen=True, eq=False)
-class RodCellGrid:
+class RodCellGrid(RodGridBindings):
     """Share one rod's topology and immutable arrays across batch sizes.
 
     Each operation owns its workspace. A planar view projects the original operands once
@@ -291,7 +292,8 @@ class RodCellGrid:
         source: Original planar or spatial operands in chain order.
         device: Warp device that owns the arrays.
         project: Optional conversion from spatial to planar operands.
-        sampling_factory: Bind sampling geometry lazily for model-backed grids.
+        sampling_factory: Bind spatial sampling geometry lazily.
+        planar_recording_factory: Prepare the shared SE(2) recorder on first use.
         operands: Operands used by the native forward and analytical kernels.
     """
 
@@ -301,6 +303,9 @@ class RodCellGrid:
         default=None, kw_only=True
     )
     sampling_factory: Callable | None = field(default=None, kw_only=True, repr=False)
+    planar_recording_factory: Callable | None = field(
+        default=None, kw_only=True, repr=False
+    )
     operands: PlanarCellOperands | SpatialCellOperands = field(init=False)
 
     def __post_init__(self):
@@ -341,20 +346,6 @@ class RodCellGrid:
         ):
             setattr(data, name, getattr(full, name)[:end])
         return data
-
-    @cached_property
-    def sampling(self):
-        """Bind model-specific kinematics data once across sample plans.
-
-        Returns:
-            The sampling geometry prepared by the model adapter.
-
-        Raises:
-            ValueError: If the grid contains only dynamics operands.
-        """
-        if self.sampling_factory is None:
-            raise ValueError("Sampling requires a grid prepared from a rod model")
-        return self.sampling_factory(self)
 
     @cached_property
     def sampling_data(self):
