@@ -105,7 +105,8 @@ Describe the delta from the last release, not intermediate development changes.
   ([#366](https://github.com/phi-lab-research/soromox/pull/366)).
 - The Warp Jet acceleration JVP of PlanarPCS now uses the physical directions
   of each state's first direction. With several states and directions, it
-  previously read the physical Jets of another row.
+  previously read the physical Jets of another row
+  ([#374](https://github.com/phi-lab-research/soromox/pull/374)).
 
 ### Documentation
 
